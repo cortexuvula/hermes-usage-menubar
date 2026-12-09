@@ -1,0 +1,1669 @@
+#!/usr/bin/python3
+"""Regression test suite for collector/hermes-usage.py."""
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import json
+import os
+import random
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+COLLECTOR_PATH = REPO_ROOT / "collector" / "hermes-usage.py"
+
+spec = importlib.util.spec_from_file_location("hermes_usage_mod", COLLECTOR_PATH)
+hu = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hu)
+
+passes = 0
+failures = 0
+
+
+def expect(cond: bool, label: str) -> None:
+    global passes, failures
+    if cond:
+        passes += 1
+        print(f"  ✓ {label}")
+    else:
+        failures += 1
+        print(f"  ✗ FAIL: {label}")
+
+
+def make_memory_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE sessions (id TEXT, started_at REAL, ended_at REAL, last_activity_at REAL)")
+    conn.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+    conn.execute(
+        "CREATE TABLE session_model_usage ("
+        "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+        "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+        "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+        "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+        "api_call_count INTEGER, task TEXT)"
+    )
+    return conn
+
+
+def seed_text_store(
+    folder: str,
+    ddl: str,
+    indexes: list[str],
+    rows: list[tuple],
+    sessions: list[tuple] | None = None,
+    insert: str | None = None,
+    encoding: str | None = None,
+) -> Path:
+    db = Path(folder) / "state.db"
+    c = sqlite3.connect(db)
+    if encoding:
+        c.execute(f"PRAGMA encoding = '{encoding}'")  # fixed when the first table is created
+    c.execute(ddl)
+    for stmt in indexes:
+        c.execute(stmt)
+    if rows:
+        c.executemany(insert or f"INSERT INTO messages VALUES ({','.join('?' * len(rows[0]))})", rows)
+    if sessions is not None:
+        c.execute("CREATE TABLE sessions (id TEXT, started_at TEXT)")
+        c.executemany("INSERT INTO sessions VALUES (?,?)", sessions)
+    c.commit()
+    c.close()
+    return db
+
+
+def text_history(n: int, base: float = 1700000000.0) -> list[tuple]:
+    return [("s_old", "user" if i % 2 == 0 else "assistant", str(base + i)) for i in range(n)]
+
+
+def text_today(n: int, day_start: float, day_end: float, sessions: int = 31) -> list[tuple]:
+    """Rows dated today, spread over the local day's real length: 82,800 to 90,000 seconds on a
+    daylight-saving day, so never past `day_end`."""
+    span = max(1, int(day_end - day_start))
+    return [(f"s_t{i % sessions}", "user" if i % 2 == 0 else "assistant", str(day_start + (i % span))) for i in range(n)]
+
+
+def text_nulls(n: int) -> list[tuple]:
+    return [("s_null", "user" if i % 2 == 0 else "assistant", None) for i in range(n)]
+
+
+def text_forms(x: float) -> list[str]:
+    """Every float()-parsable spelling of epoch `x` the range check knows: plain, fixed-precision,
+    scientific at every mantissa scale, millis, and sign / whitespace / leading-zero / underscore
+    decorations. A spelling the timestamp index ranges fail to select would be a missed message."""
+    out = {str(int(x)), repr(x), f"{x:.6f}", f"{x:.10f}", f"{x:.12e}", f"{x:.6E}"}
+    for e in range(14):
+        m = x / 10**e
+        s = f"{m:.9f}".rstrip("0").rstrip(".")
+        out.update({s + f"e{e}", s + f"E+{e:02d}", s + f"e-{e}", f"{m * 10**e:.12e}"})
+        if float(m).is_integer():
+            out.add(str(int(m)) + f"e{e}")
+    xm = x * 1000
+    out.update({str(int(xm)), repr(xm), f"{xm:.12e}", str(int(xm)) + ".25"})
+    for b in list(out):
+        out.update({" " + b, "\t" + b + "\n", "+" + b, b + " ", "0" + b, "000" + b})
+        for run in re.finditer(r"\d+", b):
+            if run.end() - run.start() >= 2:  # float() also accepts an underscore inside any digit run
+                out.add(b[: run.start() + 1] + "_" + b[run.start() + 1 :])
+        if b.isdigit():  # float() also accepts non-ASCII decimal digits, which sort after every ASCII string
+            out.add(b.translate(str.maketrans("0123456789", "０１２３４５６７８９")))
+            out.add(b.translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")))
+    for number in (str(int(x)), str(int(x * 1000))):  # an underscore after any digit; a short mantissa times a power of ten
+        for k in range(1, len(number)):
+            out.add(number[:k] + "_" + number[k:])
+            out.update({number[:k] + f"e{len(number) - k}", number[:k] + f"E+{len(number) - k:02d}"})
+    return sorted(out)
+
+
+def random_text_form(rng: random.Random, x: float) -> str:
+    """A random float()-parsable spelling of `x`: random mantissa scale and precision, exponent
+    notation, sign, whitespace, leading zeros and underscores inside digit runs."""
+    exp = len(str(int(x))) - rng.randint(1, 14)
+    body = f"{x / 10 ** exp:.{rng.choice((0, 1, 3, 6, 9, 12))}f}"
+    if "." in body and rng.random() < 0.6:
+        body = body.rstrip("0").rstrip(".")
+    if exp or rng.random() < 0.5:
+        digits = str(abs(exp))
+        body += rng.choice("eE") + rng.choice(("", "+", "+") if exp >= 0 else ("", "+", "-"))
+        body += digits.zfill(2) if rng.random() < 0.4 else digits
+    if rng.random() < 0.15:
+        body = rng.choice((" ", "\t")) + body
+    if rng.random() < 0.15:
+        body += rng.choice((" ", "\n"))
+    if rng.random() < 0.15:
+        body = "+" + body.lstrip()
+    if rng.random() < 0.15:
+        body = rng.choice(("0", "00")) + body.lstrip("+ \t")
+    out = ""
+    for ch in body:
+        if ch.isdigit() and out and out[-1].isdigit() and rng.random() < 0.08:
+            out += "_"
+        out += ch
+    return out
+
+
+# The index seeks of a 200-range window cost about 6,000 VM ops; the first 800 rows of a table
+# scan cost 4,000. A statement capped here answers without scanning.
+NO_SCAN_CAP = 12_000
+
+
+def window_scan(conn, table: str, anchor: float, lo: float, hi: float, cap: int | None = None):
+    """Build the in-window query of one TEXT-timestamped table the way scan_store() does and run
+    it. Return `(shape, row, clauses, parameters)` with `shape` one of "ranged" (index seeks) or
+    "lean" (whole table), and `row` the (in-window rows, user prompts among them) aggregate, or
+    None when `cap` VM ops were not enough."""
+    hu._register_sql_helpers(conn)
+    hu._register_day_window(conn, anchor, lo, hi)
+    clauses, params = hu._window_rows(
+        table, "timestamp", None, hu._select_text_index(conn, table, "timestamp"), anchor, lo, hi
+    )
+    if cap is not None:
+        conn.set_progress_handler(lambda: 1, cap)
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(role = 'user'), 0) AS p FROM ("
+            + " UNION ALL ".join(f"SELECT session_id, role {clause}" for clause in clauses) + ")",
+            params,
+        ).fetchone()
+    finally:
+        conn.set_progress_handler(None, 0)
+    return ("ranged" if "INDEXED BY" in clauses[0] else "lean"), row, len(clauses), len(params)
+
+
+# Decimal digits of four other scripts: Arabic-Indic, Mongolian, full-width and Brahmi (non-BMP).
+OTHER_SCRIPT_DIGITS = tuple("".join(chr(start + i) for i in range(10)) for start in (0x0660, 0x1810, 0xFF10, 0x11066))
+
+
+def mixed_script_forms(x: float) -> list[str]:
+    """Spellings of epoch `x` with exactly one digit written in another script, at every digit
+    position of the plain form and of every mantissa-exponent form. float() accepts them, and each
+    sorts just past every ASCII string that shares its ASCII text in front of the swapped digit."""
+    tables = [str.maketrans("0123456789", digits) for digits in OTHER_SCRIPT_DIGITS]
+    bases = [str(int(x))]
+    for e in range(14):
+        mantissa = f"{x / 10 ** e:.9f}".rstrip("0").rstrip(".")
+        bases += [mantissa + f"e{e}", f"{x * 1000 / 10 ** e:.9f}".rstrip("0").rstrip(".") + f"e{e}"]
+    out = []
+    for b in bases:
+        out += [b[:k] + ch.translate(tables[k % len(tables)]) + b[k + 1 :] for k, ch in enumerate(b) if ch.isdigit()]
+    return out
+
+
+def run_all() -> int:
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    today = now_dt.astimezone().date()
+    yesterday = today - dt.timedelta(days=1)
+    t_today = dt.datetime.combine(today, dt.time(12, 0)).timestamp()
+    t_yest = dt.datetime.combine(yesterday, dt.time(12, 0)).timestamp()
+
+    print("#2: model row intersects message-day weights with row lifetime span")
+    conn = make_memory_conn()
+    conn.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?)", (t_yest,))
+    conn.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?)", (t_today,))
+    conn.execute(
+        "INSERT INTO session_model_usage VALUES ('s1','A','nous','',100,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)",
+        (t_yest, t_yest),
+    )
+    conn.execute(
+        "INSERT INTO session_model_usage VALUES ('s1','B','nous','',20,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)",
+        (t_today, t_today),
+    )
+    acc = hu.Accumulator()
+    expect(hu.scan_store(conn, acc, today=today, now_epoch=now_dt.timestamp()), "scan_store recognized")
+    expect(hu.round_scaled_tokens(acc.today_total_tokens_scaled) == 20, f"today_total_tokens == 20, got {hu.round_scaled_tokens(acc.today_total_tokens_scaled)}")
+    expect("A" not in acc.today_tokens_by_model, "yesterday-only model A excluded from today")
+    expect(hu.round_scaled_tokens(acc.today_tokens_by_model.get("B", 0)) == 20, "today-only model B gets full 20")
+    conn.close()
+
+    print("#10: post-truncation trim canonicalization and unified overflow bucket")
+    conn = make_memory_conn()
+    raw_provider = "a" * 31 + " suffix"
+    conn.execute(
+        "INSERT INTO session_model_usage VALUES ('s1','m',?,'',100,0,0,0,0,0.05,NULL,'estimated',?,?,1,NULL)",
+        (raw_provider, t_today, t_today),
+    )
+    acc = hu.Accumulator()
+    hu.scan_store(conn, acc, today=today, now_epoch=now_dt.timestamp())
+    expect(set(acc.provider_tokens.keys()) == {"a" * 31}, "provider_tokens trims trailing space after truncation")
+    expect(set(acc.provider_details.keys()) == set(acc.provider_tokens.keys()), "provider_details matches provider_tokens exactly")
+    conn.close()
+
+    print("#7 & #12: single accountingDate, exact 2^54 across fields, Int64 saturation marks truncated+saturated")
+    orig_home = os.environ.get("HERMES_HOME")
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "state.db"
+            c = sqlite3.connect(db)
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            for i in range(2):
+                c.execute(
+                    "INSERT INTO session_model_usage VALUES (?,'m','nous','',?,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)",
+                    (f"s{i}", 2**53, t_today, t_today),
+                )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            expect(rec["accountingDate"] == hu.day_string(today), "accountingDate emitted for run")
+            expect(rec["todayTotalTokens"] == 2**54, "2 rows x 2^53 -> exact 2^54 in todayTotalTokens")
+            expect(rec["details"]["totals"]["tokens"] == 2**54, "2 rows x 2^53 -> exact 2^54 in details.totals.tokens")
+            expect(rec["providerUsage"]["nous"]["tokens"] == 2**54, "2 rows x 2^53 -> exact 2^54 in providerUsage")
+            expect(rec["modelUsage"]["m"]["inputTokens"] == 2**54, "2 rows x 2^53 -> exact 2^54 in modelUsage")
+            expect(rec["details"]["saturated"] is False and rec["details"]["truncated"] is False, "2^54 is not saturated")
+
+            c = sqlite3.connect(db)
+            for i in range(2, 1024):
+                c.execute(
+                    "INSERT INTO session_model_usage VALUES (?,'m','nous','',?,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)",
+                    (f"s{i}", 2**53, t_today, t_today),
+                )
+            c.commit()
+            c.close()
+            rec2 = hu.build_record(now=now_dt)
+            expect(rec2["todayTotalTokens"] is None, "1024 x 2^53 saturates todayTotalTokens to null")
+            expect(rec2["details"]["totals"]["tokens"] is None, "1024 x 2^53 saturates details.totals.tokens to null")
+            expect(rec2["providerUsage"]["nous"]["tokens"] is None, "1024 x 2^53 saturates providerUsage tokens to null")
+            expect(rec2["details"]["saturated"] is True and rec2["details"]["truncated"] is True, "saturation marks truncated+saturated")
+
+        print("#26: today's user messages counted directly even for session started yesterday")
+        conn = make_memory_conn()
+        conn.execute("INSERT INTO sessions VALUES ('s1', ?, NULL, NULL)", (t_yest,))
+        conn.execute("INSERT INTO messages VALUES ('s1', 'user', ?)", (t_today,))
+        acc = hu.Accumulator()
+        hu.scan_store(conn, acc, today=today, now_epoch=now_dt.timestamp())
+        expect(acc.total_prompts == 1 and acc.today_prompts == 1, f"today_prompts == 1, got {acc.today_prompts}")
+        expect(acc.today_sessions == 1, f"today_sessions == 1 via in-day message union, got {acc.today_sessions}")
+        conn.close()
+
+        print("#27: bounded interval fallback for 100 multi-decade rows completes quickly")
+        conn = make_memory_conn()
+        for i in range(100):
+            conn.execute(
+                "INSERT INTO session_model_usage VALUES (?,'m','nous','',1000,0,0,0,0,0.01,NULL,'estimated',0,?,1,NULL)",
+                (f"s{i}", t_today),
+            )
+        t0 = time.monotonic()
+        acc = hu.Accumulator()
+        hu.scan_store(conn, acc, today=today, now_epoch=now_dt.timestamp())
+        elapsed = time.monotonic() - t0
+        expect(elapsed < 0.5, f"100 rows from epoch 0 completed in {elapsed*1000:.1f}ms (< 500ms)")
+        conn.close()
+
+        print("#28: relative HERMES_HOME works cleanly")
+        with tempfile.TemporaryDirectory() as td:
+            sub = Path(td) / "relprofile"
+            sub.mkdir()
+            c = sqlite3.connect(sub / "state.db")
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.execute("INSERT INTO sessions VALUES ('s1', ?)", (t_today,))
+            c.commit()
+            c.close()
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(COLLECTOR_PATH), "--force"],
+                cwd=td,
+                env={**os.environ, "HERMES_HOME": "relprofile"},
+                capture_output=True,
+                text=True,
+            )
+            expect(proc.returncode == 0, f"relative HERMES_HOME exits 0 (stderr={proc.stderr.strip()})")
+            if proc.returncode == 0:
+                parsed = json.loads(proc.stdout)
+                expect(parsed.get("hasLocalStats") is True and parsed.get("totalSessions") == 1, "relative HERMES_HOME parsed session")
+
+        print("#29: unrelated schema is not treated as usable zero local stats")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE unrelated (x INT)")
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            expect(rec["hasLocalStats"] is False and rec["details"]["truncated"] is True, "unrelated table -> hasLocalStats=False, truncated=True")
+            expect("todayTotalTokens" not in rec and "totalSessions" not in rec, "unavailable sections omitted, not zero")
+
+        print("#30 & #31: empty profile dirs don't consume MAX_STORES; symlinks deduplicated by inode")
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td) / "profiles"
+            pdir.mkdir()
+            for i in range(35):
+                (pdir / f"a_empty_{i:02d}").mkdir()
+            real_dir = pdir / "z_real"
+            real_dir.mkdir()
+            c = sqlite3.connect(real_dir / "state.db")
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.commit()
+            c.close()
+            dup_dir = pdir / "z_dup"
+            dup_dir.mkdir()
+            os.symlink(real_dir / "state.db", dup_dir / "state.db")
+            os.environ["HERMES_HOME"] = td
+            acc = hu.Accumulator()
+            found = hu.store_paths(acc)
+            expect(len(found) == 1 and acc.truncated is False, f"found 1 deduplicated store with truncated=False (got {len(found)}, trunc={acc.truncated})")
+
+        print("#32: invalid SQLite message-day contained instead of aborting")
+        conn = make_memory_conn()
+        conn.execute("INSERT INTO messages VALUES ('s1', 'assistant', -62167219200)")
+        conn.execute(
+            "INSERT INTO session_model_usage VALUES ('s1','m','nous','',50,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)",
+            (t_today, t_today),
+        )
+        acc = hu.Accumulator()
+        hu.scan_store(conn, acc, today=today, now_epoch=now_dt.timestamp())
+        expect(hu.round_scaled_tokens(acc.today_total_tokens_scaled) == 50 and acc.truncated is True, "invalid message day falls back to row times and marks truncated")
+        conn.close()
+
+        print("#33: deduplicated session IDs and partial-session discard at MAX_DAY_GROUPS")
+        conn = make_memory_conn()
+        for i in range(5):
+            conn.execute("INSERT INTO messages VALUES (?, 'assistant', ?)", (f"s{i}", t_yest))
+            conn.execute("INSERT INTO messages VALUES (?, 'assistant', ?)", (f"s{i}", t_today))
+        orig_cap = hu.MAX_DAY_GROUPS
+        hu.MAX_DAY_GROUPS = 5
+        try:
+            acc = hu.Accumulator()
+            w = hu.message_day_weights(conn, ["s0", "s0", "s1", "s2", "s3", "s4"], acc)
+            expect("s0" in w and "s1" in w and "s2" not in w and acc.truncated is True,
+                   f"duplicate s0 deduplicated and partial s2 discarded at cap (keys={sorted(w.keys())})")
+        finally:
+            hu.MAX_DAY_GROUPS = orig_cap
+        conn.close()
+
+        print("#34: single read-only transaction snapshot across WAL concurrent write")
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "state.db"
+            wconn = sqlite3.connect(db, isolation_level=None)
+            wconn.execute("PRAGMA journal_mode = WAL")
+            wconn.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            rconn = hu.connect(db)
+            rconn.execute("BEGIN")
+            c1 = rconn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+            wconn.execute("INSERT INTO sessions VALUES ('s1', ?)", (t_today,))
+            c2 = rconn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+            rconn.execute("ROLLBACK")
+            c3 = rconn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+            rconn.close()
+            wconn.close()
+            expect((c1, c2, c3) == (0, 0, 1), f"read snapshot pinned across concurrent WAL write {(c1, c2, c3)}")
+
+        print("#35: activeDays uses union size of session_days and usage days")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.execute("INSERT INTO sessions VALUES ('s1', ?)", (t_yest,))
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m','nous','',10,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)",
+                (t_today, t_today),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            expect(rec["activeDays"] == 2 and len(rec["activeDates"]) == 2, "activeDays == 2 (union of yesterday session + today usage)")
+
+        print("#45: undated usage row stays in history without fabricating today activity")
+        conn = make_memory_conn()
+        conn.execute(
+            "INSERT INTO session_model_usage VALUES ('s1','m','nous','',42,0,0,0,0,0.01,NULL,'estimated',NULL,NULL,1,NULL)"
+        )
+        acc = hu.Accumulator()
+        hu.scan_store(conn, acc, today=today, now_epoch=now_dt.timestamp())
+        expect(hu.round_scaled_tokens(acc.today_total_tokens_scaled) == 0, "undated row contributes 0 to today")
+        expect(acc.details["tokens"] == 42 and acc.truncated is True, "undated row kept in history and marks coverage incomplete")
+        conn.close()
+
+        print("#46: missing schema token component columns stay null (not zero)")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE session_model_usage (session_id TEXT, model TEXT, input_tokens INTEGER, first_seen REAL, last_seen REAL)")
+            c.execute("INSERT INTO session_model_usage VALUES ('s1','m',18,?,?)", (t_today, t_today))
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            mu = rec["modelUsage"]["m"]
+            expect(
+                mu["inputTokens"] == 18
+                and mu["outputTokens"] is None
+                and mu["cacheReadInputTokens"] is None
+                and mu["cacheCreationInputTokens"] is None,
+                f"missing component columns preserved as null: {mu}",
+            )
+
+        print("#47: Hamilton largest-remainder allocation reconciles todayTokensByModel with todayTotalTokens")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c.execute("INSERT INTO messages VALUES ('s1','assistant',?)", (t_yest,))
+            c.execute("INSERT INTO messages VALUES ('s1','assistant',?)", (t_today,))
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            c.execute("INSERT INTO session_model_usage VALUES ('s1','A','nous','',1,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)", (t_yest, t_today))
+            c.execute("INSERT INTO session_model_usage VALUES ('s1','B','nous','',1,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)", (t_yest, t_today))
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            expect(rec["todayTotalTokens"] == 1, f"todayTotalTokens == 1, got {rec['todayTotalTokens']}")
+            expect(
+                sum(rec["todayTokensByModel"].values()) == rec["todayTotalTokens"],
+                f"todayTokensByModel sum reconciles with todayTotalTokens: {rec['todayTokensByModel']}",
+            )
+
+        print("R2 #3: bounded fixed-point shares scale fast on 10,000 rows with distinct midnight-crossing spans")
+        conn = make_memory_conn()
+        midnight = dt.datetime.combine(today, dt.time.min).timestamp()
+        conn.executemany(
+            "INSERT INTO session_model_usage VALUES (?,'m','nous','',100,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)",
+            [(f"s{i}", midnight - 100.0 - i * 0.0013, midnight + 100.0 + i * 0.0029) for i in range(10000)],
+        )
+        t0 = time.monotonic()
+        acc = hu.Accumulator()
+        hu.scan_store(conn, acc, today=today, now_epoch=now_dt.timestamp())
+        elapsed = time.monotonic() - t0
+        expect(elapsed < 1.5, f"R2 #3: 10,000 distinct subsecond spans completed in {elapsed:.3f}s (< 1.5s)")
+        conn.close()
+
+        print("R2 #6: serialize_record payload fallback reconciles todayTokensByModel and sets truncated=True")
+        big_models = {f"model-{'x' * 90}-{i:02d}": 10 for i in range(64)}
+        big_record = {
+            "schemaVersion": 1,
+            "id": "hermes",
+            "name": "Hermes Agent",
+            "todayTotalTokens": 640,
+            "todayTokensByModel": dict(big_models),
+            "modelUsage": {
+                k: {"inputTokens": 10, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
+                for k in big_models
+            },
+            "activeDates": ["2026-01-01"] * 365,
+            "details": {
+                "truncated": False,
+                "totals": {"tokens": 640},
+                "providers": {f"p-{i}": {"rows": 1, "note": "z" * 4000} for i in range(60)},
+                "tasks": {},
+            },
+        }
+        payload = hu.serialize_record(big_record)
+        parsed_big = json.loads(payload)
+        expect(len(payload.encode("utf-8")) <= hu.MAX_RECORD_BYTES, "R2 #6: serialized payload within 256 KiB")
+        expect(parsed_big["details"]["truncated"] is True, "R2 #6: degradation flags details.truncated=True")
+        if "todayTokensByModel" in parsed_big:
+            expect(
+                sum(parsed_big["todayTokensByModel"].values()) == 640,
+                f"R2 #6: folded todayTokensByModel reconciles with 640 (got {sum(parsed_big['todayTokensByModel'].values())})",
+            )
+        else:
+            expect(True, "R2 #6: stage-2 omitted todayTokensByModel cleanly rather than mis-reconciling")
+
+        print("R2 #7: invalid grouped dates consume budget so partial session is discarded at cap")
+        conn = make_memory_conn()
+        d_m2 = dt.datetime.combine(today - dt.timedelta(days=2), dt.time(12, 0)).timestamp()
+        conn.execute("INSERT INTO messages VALUES ('s1', 'assistant', -62167219200)")  # invalid date
+        conn.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?)", (d_m2,))
+        conn.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?)", (t_yest,))
+        conn.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?)", (t_today,))
+        orig_cap = hu.MAX_DAY_GROUPS
+        hu.MAX_DAY_GROUPS = 2
+        try:
+            acc = hu.Accumulator()
+            w = hu.message_day_weights(conn, ["s1"], acc)
+            expect("s1" not in w and acc.truncated is True, f"R2 #7: partial s1 discarded when invalid date consumes cap ({w})")
+        finally:
+            hu.MAX_DAY_GROUPS = orig_cap
+        conn.close()
+
+        print("R2 #8: mixed null/non-null rows for one model preserve partialComponents + truncated=True")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            c.execute("INSERT INTO session_model_usage VALUES ('s1','m','nous','',18,NULL,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)", (t_today, t_today))
+            c.execute("INSERT INTO session_model_usage VALUES ('s2','m','nous','',0,4,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)", (t_today, t_today))
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            mu = rec["modelUsage"]["m"]
+            expect(mu["inputTokens"] == 18 and mu["outputTokens"] == 4, "R2 #8: observed subtotals kept")
+            expect(mu.get("partialComponents") == ["outputTokens"], f"R2 #8: partialComponents reports outputTokens ({mu})")
+            expect(rec["details"]["truncated"] is True, "R2 #8: partial model marks details.truncated=True")
+
+        print("R2 #10: cost-only usage schema does not fabricate zero token totals")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, estimated_cost_usd REAL,"
+                "cost_status TEXT, first_seen REAL, last_seen REAL)"
+            )
+            c.execute("INSERT INTO session_model_usage VALUES ('s1','m','nous',0.03,'estimated',?,?)", (t_today, t_today))
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            expect(rec["hasLocalStats"] is True, "R2 #10: cost-only store still recognized")
+            expect(abs(rec["details"]["totals"]["estimatedUsd"] - 0.03) < 1e-6, "R2 #10: cost 0.03 preserved")
+            expect(rec["details"]["totals"]["tokens"] is None, "R2 #10: details.totals.tokens is None (not 0)")
+            expect(rec["providerUsage"]["nous"]["tokens"] is None, "R2 #10: provider tokens is None (not 0)")
+            expect("todayTotalTokens" not in rec, "R2 #10: todayTotalTokens omitted when no token counters observed")
+
+        print("R2 #11: extreme dates (0001-01-01 and 9999-12-31) never raise OverflowError")
+        merged_ext = hu.merge_date_intervals([(dt.date.min, dt.date.min), (dt.date.max, dt.date.max)])
+        tail_ext = hu.tail_dates_from_intervals(merged_ext, 10)
+        expect(tail_ext == ["0001-01-01", "9999-12-31"], f"R2 #11: extreme dates handled safely: {tail_ext}")
+
+        print("R2 #12: connect() never creates a missing database file")
+        with tempfile.TemporaryDirectory() as td:
+            missing_db = Path(td) / "vanished.db"
+            raised = False
+            try:
+                hu.connect(missing_db)
+            except (OSError, sqlite3.Error):
+                raised = True
+            expect(raised and not missing_db.exists(), "R2 #12: missing store rejected without creating file")
+
+        print("R2 #14: relative HERMES_HOME with symlink + '..' traverses symlink before '..'")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            (td_p / "expected" / "nested").mkdir(parents=True)
+            c = sqlite3.connect(td_p / "expected" / "state.db")
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.execute("INSERT INTO sessions VALUES ('s1', ?)", (t_today,))
+            c.commit()
+            c.close()
+            (td_p / "linkdir").mkdir()
+            os.symlink(td_p / "expected" / "nested", td_p / "linkdir" / "alias")
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(COLLECTOR_PATH), "--force"],
+                cwd=td,
+                env={**os.environ, "HERMES_HOME": "linkdir/alias/.."},
+                capture_output=True,
+                text=True,
+            )
+            expect(proc.returncode == 0, f"R2 #14: symlink/.. HERMES_HOME exits 0 (stderr={proc.stderr.strip()})")
+            if proc.returncode == 0:
+                r14 = json.loads(proc.stdout)
+                expect(r14.get("hasLocalStats") is True and r14.get("totalSessions") == 1, "R2 #14: found expected/state.db via symlink/..")
+
+        print("R2 #15: undated usage row with today's assistant message uses message-day evidence")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c.execute("INSERT INTO messages VALUES ('s-undated', 'assistant', ?)", (t_today,))
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            c.execute("INSERT INTO session_model_usage VALUES ('s-undated','m','nous','',42,0,0,0,0,0.01,NULL,'estimated',NULL,NULL,1,NULL)")
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            expect(rec["todayTotalTokens"] == 42 and rec["details"]["truncated"] is False,
+                   f"R2 #15: undated row recovered today=42 via message evidence (got {rec.get('todayTotalTokens')}, trunc={rec['details']['truncated']})")
+
+        print("R3 #2: 20,000 undated usage rows x 2,000 message-day groups stays fast (O(rows + groups))")
+        conn = make_memory_conn()
+        # Create 2,000 distinct valid assistant message days (within 1970..today)
+        base_day = today - dt.timedelta(days=1999)
+        conn.executemany(
+            "INSERT INTO messages VALUES ('s-huge', 'assistant', ?)",
+            [(dt.datetime.combine(base_day + dt.timedelta(days=i), dt.time(12, 0)).timestamp(),) for i in range(2000)],
+        )
+        conn.executemany(
+            "INSERT INTO session_model_usage VALUES ('s-huge','m','nous','',10,0,0,0,0,0.0,NULL,'estimated',NULL,NULL,1,NULL)",
+            [() for _ in range(20000)],
+        )
+        t0 = time.monotonic()
+        acc = hu.Accumulator()
+        hu.scan_store(conn, acc, today=today, now_epoch=now_dt.timestamp())
+        elapsed = time.monotonic() - t0
+        expect(elapsed < 1.5, f"R3 #2: 20,000 undated rows x 2,000 groups finished in {elapsed:.3f}s (< 1.5s)")
+        expect(hu.round_scaled_tokens(acc.today_total_tokens_scaled) == 100, f"R3 #2: 200,000 / 2,000 == 100 today tokens, got {hu.round_scaled_tokens(acc.today_total_tokens_scaled)}")
+        conn.close()
+
+        print("R3 #3: mixed observed-token yesterday + cost-only today marks today unavailable and qualifies history/provider")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            c.execute("INSERT INTO session_model_usage VALUES ('s1','mA','nous','',22,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)", (t_yest, t_yest))
+            c.execute("INSERT INTO session_model_usage VALUES ('s2','mB','nous','',NULL,NULL,NULL,NULL,NULL,0.03,NULL,'estimated',?,?,1,NULL)", (t_today, t_today))
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            expect("todayTotalTokens" not in rec, f"R3 #3: cost-only today omits todayTotalTokens (got {rec.get('todayTotalTokens')})")
+            today_bar = [d for d in rec["recentDays"] if d["date"] == hu.day_string(today)][0]
+            yest_bar = [d for d in rec["recentDays"] if d["date"] == hu.day_string(yesterday)][0]
+            expect(today_bar["messageCount"] is None, f"R3 #3: cost-only today bar is None (got {today_bar})")
+            expect(yest_bar["messageCount"] == 22, f"R3 #3: yesterday bar preserves 22 (got {yest_bar})")
+            expect(rec["details"]["totals"]["tokens"] == 22 and rec["details"]["totals"].get("partialTokens") is True,
+                   f"R3 #3: details.totals marks partialTokens=True ({rec['details']['totals']})")
+            expect(rec["providerUsage"]["nous"]["tokens"] == 22 and rec["providerUsage"]["nous"].get("tokensPartial") is True,
+                   f"R3 #3: providerUsage marks tokensPartial=True ({rec['providerUsage']['nous']})")
+            expect(rec["details"]["truncated"] is True, "R3 #3: mixed missing-token store marks details.truncated=True")
+
+        print("R3 #4: undated fallback rejects far-future assistant message timestamps (2099-01-01)")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            t_2099 = dt.datetime(2099, 1, 1, 12, 0, tzinfo=dt.timezone.utc).timestamp()
+            c.execute("INSERT INTO messages VALUES ('s-fut', 'assistant', ?)", (t_today,))
+            c.execute("INSERT INTO messages VALUES ('s-fut', 'assistant', ?)", (t_2099,))
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            c.execute("INSERT INTO session_model_usage VALUES ('s-fut','m','nous','',42,0,0,0,0,0.01,NULL,'estimated',NULL,NULL,1,NULL)")
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            expect(rec["todayTotalTokens"] == 42, f"R3 #4: future 2099 message excluded so all 42 tokens go to today (got {rec.get('todayTotalTokens')})")
+            expect("2099-01-01" not in rec["activeDates"], f"R3 #4: 2099-01-01 not listed as active date ({rec['activeDates']})")
+            expect(rec["details"]["truncated"] is True, "R3 #4: excluded future group flags details.truncated=True")
+
+        print("R4 #2 + R5 #4 + R6 #3: deferred undated apportionment exceeds MAX_MODELS and stays deterministic across PYTHONHASHSEED with pinned clock")
+        with tempfile.TemporaryDirectory() as td:
+            pinned_now = dt.datetime(2026, 6, 15, 12, 0, 0, tzinfo=dt.timezone.utc)
+            pinned_ts = pinned_now.timestamp()
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c.execute("INSERT INTO messages VALUES ('s-small', 'assistant', ?)", (pinned_ts,))
+            c.execute("INSERT INTO messages VALUES ('s-big', 'assistant', ?)", (pinned_ts,))
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            # 68 small models + 1 large model = 69 > MAX_MODELS (64) so overflow fold executes!
+            for i in range(68):
+                c.execute(
+                    "INSERT INTO session_model_usage VALUES ('s-small',?,'nous','',1,0,0,0,0,0.0,NULL,'estimated',NULL,NULL,1,NULL)",
+                    (f"tiny-{i:02d}",),
+                )
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s-big','mega-model','nous','',10000,0,0,0,0,0.0,NULL,'estimated',NULL,NULL,1,NULL)"
+            )
+            c.commit()
+            c.close()
+            # Run without -I so PYTHONHASHSEED is honored, and pass explicit pinned now so
+            # crossing local midnight between child invocations can never compare different days (R6 #3).
+            child_runner = (
+                "import datetime as dt, importlib.util, json, sys; "
+                "spec = importlib.util.spec_from_file_location('hu', sys.argv[1]); "
+                "hu = importlib.util.module_from_spec(spec); "
+                "spec.loader.exec_module(hu); "
+                "rec = hu.build_record(now=dt.datetime.fromisoformat(sys.argv[2])); "
+                "print(json.dumps(rec))"
+            )
+            out_a = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-c", child_runner, str(COLLECTOR_PATH), pinned_now.isoformat()],
+                env={**os.environ, "HERMES_HOME": td, "PYTHONHASHSEED": "1"},
+                text=True,
+            ))
+            out_b = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-c", child_runner, str(COLLECTOR_PATH), pinned_now.isoformat()],
+                env={**os.environ, "HERMES_HOME": td, "PYTHONHASHSEED": "42"},
+                text=True,
+            ))
+            tbm = out_a["todayTokensByModel"]
+            expect(out_a["accountingDate"] == out_b["accountingDate"] == hu.day_string(pinned_now.astimezone().date()),
+                   f"R6 #3: both seeded children share pinned accountingDate ({out_a['accountingDate']} vs {out_b['accountingDate']})")
+            expect(tbm == out_b["todayTokensByModel"],
+                   "R5 #4: todayTokensByModel identical across PYTHONHASHSEED=1 and 42")
+            expect(len(tbm) == hu.MAX_MODELS,
+                   f"R5 #4: overflow fold caps to MAX_MODELS={hu.MAX_MODELS} (got {len(tbm)})")
+            expect(tbm.get("mega-model") == 10000,
+                   f"R5 #4: 10,000-token undated model stays named over 68 1-token models ({tbm.get('mega-model')})")
+            expect(tbm.get("other") == 6,
+                   f"R5 #4: 6 overflow 1-token models folded into 'other' (got {tbm.get('other')})")
+            expect(sum(tbm.values()) == out_a["todayTotalTokens"] == 10068,
+                   "R5 #4: folded undated breakdown reconciles exactly with todayTotalTokens=10068")
+
+        print("R5 #2: fallback span floor uses exact epoch ratio (sub-microsecond partial share floors to 7,999, not 8,000)")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            mid = dt.datetime.combine(today, dt.time.min).timestamp()
+            # Span: 1.0000012s before midnight to 2.0000017s after midnight -> true today share ~7999.999046
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m1','nous','',12000,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)",
+                (mid - 1.0000012, mid + 2.0000017),
+            )
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s2','m2','nous','',NULL,NULL,NULL,NULL,NULL,0.03,NULL,'estimated',?,?,1,NULL)",
+                (t_today, t_today),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            today_bar = [d for d in rec["recentDays"] if d["date"] == hu.day_string(today)][0]
+            expect(rec["todayTotalTokens"] == 7999 and rec.get("todayTokensPartial") is True,
+                   f"R5 #2: exact epoch floor emits 7999 for ~7999.999046 partial share (got {rec.get('todayTotalTokens')})")
+            expect(today_bar["messageCount"] == 7999 and today_bar.get("partial") is True,
+                   f"R5 #2: partial today bar emits 7999 (got {today_bar})")
+
+        print("R5 #3: valid numeric-text timestamps accepted in TEXT-affinity columns; malformed text rejected")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE sessions (id TEXT, started_at TEXT)")
+            c.execute("INSERT INTO sessions VALUES ('s-txt', ?)", (str(t_yest),))
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp TEXT)")
+            c.execute("INSERT INTO messages VALUES ('s-txt', 'assistant', ?)", (str(t_today),))
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            c.execute("INSERT INTO session_model_usage VALUES ('s-txt','m','nous','',42,0,0,0,0,0.01,NULL,'estimated',NULL,NULL,1,NULL)")
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            expect(rec["todayTotalTokens"] == 42, f"R5 #3: numeric-text message timestamp attributes 42 tokens (got {rec.get('todayTotalTokens')})")
+            expect(hu.day_string(yesterday) in rec["activeDates"], f"R5 #3: numeric-text started_at retains yesterday active date ({rec['activeDates']})")
+            expect(rec["details"]["truncated"] is False, "R5 #3: valid numeric-text timestamps do not mark truncated")
+
+            # Malformed text timestamp must NOT be cast to 0 (1970-01-01); must be rejected + mark truncated!
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("INSERT INTO sessions VALUES ('s-mal', 'not-a-number')")
+            c.commit()
+            c.close()
+            rec2 = hu.build_record(now=now_dt)
+            expect("1970-01-01" not in rec2["activeDates"] and rec2["details"]["truncated"] is True,
+                   f"R5 #3: malformed text rejected (no 1970-01-01) and marks truncated ({rec2['activeDates']}, trunc={rec2['details']['truncated']})")
+
+        print("R4 #3: partial daily share floors conservatively (1,499.5 -> 1,499, not 1,500)")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?)", (t_yest,))
+            c.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?)", (t_today,))
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            c.execute("INSERT INTO session_model_usage VALUES ('s1','m1','nous','',2999,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)", (t_yest, t_today))
+            c.execute("INSERT INTO session_model_usage VALUES ('s2','m2','nous','',NULL,NULL,NULL,NULL,NULL,0.03,NULL,'estimated',?,?,1,NULL)", (t_today, t_today))
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            today_bar = [d for d in rec["recentDays"] if d["date"] == hu.day_string(today)][0]
+            yest_bar = [d for d in rec["recentDays"] if d["date"] == hu.day_string(yesterday)][0]
+            expect(rec["todayTotalTokens"] == 1499 and rec.get("todayTokensPartial") is True,
+                   f"R4 #3: partial today floors 1499.5 -> 1499 (got {rec.get('todayTotalTokens')})")
+            expect(today_bar["messageCount"] == 1499 and today_bar.get("partial") is True,
+                   f"R4 #3: partial today bar floors 1499.5 -> 1499 (got {today_bar})")
+            expect(yest_bar["messageCount"] == 1500 and "partial" not in yest_bar,
+                   f"R4 #3: complete yesterday bar retains nearest rounding 1500 (got {yest_bar})")
+            expect(sum(rec["todayTokensByModel"].values()) == 1499,
+                   f"R4 #3: partial todayTokensByModel reconciles with floored 1499 ({rec['todayTokensByModel']})")
+
+        print("R4 #4: assistant message 35h in future rejected by exact +24h epoch cutoff even on same calendar date")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            # Fixed local reference at 12:00 so +35h is 23:00 tomorrow (same date as +24h = 12:00 tomorrow!)
+            ref_local = dt.datetime.combine(today, dt.time(12, 0)).astimezone()
+            ref_epoch = ref_local.timestamp()
+            c.execute("INSERT INTO messages VALUES ('s-35h', 'assistant', ?)", (ref_epoch,))
+            c.execute("INSERT INTO messages VALUES ('s-35h', 'assistant', ?)", (ref_epoch + 35 * 3600,))
+            c.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            c.execute("INSERT INTO session_model_usage VALUES ('s-35h','m','nous','',42,0,0,0,0,0.01,NULL,'estimated',NULL,NULL,1,NULL)")
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=ref_local.astimezone(dt.timezone.utc))
+            expect(rec["todayTotalTokens"] == 42, f"R4 #4: +35h message excluded so all 42 tokens go to today (got {rec.get('todayTotalTokens')})")
+            expect(rec["details"]["truncated"] is True, "R4 #4: excluded +35h message marks details.truncated=True")
+
+        print("R4 #5: invalid non-null sessions.started_at (1e15 -> SQLite NULL date) marks truncated=True")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.execute("INSERT INTO sessions VALUES ('s-bad', 1e15)")
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec = hu.build_record(now=now_dt)
+            expect(rec["totalSessions"] == 1 and rec["activeDays"] == 0, "R4 #5: session counted with 0 valid active days")
+            expect(rec["details"]["truncated"] is True, "R4 #5: invalid non-null started_at (1e15) marks details.truncated=True")
+
+        print("R6 #1: daily session and prompt counts normalize REAL millis & scientific-notation TEXT across all query branches")
+        ref_utc = dt.datetime(2026, 6, 15, 12, 0, 0, tzinfo=dt.timezone.utc)
+        ref_day = ref_utc.astimezone().date()
+        ref_ts = ref_utc.timestamp()
+        for label, ts_val, col_type in [
+            ("REAL millis", ref_ts * 1000.0, "REAL"),
+            ("scientific TEXT seconds", f"{ref_ts:.12e}", "TEXT"),
+            ("scientific TEXT millis", f"{ref_ts * 1000.0:.15e}", "TEXT"),
+        ]:
+            # Branch 1: both sessions + messages (with deduplication on same session ID + _compressed_summary filter)
+            with tempfile.TemporaryDirectory() as td:
+                c = sqlite3.connect(Path(td) / "state.db")
+                c.execute(f"CREATE TABLE sessions (id TEXT, started_at {col_type}, last_activity_at {col_type})")
+                c.execute("INSERT INTO sessions VALUES ('s1', ?, ?)", (ts_val, ts_val))
+                c.execute(f"CREATE TABLE messages (session_id TEXT, role TEXT, timestamp {col_type}, _compressed_summary INTEGER)")
+                c.execute("INSERT INTO messages VALUES ('s1', 'user', ?, 0)", (ts_val,))
+                c.execute("INSERT INTO messages VALUES ('s1', 'user', ?, 1)", (ts_val,))  # compressed summary must stay excluded
+                c.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?, 0)", (ts_val,))
+                c.execute(
+                    "CREATE TABLE session_model_usage ("
+                    "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                    "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                    "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                    "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                    "api_call_count INTEGER, task TEXT)"
+                )
+                c.execute("INSERT INTO session_model_usage VALUES ('s1','m','nous','',42,0,0,0,0,0.01,NULL,'estimated',NULL,NULL,1,NULL)")
+                c.commit()
+                c.close()
+                os.environ["HERMES_HOME"] = td
+                rec = hu.build_record(now=ref_utc)
+                expect(
+                    rec["todaySessions"] == 1
+                    and rec["todayPrompts"] == 1
+                    and rec["todayTotalTokens"] == 42
+                    and hu.day_string(ref_day) in rec["activeDates"]
+                    and rec["details"]["truncated"] is False,
+                    f"R6 #1 ({label}, both tables): sessions=1, prompts=1, tokens=42, activeDate, truncated=False "
+                    f"(got s={rec.get('todaySessions')}, p={rec.get('todayPrompts')}, t={rec.get('todayTotalTokens')}, trunc={rec['details']['truncated']})",
+                )
+
+            # Branch 2: sessions-only table
+            with tempfile.TemporaryDirectory() as td:
+                c = sqlite3.connect(Path(td) / "state.db")
+                c.execute(f"CREATE TABLE sessions (id TEXT, started_at {col_type})")
+                c.execute("INSERT INTO sessions VALUES ('s1', ?)", (ts_val,))
+                c.commit()
+                c.close()
+                os.environ["HERMES_HOME"] = td
+                rec = hu.build_record(now=ref_utc)
+                expect(rec["todaySessions"] == 1 and rec["details"]["truncated"] is False,
+                       f"R6 #1 ({label}, sessions-only): todaySessions=1 (got {rec.get('todaySessions')})")
+
+            # Branch 3: messages-only table (with DISTINCT session deduplication)
+            with tempfile.TemporaryDirectory() as td:
+                c = sqlite3.connect(Path(td) / "state.db")
+                c.execute(f"CREATE TABLE messages (session_id TEXT, role TEXT, timestamp {col_type})")
+                c.execute("INSERT INTO messages VALUES ('s1', 'user', ?)", (ts_val,))
+                c.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?)", (ts_val,))
+                c.commit()
+                c.close()
+                os.environ["HERMES_HOME"] = td
+                rec = hu.build_record(now=ref_utc)
+                expect(rec["todaySessions"] == 1 and rec["todayPrompts"] == 1 and rec["details"]["truncated"] is False,
+                       f"R6 #1 ({label}, messages-only): todaySessions=1, todayPrompts=1 (got s={rec.get('todaySessions')}, p={rec.get('todayPrompts')})")
+
+        print("R6 #2: exact integer binary-ratio span attribution matches ties-to-even and scales well within 30s deadline")
+        mid_ref = hu.day_start_epoch(ref_day)
+        recent_start_ref = ref_day - dt.timedelta(days=hu.WEEK_DAYS - 1)
+        bounds_ref = hu._precompute_recent_bounds(recent_start_ref, ref_day)
+        # Exact 0.5 tie on scaled units: span [-1, +1] around midnight with total=1 -> exact 500,000.0 (even)
+        # Span [-1, +3] around midnight with total=1 -> 1/4 = 250,000 and 3/4 = 750,000
+        # Span [-1, +7] around midnight with total=1 -> 1/8 = 125,000; span [-1, +1] with total=3 on 1/2^1 -> exact ties-to-even test via 1/(2*SHARE_SCALE):
+        tie_even = hu._attribute_row_span_recent(mid_ref - 1.0, mid_ref + 1.0, ref_day - dt.timedelta(days=1), ref_day, 1, recent_start_ref, ref_day, recent_bounds_info=bounds_ref)
+        expect(tie_even == [(ref_day - dt.timedelta(days=1), 500_000, 500_000), (ref_day, 500_000, 500_000)],
+               f"R6 #2: exact half-day split emits 500,000/500,000 (got {tie_even})")
+        # Ties-to-even on exact half of 1 scaled unit: denominator = 4_000_000 (2^2 * 10^6), numerator = 1 * 10^6 -> 0.25;
+        # denominator = 2_000_000 with total=1 -> 0.5 -> ties to even 0; total=3 -> 1.5 -> ties to even 2!
+        tie_end_day = dt.date.fromtimestamp(mid_ref + 1_999_999.0)
+        tie_0 = hu._attribute_row_span_recent(mid_ref - 1.0, mid_ref + 1_999_999.0, ref_day - dt.timedelta(days=1), tie_end_day, 1, recent_start_ref, ref_day, recent_bounds_info=bounds_ref)
+        tie_1 = hu._attribute_row_span_recent(mid_ref - 1.0, mid_ref + 1_999_999.0, ref_day - dt.timedelta(days=1), tie_end_day, 3, recent_start_ref, ref_day, recent_bounds_info=bounds_ref)
+        expect(tie_0[0] == (ref_day - dt.timedelta(days=1), 0, 0) and tie_1[0] == (ref_day - dt.timedelta(days=1), 2, 1),
+               f"R6 #2: exact half ties-to-even (0.5->0, 1.5->2) and floor (0, 1) verified (got {tie_0[0]}, {tie_1[0]})")
+
+        # Throughput probe: 20,000 rows spanning all 7 recent days must complete well under 30s / 32 stores (~0.93s/store)
+        conn_perf = sqlite3.connect(":memory:")
+        conn_perf.row_factory = sqlite3.Row
+        conn_perf.execute(
+            "CREATE TABLE session_model_usage ("
+            "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+            "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+            "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+            "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+            "api_call_count INTEGER, task TEXT)"
+        )
+        p_t0 = hu.day_start_epoch(recent_start_ref) + 1.123456
+        p_t1 = hu.day_start_epoch(ref_day) + 3600.654321
+        conn_perf.executemany(
+            "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (f"s{i}", f"m{i % 4}", "nous", "", 1000, 200, 50, 10, 0, 0.01, None, "estimated", p_t0 + i * 0.000123, p_t1 + i * 0.000456, 1, None)
+                for i in range(20000)
+            ],
+        )
+        conn_perf.commit()
+        acc_perf = hu.Accumulator()
+        t_perf = time.monotonic()
+        hu.scan_store(conn_perf, acc_perf, today=ref_day, now_epoch=ref_ts)
+        perf_elapsed = time.monotonic() - t_perf
+        conn_perf.close()
+        expect(perf_elapsed < 0.90 and acc_perf.truncated is False,
+               f"R6 #2: 20,000 7-day-spanning rows scanned in {perf_elapsed:.3f}s (< 0.90s -> < 28.8s for 32 stores), truncated={acc_perf.truncated}")
+
+        print("R7 #1: active-interval compaction batches by pending count even with >4,096 disjoint intervals")
+        orig_merge = hu.merge_date_intervals
+        merge_calls = {"n": 0}
+
+        def _counted_merge(intervals):
+            merge_calls["n"] += 1
+            return orig_merge(intervals)
+
+        hu.merge_date_intervals = _counted_merge
+        try:
+            conn_disjoint = sqlite3.connect(":memory:")
+            conn_disjoint.row_factory = sqlite3.Row
+            conn_disjoint.execute(
+                "CREATE TABLE session_model_usage ("
+                "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+                "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+                "api_call_count INTEGER, task TEXT)"
+            )
+            disjoint_rows = []
+            for i in range(4100):
+                d = ref_day - dt.timedelta(days=2 * i)
+                ts_d = hu.day_start_epoch(d) + 3600.0
+                disjoint_rows.append((f"s{i}", "m1", "nous", "", 10, 0, 0, 0, 0, 0.0, None, "estimated", ts_d, ts_d, 1, None))
+            older_ts = hu.day_start_epoch(ref_day - dt.timedelta(days=9000)) + 3600.0
+            for i in range(15900):
+                disjoint_rows.append((f"so{i}", "m1", "nous", "", 10, 0, 0, 0, 0, 0.0, None, "estimated", older_ts, older_ts, 1, None))
+            conn_disjoint.executemany(
+                "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                disjoint_rows,
+            )
+            conn_disjoint.commit()
+            acc_disj = hu.Accumulator()
+            t_disj = time.monotonic()
+            hu.scan_store(conn_disjoint, acc_disj, today=ref_day, now_epoch=ref_ts)
+            disj_elapsed = time.monotonic() - t_disj
+            conn_disjoint.close()
+            merged_disj = orig_merge(acc_disj.active_intervals)
+            expect(merge_calls["n"] <= 10 and disj_elapsed < 1.5,
+                   f"R7 #1: 20k rows with 4,101 disjoint dates compacted {merge_calls['n']}x in {disj_elapsed:.3f}s")
+            expect(len(merged_disj) == 4101 and acc_disj.truncated is False,
+                   f"R7 #1: exact union preserves all 4,101 disjoint active days (got {len(merged_disj)}, trunc={acc_disj.truncated})")
+        finally:
+            hu.merge_date_intervals = orig_merge
+
+        print("R7 #2 + R8 #4: indexed messages timestamp & (role, timestamp) with genuine TEXT scientific-notation row stay within 5M VM-op budget")
+        with tempfile.TemporaryDirectory() as td:
+            db_big = Path(td) / "state.db"
+            c = sqlite3.connect(db_big)
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.execute("INSERT INTO sessions VALUES ('s_old', ?)", (1700000000.0,))
+            c.execute("INSERT INTO sessions VALUES ('s_today', ?)", (ref_ts,))
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL, _compressed_summary INTEGER)")
+            c.execute("CREATE INDEX idx_ts ON messages(timestamp)")
+            c.execute("CREATE INDEX idx_role_ts ON messages(role, timestamp)")
+            c.execute("CREATE INDEX idx_expr_ignore ON messages(lower(role), timestamp)")
+            base_old = 1700000000.0
+            raw_sci = f"{ref_ts:.12e}"
+            sci_text_val = raw_sci[:6] + "_" + raw_sci[6:]  # accepted by clean_epoch(), retained as TEXT by SQLite REAL affinity (R8 #4)
+            mrows = [("s_old", "user" if i % 2 == 0 else "assistant", base_old + i, 0) for i in range(800000)]
+            mrows.append(("s_today", "user", ref_ts, 0))
+            mrows.append(("s_today_ms", "user", ref_ts * 1000.0, 0))
+            mrows.append(("s_today_txt", "user", sci_text_val, 0))
+            mrows.append(("s_today_comp", "user", ref_ts, 1))
+            c.executemany("INSERT INTO messages VALUES (?,?,?,?)", mrows)
+            c.commit()
+            stored_type = c.execute("SELECT typeof(timestamp) FROM messages WHERE session_id = 's_today_txt'").fetchone()[0]
+            c.close()
+            expect(stored_type == "text", f"R8 #4: s_today_txt stored as SQLite text (got {stored_type!r})")
+
+            conn_big = hu.connect(db_big)
+            acc_big = hu.Accumulator()
+            t_big = time.monotonic()
+            hu.scan_store(conn_big, acc_big, today=ref_day, now_epoch=ref_ts)
+            big_elapsed = time.monotonic() - t_big
+            conn_big.close()
+            expect(
+                acc_big.has_messages_section is True
+                and acc_big.truncated is False
+                and acc_big.today_sessions == 4
+                and acc_big.today_prompts == 3
+                and acc_big.total_prompts == 400003,
+                f"R7 #2 + R8 #4: 800k indexed messages completed in {big_elapsed:.3f}s within 5M op budget "
+                f"(has_msg={acc_big.has_messages_section}, trunc={acc_big.truncated}, s={acc_big.today_sessions}, p={acc_big.today_prompts}, tot={acc_big.total_prompts})",
+            )
+
+        print("R8 #1: unindexed 250k historical messages stay within 5M VM-op budget via the lean UDF scan")
+        with tempfile.TemporaryDirectory() as td:
+            db_unidx = Path(td) / "state.db"
+            c = sqlite3.connect(db_unidx)
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.execute("INSERT INTO sessions VALUES ('s_old', ?)", (1700000000.0,))
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            base_old = 1700000000.0
+            mrows = [("s_old", "user" if i % 2 == 0 else "assistant", base_old + i) for i in range(250000)]
+            mrows.append(("s_today", "user", ref_ts))
+            c.executemany("INSERT INTO messages VALUES (?,?,?)", mrows)
+            c.commit()
+            c.close()
+            conn_u = hu.connect(db_unidx)
+            acc_u = hu.Accumulator()
+            hu.scan_store(conn_u, acc_u, today=ref_day, now_epoch=ref_ts)
+            conn_u.close()
+            expect(
+                acc_u.has_messages_section is True
+                and acc_u.truncated is False
+                and acc_u.today_sessions == 1
+                and acc_u.today_prompts == 1
+                and acc_u.total_prompts == 125001,
+                f"R8 #1: 250k unindexed messages succeeded within 5M op budget "
+                f"(has_msg={acc_u.has_messages_section}, trunc={acc_u.truncated}, s={acc_u.today_sessions}, p={acc_u.today_prompts}, tot={acc_u.total_prompts})",
+            )
+
+        print("R8 #2: separate role and timestamp indexes force INDEXED BY timestamp on daily prompts while keeping role index for all-time")
+        with tempfile.TemporaryDirectory() as td:
+            db_sep = Path(td) / "state.db"
+            c = sqlite3.connect(db_sep)
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c.execute("CREATE INDEX idx_role_only ON messages(role)")
+            c.execute("CREATE INDEX idx_ts_only ON messages(timestamp)")
+            base_old = 1700000000.0
+            mrows = [("s_old", "user" if i % 2 == 0 else "assistant", base_old + i) for i in range(800000)]
+            mrows.append(("s_today", "user", ref_ts))
+            c.executemany("INSERT INTO messages VALUES (?,?,?)", mrows)
+            c.commit()
+            c.close()
+            conn_s = hu.connect(db_sep)
+            acc_s = hu.Accumulator()
+            hu.scan_store(conn_s, acc_s, today=ref_day, now_epoch=ref_ts)
+            conn_s.close()
+            expect(
+                acc_s.has_messages_section is True
+                and acc_s.truncated is False
+                and acc_s.today_sessions == 1
+                and acc_s.today_prompts == 1
+                and acc_s.total_prompts == 400001,
+                f"R8 #2: 800k messages with separate role & timestamp indexes succeeded within 5M op budget "
+                f"(has_msg={acc_s.has_messages_section}, trunc={acc_s.truncated}, s={acc_s.today_sessions}, p={acc_s.today_prompts}, tot={acc_s.total_prompts})",
+            )
+
+        print("R8 #3: timestamp COLLATE NOCASE uses BINARY range indexes via COLLATE BINARY; incompatible role collation composite rejected")
+        with tempfile.TemporaryDirectory() as td:
+            db_coll = Path(td) / "state.db"
+            c = sqlite3.connect(db_coll)
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL COLLATE NOCASE)")
+            c.execute("CREATE INDEX idx_ts_bin ON messages(timestamp COLLATE BINARY)")
+            c.execute("CREATE INDEX idx_rt_bin ON messages(role, timestamp COLLATE BINARY)")
+            base_old = 1700000000.0
+            mrows = [("s_old", "user" if i % 2 == 0 else "assistant", base_old + i) for i in range(800000)]
+            mrows.append(("s_today", "user", ref_ts))
+            c.executemany("INSERT INTO messages VALUES (?,?,?)", mrows)
+            c.commit()
+            c.close()
+            conn_c = hu.connect(db_coll)
+            acc_c = hu.Accumulator()
+            hu.scan_store(conn_c, acc_c, today=ref_day, now_epoch=ref_ts)
+            conn_c.close()
+            expect(
+                acc_c.has_messages_section is True
+                and acc_c.truncated is False
+                and acc_c.today_sessions == 1
+                and acc_c.today_prompts == 1
+                and acc_c.total_prompts == 400001,
+                f"R8 #3a: timestamp COLLATE NOCASE with BINARY indexes succeeded within 5M op budget "
+                f"(has_msg={acc_c.has_messages_section}, trunc={acc_c.truncated}, s={acc_c.today_sessions}, p={acc_c.today_prompts}, tot={acc_c.total_prompts})",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            db_role_coll = Path(td) / "state.db"
+            c = sqlite3.connect(db_role_coll)
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT COLLATE NOCASE, timestamp REAL)")
+            c.execute("CREATE INDEX idx_rt_incompat ON messages(role COLLATE BINARY, timestamp COLLATE BINARY)")
+            c.execute("CREATE INDEX idx_ts_compat ON messages(timestamp COLLATE BINARY)")
+            c.execute("INSERT INTO messages VALUES ('s_upper', 'USER', ?)", (ref_ts,))
+            c.commit()
+            c.close()
+            conn_rc = hu.connect(db_role_coll)
+            single_i, prompt_i = hu._select_window_indexes(conn_rc, "messages", "timestamp", include_role_composite=True)
+            acc_rc = hu.Accumulator()
+            hu.scan_store(conn_rc, acc_rc, today=ref_day, now_epoch=ref_ts)
+            conn_rc.close()
+            expect(
+                single_i == "idx_ts_compat" and prompt_i == "idx_ts_compat",
+                f"R8 #3b: incompatible role COLLATE BINARY composite rejected in favor of standalone timestamp index ({single_i}, {prompt_i})",
+            )
+            expect(
+                acc_rc.today_prompts == 1 and acc_rc.total_prompts == 1 and acc_rc.truncated is False,
+                f"R8 #3b: role COLLATE NOCASE equality semantics preserved for 'USER' (today={acc_rc.today_prompts}, tot={acc_rc.total_prompts}, trunc={acc_rc.truncated})",
+            )
+
+        print("R9 #1: WITHOUT ROWID PRIMARY KEY range accepted via USING PRIMARY KEY on 800k messages")
+        with tempfile.TemporaryDirectory() as td:
+            db_wr = Path(td) / "state.db"
+            c = sqlite3.connect(db_wr)
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL PRIMARY KEY) WITHOUT ROWID")
+            c.execute("CREATE INDEX idx_wr_role ON messages(role)")
+            base_old = 1700000000.0
+            mrows = [("s_old", "user" if i % 2 == 0 else "assistant", base_old + i) for i in range(800000)]
+            mrows.append(("s_today", "user", ref_ts))
+            c.executemany("INSERT INTO messages VALUES (?,?,?)", mrows)
+            c.commit()
+            c.close()
+            conn_wr = hu.connect(db_wr)
+            wr_single, wr_prompt = hu._select_window_indexes(conn_wr, "messages", "timestamp", include_role_composite=True)
+            acc_wr = hu.Accumulator()
+            hu.scan_store(conn_wr, acc_wr, today=ref_day, now_epoch=ref_ts)
+            conn_wr.close()
+            expect(
+                wr_single is not None and wr_prompt is not None,
+                f"R9 #1: WITHOUT ROWID primary key verified as usable range index ({wr_single}, {wr_prompt})",
+            )
+            expect(
+                acc_wr.has_messages_section is True
+                and acc_wr.truncated is False
+                and acc_wr.today_sessions == 1
+                and acc_wr.today_prompts == 1
+                and acc_wr.total_prompts == 400001,
+                f"R9 #1: 800k WITHOUT ROWID messages completed within 5M op budget "
+                f"(has_msg={acc_wr.has_messages_section}, trunc={acc_wr.truncated}, s={acc_wr.today_sessions}, p={acc_wr.today_prompts}, tot={acc_wr.total_prompts})",
+            )
+
+        print("R9 #2: TEXT-affinity indexed timestamp is read through lexicographic index ranges within 5M op budget")
+        with tempfile.TemporaryDirectory() as td:
+            db_txt = Path(td) / "state.db"
+            c = sqlite3.connect(db_txt)
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp TEXT)")
+            c.execute("CREATE INDEX idx_txt_role ON messages(role)")
+            c.execute("CREATE INDEX idx_txt_ts ON messages(timestamp)")
+            base_old = 1700000000.0
+            mrows = [("s_old", "user" if i % 2 == 0 else "assistant", str(base_old + i)) for i in range(350000)]
+            mrows.append(("s_today", "user", str(ref_ts)))
+            c.executemany("INSERT INTO messages VALUES (?,?,?)", mrows)
+            c.commit()
+            c.close()
+            conn_txt = hu.connect(db_txt)
+            txt_single, txt_prompt = hu._select_window_indexes(conn_txt, "messages", "timestamp", include_role_composite=True)
+            acc_txt = hu.Accumulator()
+            hu.scan_store(conn_txt, acc_txt, today=ref_day, now_epoch=ref_ts)
+            conn_txt.close()
+            expect(
+                txt_single is None and txt_prompt is None,
+                f"R9 #2: TEXT-affinity timestamp skips forced range index selection ({txt_single}, {txt_prompt})",
+            )
+            expect(
+                acc_txt.has_messages_section is True
+                and acc_txt.truncated is False
+                and acc_txt.today_sessions == 1
+                and acc_txt.today_prompts == 1
+                and acc_txt.total_prompts == 175001,
+                f"R9 #2: 350k indexed TEXT messages completed within 5M op budget "
+                f"(has_msg={acc_txt.has_messages_section}, trunc={acc_txt.truncated}, s={acc_txt.today_sessions}, p={acc_txt.today_prompts}, tot={acc_txt.total_prompts})",
+            )
+
+        print("R10 #1: sparse TEXT-affinity timestamp (800k NULLs + 1 today) skips NULLs via lexicographic index ranges within 5M op budget")
+        with tempfile.TemporaryDirectory() as td:
+            db_nulls = Path(td) / "state.db"
+            c = sqlite3.connect(db_nulls)
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp TEXT)")
+            c.execute("CREATE INDEX idx_null_role ON messages(role)")
+            c.execute("CREATE INDEX idx_null_ts ON messages(timestamp)")
+            mrows = [("s_old", "user" if i % 2 == 0 else "assistant", None) for i in range(800000)]
+            mrows.append(("s_today", "user", str(ref_ts)))
+            c.executemany("INSERT INTO messages VALUES (?,?,?)", mrows)
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_nulls = hu.build_record(now=ref_utc)
+            expect(
+                rec_nulls is not None
+                and rec_nulls.get("todaySessions") == 1
+                and rec_nulls.get("todayPrompts") == 1
+                and rec_nulls.get("totalPrompts") == 400001
+                and rec_nulls["details"]["truncated"] is False,
+                f"R10 #1: 800k NULL TEXT messages succeeded via build_record() "
+                f"(s={rec_nulls.get('todaySessions') if rec_nulls else None}, p={rec_nulls.get('todayPrompts') if rec_nulls else None}, tot={rec_nulls.get('totalPrompts') if rec_nulls else None}, trunc={rec_nulls['details']['truncated'] if rec_nulls else None})",
+            )
+
+        print("R10 #2: text-heavy WITHOUT ROWID REAL PRIMARY KEY (350k underscore-text + 1 today numeric) stays within 5M op budget")
+        with tempfile.TemporaryDirectory() as td:
+            db_mix = Path(td) / "state.db"
+            c = sqlite3.connect(db_mix)
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL PRIMARY KEY) WITHOUT ROWID")
+            c.execute("CREATE INDEX idx_mix_role ON messages(role)")
+            mrows = [("s_old", "user" if i % 2 == 0 else "assistant", f"{160000000 + i}_0") for i in range(350000)]
+            mrows.append(("s_today", "user", ref_ts))
+            c.executemany("INSERT INTO messages VALUES (?,?,?)", mrows)
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_mix = hu.build_record(now=ref_utc)
+            expect(
+                rec_mix is not None
+                and rec_mix.get("todaySessions") == 1
+                and rec_mix.get("todayPrompts") == 1
+                and rec_mix.get("totalPrompts") == 175001
+                and rec_mix["details"]["truncated"] is False,
+                f"R10 #2: 350k text-heavy WITHOUT ROWID REAL PK succeeded via build_record() "
+                f"(s={rec_mix.get('todaySessions') if rec_mix else None}, p={rec_mix.get('todayPrompts') if rec_mix else None}, tot={rec_mix.get('totalPrompts') if rec_mix else None}, trunc={rec_mix['details']['truncated'] if rec_mix else None})",
+            )
+
+        print("R11 #1: dense TEXT-affinity histories (590k indexed + 540k role-only) stay within 5M VM-op budget")
+        with tempfile.TemporaryDirectory() as td:
+            db_dense_idx = Path(td) / "state.db"
+            c = sqlite3.connect(db_dense_idx)
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp TEXT)")
+            c.execute("CREATE INDEX idx_d_role ON messages(role)")
+            c.execute("CREATE INDEX idx_d_ts ON messages(timestamp)")
+            base_old = 1700000000.0
+            mrows = [("s_old", "user" if i % 2 == 0 else "assistant", str(base_old + i)) for i in range(590000)]
+            mrows.append(("s_today", "user", str(ref_ts)))
+            c.executemany("INSERT INTO messages VALUES (?,?,?)", mrows)
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_di = hu.build_record(now=ref_utc)
+            expect(
+                rec_di is not None
+                and rec_di.get("todaySessions") == 1
+                and rec_di.get("todayPrompts") == 1
+                and rec_di.get("totalPrompts") == 295001
+                and rec_di["details"]["truncated"] is False,
+                f"R11 #1a: 590k indexed dense TEXT succeeded via lexicographic index ranges "
+                f"(s={rec_di.get('todaySessions') if rec_di else None}, p={rec_di.get('todayPrompts') if rec_di else None}, tot={rec_di.get('totalPrompts') if rec_di else None}, trunc={rec_di['details']['truncated'] if rec_di else None})",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            db_dense_un = Path(td) / "state.db"
+            c = sqlite3.connect(db_dense_un)
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp TEXT)")
+            c.execute("CREATE INDEX idx_du_role ON messages(role)")
+            base_old = 1700000000.0
+            mrows = [("s_old", "user" if i % 2 == 0 else "assistant", str(base_old + i)) for i in range(540000)]
+            mrows.append(("s_today", "user", str(ref_ts)))
+            c.executemany("INSERT INTO messages VALUES (?,?,?)", mrows)
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_du = hu.build_record(now=ref_utc)
+            expect(
+                rec_du is not None
+                and rec_du.get("todaySessions") == 1
+                and rec_du.get("todayPrompts") == 1
+                and rec_du.get("totalPrompts") == 270001
+                and rec_du["details"]["truncated"] is False,
+                f"R11 #1b: 540k role-only dense TEXT succeeded via the lean scan (no timestamp index) "
+                f"(s={rec_du.get('todaySessions') if rec_du else None}, p={rec_du.get('todayPrompts') if rec_du else None}, tot={rec_du.get('totalPrompts') if rec_du else None}, trunc={rec_du['details']['truncated'] if rec_du else None})",
+            )
+
+        print("R12/R13/R14: sessions and prompts share one in-window scan; indexed TEXT timestamps are read through lexicographic index ranges")
+        day_start = hu.day_start_epoch(ref_day)
+        day_end = hu.day_start_epoch(ref_day + dt.timedelta(days=1))  # the collector's own calendar bounds
+        txt_ddl = "CREATE TABLE messages (session_id TEXT, role TEXT, timestamp TEXT)"
+        comp_ddl = (
+            "CREATE TABLE messages (a INTEGER, b TEXT, session_id TEXT, role TEXT, timestamp TEXT,"
+            " PRIMARY KEY (a, b)) WITHOUT ROWID"
+        )
+
+        def comp_rows(rows: list[tuple]) -> list[tuple]:
+            return [(i, "k") + r for i, r in enumerate(rows)]
+
+        txt_idx = ["CREATE INDEX idx_r12_role ON messages(role)", "CREATE INDEX idx_r12_ts ON messages(timestamp)"]
+        sparse_one = [("s_today", "user", str(ref_ts))]
+        r12_sessions = [("s_old", str(1700000000.0)), ("s_only", str(ref_ts))] + [
+            (f"s_t{i}", str(ref_ts)) for i in range(31)
+        ]
+        sci_old = [("s_old", "user" if i % 2 == 0 else "assistant", f"{1700000000 + i:.9e}") for i in range(2000)]
+        sci_today = [
+            ("s_today", "user", f"{ref_ts:.9e}"),
+            ("s_today", "user", f"{ref_ts:.12e}"),
+            ("s_today", "user", f"{ref_ts * 1000:.12e}"),
+            ("s_today", "user", f"{int(ref_ts)}.5e0"),
+            ("s_today", "user", str(int(ref_ts)).translate(str.maketrans("0123456789", OTHER_SCRIPT_DIGITS[2]))),
+        ]
+        t0 = int(day_start)
+        arabic = str.maketrans("0123456789", OTHER_SCRIPT_DIGITS[0])
+        today_digits = str(int(ref_ts))
+        utf16_rows = [
+            ("s_today", "user", str(t0).translate(arabic)),
+            ("s_today", "user", today_digits[:-2] + today_digits[-2:].translate(arabic)),
+            ("s_old", "assistant", str(1700000000)),
+        ]
+        # (label, ddl, indexes, rows, with sessions table, want (sessions, prompts, total), want shape,
+        #  optional insert sql, optional flag that few rows sit inside today's ranges, optional encoding)
+        cases = [
+            ("R12 #1a (timestamp, session_id) index, 500k old + 75k today", txt_ddl,
+             ["CREATE INDEX idx_r12_role ON messages(role)",
+              "CREATE INDEX idx_r12_ts_sid ON messages(timestamp, session_id)"],
+             text_history(500000) + text_today(75000, day_start, day_end), True, (32, 37500, 287500), "ranged"),
+            ("R12 #1b timestamp-only index, 325k old + 155k today, no NULLs", txt_ddl, txt_idx,
+             text_history(325000) + text_today(155000, day_start, day_end), True, (32, 77500, 240000), "ranged"),
+            ("R12 #1b messages-only (no sessions table)", txt_ddl, txt_idx,
+             text_history(325000) + text_today(155000, day_start, day_end), False, (31, 77500, 240000), "ranged"),
+            ("R12 #1c timestamp-only index, 325k old + 155k today + 50k NULLs", txt_ddl, txt_idx,
+             text_history(325000) + text_today(155000, day_start, day_end) + text_nulls(50000), True,
+             (32, 77500, 265000), "ranged"),
+            ("R12 #2a WITHOUT ROWID INTEGER PRIMARY KEY, 800k NULLs + 1 today",
+             "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, timestamp TEXT) WITHOUT ROWID",
+             txt_idx, [(i + 1, "s_null", "user" if i % 2 == 0 else "assistant", None) for i in range(800000)]
+             + [(800001, "s_today", "user", str(ref_ts))], True, (33, 1, 400001), "ranged"),
+            ("R12 #2b user column named rowid, 800k NULLs + 1 today",
+             "CREATE TABLE messages (rowid TEXT, session_id TEXT, role TEXT, timestamp TEXT)", txt_idx,
+             [("x",) + r for r in text_nulls(800000)] + [("x",) + sparse_one[0]], True, (33, 1, 400001), "ranged"),
+            ("R12 #2c all three rowid aliases shadowed, 800k NULLs + 1 today",
+             "CREATE TABLE messages (rowid TEXT, _rowid_ TEXT, oid TEXT, session_id TEXT, role TEXT, timestamp TEXT)",
+             txt_idx, [("x", "y", "z") + r for r in text_nulls(800000)] + [("x", "y", "z") + sparse_one[0]],
+             True, (33, 1, 400001), "ranged"),
+            ("R12 #3 sparse scale-up, 1.2M NULLs + 1 today", txt_ddl, txt_idx,
+             text_nulls(1200000) + sparse_one, True, (33, 1, 600001), "ranged"),
+            ("R13 #1a prefix-deleted: 1.2M NULLs + 1 today at rowids 8,000,001..9,200,001", txt_ddl, txt_idx,
+             [(8000001 + i,) + r for i, r in enumerate(text_nulls(1200000) + sparse_one)], True,
+             (33, 1, 600001), "ranged",
+             "INSERT INTO messages (rowid, session_id, role, timestamp) VALUES (?,?,?,?)"),
+            ("R13 #1b WITHOUT ROWID composite PRIMARY KEY, 1.2M NULLs + 1 today", comp_ddl, txt_idx,
+             comp_rows(text_nulls(1200000) + sparse_one), True, (33, 1, 600001), "ranged"),
+            ("R13 #1c WITHOUT ROWID composite PRIMARY KEY, 800k dense rows", comp_ddl, txt_idx,
+             comp_rows(text_history(800000)), True, (32, 0, 400000), "ranged"),
+            ("R13 #1d composite PRIMARY KEY, 1.2M NULLs + 19,998 old + 1 today", comp_ddl, txt_idx,
+             comp_rows(text_nulls(1200000) + text_history(19998) + sparse_one), True, (33, 1, 610000), "ranged"),
+            ("R14 #1 composite PRIMARY KEY, 890k dense rows, no NULLs", comp_ddl, txt_idx,
+             comp_rows(text_history(890000) + sparse_one), True, (33, 1, 445001), "ranged"),
+            ("R14 #2 composite PRIMARY KEY, 1.2M NULLs + 19,999 old + 1 today (20,000 non-NULL)", comp_ddl, txt_idx,
+             comp_rows(text_nulls(1200000) + text_history(19999) + sparse_one), True, (33, 1, 610001), "ranged"),
+            ("R14 #3 sparse rowids: NULLs at 1..1.2M, 62 non-NULL at 2,000,001..63,000,001", txt_ddl, txt_idx,
+             [(1 + i,) + r for i, r in enumerate(text_nulls(1200000))]
+             + [(2000001 + 1000000 * k,) + r for k, r in enumerate(text_history(61) + sparse_one)], True,
+             (33, 1, 600032), "ranged",
+             "INSERT INTO messages (rowid, session_id, role, timestamp) VALUES (?,?,?,?)"),
+            ("R14 #4 890k ISO-like text timestamps (not float()-parsable) + 1 epoch row today", txt_ddl, txt_idx,
+             [("s_old", "user" if i % 2 == 0 else "assistant", f"2026-06-14 {i % 24:02d}:{i % 60:02d}:00")
+              for i in range(890000)] + sparse_one, True, (33, 1, 445001), "ranged"),
+            ("R14 #5 scientific-notation and full-width-digit text: 2,000 old + 5 today", txt_ddl, txt_idx,
+             sci_old + sci_today, True, (33, 5, 1005), "ranged"),
+            ("R15 #1 values one tick below midnight that float() rounds up to midnight", txt_ddl, txt_idx,
+             [("s_today", "user", f"{t0 - 1}.9999999999"), ("s_today", "user", f"{t0 * 1000 - 1}.999999")],
+             False, (1, 2, 2), "ranged"),
+            ("R15 #2 UTF-16LE store: Arabic-Indic and mixed-script digits", txt_ddl, txt_idx, utf16_rows,
+             False, (1, 2, 2), "lean", None, False, "UTF-16le"),
+            ("R15 #2 UTF-16BE store: Arabic-Indic and mixed-script digits", txt_ddl, txt_idx, utf16_rows,
+             False, (1, 2, 2), "lean", None, False, "UTF-16be"),
+            ("R15 #3 composite PRIMARY KEY, 800k old scientific timestamps + 1 today", comp_ddl, txt_idx,
+             comp_rows([("s_old", "user" if i % 2 == 0 else "assistant", f"{1700000000 + i:.9e}")
+                        for i in range(800000)] + sparse_one), True, (33, 1, 400001), "ranged"),
+            ("R15 #6 800k old scientific timestamps with two significant digits ('1.7e+09') + 1 today", comp_ddl, txt_idx,
+             comp_rows([("s_old", "user" if i % 2 == 0 else "assistant", f"{1700000000 + i:.1e}")
+                        for i in range(800000)] + sparse_one), True, (33, 1, 400001), "ranged"),
+            ("R15 #7 800k future-dated timestamps (1800000000..) + 1 today", comp_ddl, txt_idx,
+             comp_rows([("s_old", "user" if i % 2 == 0 else "assistant", str(1800000000 + i))
+                        for i in range(800000)] + sparse_one), True, (33, 1, 400001), "ranged"),
+            ("R16 #1 800k historical exponent timestamps '1e+09' + 1 today", comp_ddl, txt_idx,
+             comp_rows([("s_old", "user" if i % 2 == 0 else "assistant", "1e+09") for i in range(800000)]
+                       + sparse_one), True, (33, 1, 400001), "ranged"),
+            ("R15 #4 mixed-script digits, Unicode whitespace and a numeric BLOB", txt_ddl, txt_idx,
+             [("s_today", "user", today_digits[:-2] + today_digits[-2:].translate(arabic)),
+              ("s_today", "user", today_digits[:5] + "." + today_digits[5:].translate(arabic) + "e5"),
+              ("s_today", "user", chr(0xA0) + today_digits),
+              ("s_today", "user", today_digits + chr(0x3000)),
+              ("s_today", "user", sqlite3.Binary(today_digits.encode())),
+              ("s_old", "assistant", str(1700000000))], False, (1, 5, 5), "ranged"),
+        ]
+        for case in cases:
+            label, ddl, idxs, rows, with_sessions, want, want_shape = case[:7]
+            insert = case[7] if len(case) > 7 else None
+            few_in_range = case[8] if len(case) > 8 else (want_shape == "ranged" and want[1] <= 10)
+            encoding = case[9] if len(case) > 9 else None
+            with tempfile.TemporaryDirectory() as td:
+                db_tc = seed_text_store(td, ddl, idxs, rows, r12_sessions if with_sessions else None, insert, encoding)
+                os.environ["HERMES_HOME"] = td
+                rec_tc = hu.build_record(now=ref_utc)
+                got = (
+                    None if rec_tc is None else (
+                        rec_tc.get("todaySessions"), rec_tc.get("todayPrompts"), rec_tc.get("totalPrompts"),
+                        rec_tc["details"]["truncated"],
+                    )
+                )
+                expect(got == (*want, False), f"{label}: sessions/prompts/total/truncated {got} (want {(*want, False)})")
+                conn_tc = hu.connect(db_tc)
+                # Few rows fall inside today's ranges, so the in-window query must answer without
+                # scanning the table: a table scan is aborted by the per-statement VM-op cap.
+                shape, scan, n_clauses, _ = window_scan(
+                    conn_tc, "messages", ref_ts, day_start, day_end, NO_SCAN_CAP if few_in_range else None
+                )
+                conn_tc.close()
+                expect(shape == want_shape, f"{label}: {shape} scan built from {n_clauses} clauses (want {want_shape})")
+                if few_in_range:
+                    expect(scan is not None and scan["p"] == want[1],
+                           f"{label}: in-window query answered {dict(scan) if scan else None} under a "
+                           f"{NO_SCAN_CAP:,} VM-op cap per statement")
+
+        # Range-level checks use fixed epoch bounds, so they hold in any host timezone:
+        #   fine window:    2026-06-15 in UTC-7                          [1781506800, 1781593200)
+        #   coarse window:  2027-01-15 in UTC-8, a day that starts just below 1.8e9   [1799996400, 1800082800)
+        #   widest window:  the whole-minute start with the most ranges between 1e9 and 2e9
+        print("R14 #6 + R15 #5 + R16 #2: the text ranges are pairwise disjoint, select every float()-parsable spelling of an in-window timestamp exactly once, skip historical and future values, and are used only in UTF-8 databases")
+        conn_f = sqlite3.connect(":memory:", isolation_level=None)
+        conn_f.row_factory = sqlite3.Row
+        conn_f.execute("CREATE TABLE messages (timestamp TEXT)")
+        conn_f.execute("CREATE INDEX idx_ts ON messages(timestamp)")
+
+        def ranges_of(lo: float, hi: float):
+            branches = hu._text_window_branches("timestamp", lo, hi)
+            sql = " UNION ALL ".join(f"SELECT rowid FROM messages INDEXED BY idx_ts WHERE {cond}" for cond, _ in branches)
+            return sql, [p for _, ps in branches for p in ps], branches
+
+        def hits_of(sql: str, params: list, form) -> int:
+            conn_f.execute("DELETE FROM messages")
+            conn_f.execute("INSERT INTO messages VALUES (?)", (form,))
+            return int(conn_f.execute(f"SELECT COUNT(*) FROM ({sql})", params).fetchone()[0])
+
+        fine = (1781506800.0, 1781593200.0)
+        coarse = (1799996400.0, 1800082800.0)
+        widest = (1234563540.0, 1234563540.0 + 86400.0)
+        for name, (lo, hi) in (("fine", fine), ("coarse", coarse), ("widest", widest)):
+            sql, params, branches = ranges_of(lo, hi)
+            # pairwise disjoint: Python compares these bounds in code point order, UTF-8 in byte order
+            low_key = "timestamp COLLATE BINARY"
+            spans = sorted(
+                (("", ps[0]) if cond.startswith(f"{low_key} < ?") else (ps[0], None) if cond.endswith(">= ?") else (ps[0], ps[1]))
+                for cond, ps in branches
+            )
+            overlap = [(a1, b1, a2) for (a1, b1), (a2, _) in zip(spans, spans[1:]) if a2 < (b1 or "\U0010ffff")]
+            empty = [(a, b) for a, b in spans if b is not None and a >= b]
+            expect(not overlap and not empty,
+                   f"R16 #2 ({name} window): {len(branches)} ranges are pairwise disjoint and non-empty "
+                   f"(overlapping: {overlap[:3]}, empty: {empty[:3]})")
+            expect(2 * len(params) + 24 <= 2000,
+                   f"R16 ({name} window): a sessions+messages query binds {2 * len(params) + 24} parameters, under this "
+                   f"SQLite build's limit of 2,000 ({len(branches)} ranges per table)")
+
+        for name, (lo, hi) in (("fine", fine), ("coarse", coarse)):
+            sql, params, branches = ranges_of(lo, hi)
+            first = int(lo)
+            picked = random.Random(20260615)
+            moments = [first, first + 1, first + 43200, int(hi) - 1]
+            if name == "fine":
+                moments += [first + picked.randrange(86400) for _ in range(10)]
+            fuzz = random.Random(181506800)
+            candidates = [form for moment in moments for form in text_forms(float(moment))]
+            candidates += [
+                random_text_form(fuzz, (lo + fuzz.random() * 86399.9) * fuzz.choice((1, 1, 1000, 10 ** fuzz.randint(-6, 6))))
+                for _ in range(12000 if name == "fine" else 4000)
+            ]
+            # R15 #1: a value one tick below midnight that float() rounds up to midnight, in seconds and millis
+            candidates += [f"{first - 1}.9999999999", f"{first * 1000 - 1}.999999", f"{first - 1}.99999999999e0"]
+            # a digit in another script after ASCII digits, at every position; Unicode whitespace
+            candidates += mixed_script_forms(float(first)) + mixed_script_forms(float(first) + 43200.0)
+            candidates += [chr(0xA0) + str(first), str(first) + chr(0x3000), chr(0x2028) + str(first)]
+            forms_ok = forms_bad = 0
+            bad: list[tuple[str, int]] = []
+            for form in candidates:
+                ts = hu.clean_epoch(form, lo + 43200.0)
+                if ts is None or not (lo <= ts < hi):
+                    continue  # outside this window: hu_in_day() rejects it, so the ranges need not hold it
+                hits = hits_of(sql, params, form)
+                if hits == 1:
+                    forms_ok += 1
+                else:
+                    forms_bad += 1
+                    bad.append((form, hits))
+            want_ok = 8000 if name == "fine" else 3000
+            expect(forms_ok > want_ok and forms_bad == 0,
+                   f"R14 #6 ({name} window): {forms_ok} in-window text forms (structured and random) selected exactly once, "
+                   f"{forms_bad} not (want > {want_ok:,} and 0; e.g. {bad[:4]})")
+
+        # R16 #1 and #2: what sorts past the window's bounds is visited only when it can be in-window
+        fine_mid, coarse_lo = 1781506800, 1799996400
+        must_visit = {
+            "fine": ["1781593e3", "1781593E3", "178159e4", "1.78159e9", "1.781593e9", "17.8159e8", "1781593_199",
+                     "178159_3199", "1_781506800", "1.7815_9e9", "1781506799.9999999999", "1781506799999.999999",
+                     "1781506800", "1781593199", "1.781506800e9"],
+            "coarse": ["1.8e9", "1.80e9", "1.800e9", "18e8", "1.800082e9", "1.8000827e9", "1799996400", "1799999999",
+                       "1800000000", "1800082799", "1800082799.999", "1799996399.9999999999", "1799996399999.999999",
+                       "1.7999964e9", "17.999964e8", "179.99964e7", "1.79999640e9", "17.9999999e8", "180e7"],
+        }
+        never_visit = {
+            "fine": [str(fine_mid - 3), str(fine_mid * 1000 - 3000), "1700000000", "1700000000000", f"{1700000000:.9e}",
+                     "17.4e8", "1.7e9", "1.78e9", "1.781e9", "1e+09", "17e8", "178e7", "1781e6", "17815e5",
+                     "1800000000", "1900000000", "1.8e9", "1.9e+09", str(1781593200), "1.7815932e9", "1.7816e9",
+                     "178159320e1", "17815932e2", "1781594e3", "17816e5", "1782e6", "179e7", "18e8", "2e9", "1.79e9",
+                     "1.782e9", "2026-06-14 12:00:00"],
+            "coarse": ["1.9e+09", "1.7e9", "1.79e9", "1.799e9", "1.7999e9", "1.79999e9", "1.799996e9", "1.7999963e9",
+                       "17.9e8", "17.99e8", "179e7", "17e8", "1e+09", "1800082800", "1.8000828e9", "1.80008280e9",
+                       "18000828e2", "1800083e3", "18001e5", "1801e6", "181e7", "19e8", "2e9", "1.81e9"],
+        }
+        for name, (lo, hi) in (("fine", fine), ("coarse", coarse)):
+
+            def in_this_window(value: str) -> bool:
+                ts = hu.clean_epoch(value, lo + 43200.0)
+                return ts is not None and lo <= ts < hi
+
+            # Both lists are checked against clean_epoch() first, so a typo cannot turn a coverage
+            # check into a demand that an out-of-window value be selected (R17 #5).
+            not_in = [v for v in must_visit[name] if not in_this_window(v)]
+            still_in = [v for v in never_visit[name] if in_this_window(v)]
+            expect(not not_in and not still_in,
+                   f"R17 #5 ({name} window): must-visit values are in the window and never-visit values are outside it "
+                   f"(not in: {not_in}, still in: {still_in})")
+            sql, params, branches = ranges_of(lo, hi)
+            missed = [v for v in must_visit[name] if hits_of(sql, params, v) != 1]
+            visited = [v for v in never_visit[name] if hits_of(sql, params, v)]
+            expect(not missed, f"R16 ({name} window): every in-window abbreviated spelling is selected exactly once (not: {missed})")
+            expect(not visited, f"R15 #5 ({name} window): no historical or future value is inside the ranges (visited: {visited})")
+        wide = hu._text_window_branches("timestamp", 999999999.0, 1000063999.0)
+        expect(len(wide) == 1 and wide[0][1] == ("",),
+               f"R14 #6: a window crossing a digit width falls back to one range ({len(wide)})")
+        conn_f.close()
+
+        # R16 #2 as a store: the coarse-boundary day with 1.1M future and historical scientific rows
+        with tempfile.TemporaryDirectory() as td:
+            db_c = seed_text_store(
+                td, txt_ddl, txt_idx,
+                [("s_future", "user" if i % 2 == 0 else "assistant", "1.9e+09") for i in range(800000)]
+                + [("s_old", "user" if i % 2 == 0 else "assistant", "1.7e+09") for i in range(300000)]
+                + [("s_today", "user", "1.8e9"), ("s_today", "user", str(coarse_lo + 3600)),
+                   ("s_today", "assistant", "1.800082e9")],
+            )
+            conn_c = hu.connect(db_c)
+            shape_c, scan_c, n_cl, _ = window_scan(conn_c, "messages", coarse_lo + 3600.0, coarse[0], coarse[1], NO_SCAN_CAP)
+            conn_c.close()
+            expect(shape_c == "ranged" and scan_c is not None and (scan_c["n"], scan_c["p"]) == (3, 2),
+                   f"R16 #2: coarse-boundary day, 1.1M future and historical scientific rows: in-window query answered "
+                   f"{dict(scan_c) if scan_c else None} under a {NO_SCAN_CAP:,} VM-op cap (want 3 rows, 2 prompts)")
+
+        # R15 #2: BINARY collation orders stored bytes, and the ranges reason about UTF-8 bytes only
+        gated = {}
+        for enc in ("UTF-8", "UTF-16le", "UTF-16be"):
+            conn_e = sqlite3.connect(":memory:", isolation_level=None)
+            conn_e.row_factory = sqlite3.Row
+            conn_e.execute(f"PRAGMA encoding = '{enc}'")
+            conn_e.execute("CREATE TABLE messages (timestamp TEXT)")
+            conn_e.execute("CREATE INDEX idx_ts ON messages(timestamp)")
+            gated[enc] = hu._select_text_index(conn_e, "messages", "timestamp")
+            conn_e.close()
+        expect(gated == {"UTF-8": "idx_ts", "UTF-16le": None, "UTF-16be": None},
+               f"R15 #5: the ranges are enabled for UTF-8 databases only (selected index by encoding: {gated})")
+
+    finally:
+        if orig_home is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = orig_home
+
+    print("")
+    print(f"{passes} passed, {failures} failed")
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_all())
