@@ -446,16 +446,20 @@ struct I2Tests {
         
         print("")
         // ---- Accessibility label: day age derivation ----
-        print("I2: accessibility label — day age from updatedAt")
+        print("I2/#25: accessibility label — day age from updatedAt (fixed reference clock)")
         do {
-            // Test the actual dayAgeLabel function, not a re-implementation
+            // #25: fixed reference date passed explicitly to every call so
+            // crossing local midnight during test execution can never flake.
             let cal = Calendar.current
-            let now = Date()
-            let label0 = dayAgeLabel(updatedAt: now)
-            let label1 = dayAgeLabel(updatedAt: cal.date(byAdding: .day, value: -1, to: now)!)
-            let label2 = dayAgeLabel(updatedAt: cal.date(byAdding: .day, value: -2, to: now)!)
-            let label5 = dayAgeLabel(updatedAt: cal.date(byAdding: .day, value: -5, to: now)!)
-            let labelNone = dayAgeLabel(updatedAt: nil)
+            var comps = DateComponents()
+            comps.year = 2026; comps.month = 9; comps.day = 14
+            comps.hour = 12; comps.minute = 0; comps.second = 0
+            let fixedNow = cal.date(from: comps)!
+            let label0 = dayAgeLabel(updatedAt: fixedNow, now: fixedNow)
+            let label1 = dayAgeLabel(updatedAt: cal.date(byAdding: .day, value: -1, to: fixedNow)!, now: fixedNow)
+            let label2 = dayAgeLabel(updatedAt: cal.date(byAdding: .day, value: -2, to: fixedNow)!, now: fixedNow)
+            let label5 = dayAgeLabel(updatedAt: cal.date(byAdding: .day, value: -5, to: fixedNow)!, now: fixedNow)
+            let labelNone = dayAgeLabel(updatedAt: nil, now: fixedNow)
             
             // Basic correctness
             expect(label0 == "today", "0 days → today")
@@ -988,16 +992,29 @@ struct I2Tests {
             let zeroStatus = record(#"{"id":"hermes","name":"Hermes Agent","details":{"totals":{"estimatedUsd":0.01,"latestStatusRows":{"unknown":0}},"providers":{"known":{"estimatedUsd":0.01}}},"providerUsage":{"known":{"estimatedCostUsd":0.01},"ghost":{"estimatedCostUsd":null}}}"#)
             expect(totalsCostChipHelp(zeroStatus) == "Sum of known providers; 1 provider with unknown cost — total may be higher", "zero unknown observations uses singular provider fallback")
 
-            // Keep the imported native-capture manifest tied to rendered helpers.
+            // Keep the imported native-capture manifest tied to rendered helpers (#22).
             let fixtureRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
                 .appendingPathComponent("Fixtures/TotalsChip")
             let manifest = try! JSONSerialization.jsonObject(with: Data(contentsOf: fixtureRoot.appendingPathComponent("manifest.json"))) as! [String: Any]
             let expectations = manifest["totals_expectations"] as! [String: [String: Any]]
-            expect(expectations.count == 4, "all four historical t9 capture controls retained")
+            expect(expectations.count == 5, "all four historical controls plus current-collector fixture retained")
             for name in expectations.keys.sorted() {
                 let fixture = try! JSONDecoder().decode(UsageRecord.self, from: Data(contentsOf: fixtureRoot.appendingPathComponent(name)))
-                expect(totalsCostChipHelp(fixture) == expectations[name]!["expect_cost_chip_help"] as? String, "\(name): current capture help expectation")
-                expect(totalsCostChipText(fixture) == expectations[name]!["expect_total_cost_chip"] as? String, "\(name): capture glyph/value unchanged")
+                let exp = expectations[name]!
+                expect(totalsCostChipHelp(fixture) == exp["expect_cost_chip_help"] as? String, "\(name): current capture help expectation")
+                expect(totalsCostChipText(fixture) == exp["expect_total_cost_chip"] as? String, "\(name): capture glyph/value unchanged")
+                if exp.keys.contains("expect_cost_legend") {
+                    let expectLegend = (exp["expect_cost_legend"] as? String) != nil
+                    let actualLegend = (fixture.details?.totals?.estimatedUsd == nil) || hasNilProviderCost(fixture)
+                    expect(actualLegend == expectLegend, "\(name): cost legend visibility matches (\(actualLegend))")
+                }
+                if let expectedProviderCost = exp["expect_provider_row_cost"] as? String,
+                   let firstProvider = fixture.providerUsage?.keys.sorted().first {
+                    let resolved = resolveProviderCost(rec: fixture, providerName: firstProvider,
+                                                       legacyCost: fixture.providerUsage?[firstProvider]?.estimatedCostUsd)
+                    expect(compactCost(resolved) == expectedProviderCost,
+                           "\(name): provider row cost == '\(expectedProviderCost)', got '\(compactCost(resolved))'")
+                }
             }
 
             // 5. Totals nil → "—" and unrecorded help, unchanged regardless of gate.
@@ -1840,29 +1857,19 @@ struct I2Tests {
             expect(cost == 1e12, "collision sum respects upstream min(1e12, ...) cap, got \(cost.map { String($0) } ?? "nil")")
         }
 
-        print("A7: all-nil record never renders an observed zero")
+        print("A7/#21: all-nil record never renders an observed zero (production display helpers)")
         do {
-            // Identity-valid envelope with NO numeric fields — accepted by
-            // isValidRecord. Pre-fix: totals chip showed "0" via ?? 0 and the
-            // model AX label announced "0 total".
+            // Identity-valid envelope with NO numeric fields — drives production
+            // view display helpers directly (#21).
             let rec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
                 "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true}"
             ))
-            // Today cell: nil todayTotalTokens must render "—" (compactCost
-            // convention), never "0".
-            let todayCell = rec.todayTotalTokens.map { compactTokens(Double($0)) } ?? "—"
-            expect(todayCell == "—", "nil todayTotalTokens → '—', got '\(todayCell)'")
+            let todayCell = todayTokensCellDisplay(rec)
+            expect(todayCell.value == "—", "nil todayTotalTokens → '—', got '\(todayCell.value)'")
+            expect(todayCell.help.contains("not zero"), "nil todayTotalTokens help clarifies not zero")
 
-            // Totals chip: no detail totals AND no modelUsage → "—", never "0".
-            let recorded = rec.details?.totals?.tokens
-            let fallback: Int? = {
-                guard rec.details?.totals == nil,
-                      let models = rec.modelUsage,
-                      models.values.contains(where: { $0.hasAnyComponent }) else { return nil }
-                return models.values.map(\.totalTokens).reduce(0, +)
-            }()
-            let allTokens = recorded ?? fallback
-            expect(allTokens == nil, "all-nil record: totals chip shows '—', never 0")
+            let totalsCell = totalsTokensDisplay(rec)
+            expect(totalsCell.value == "—", "all-nil record: totals chip shows '—', got '\(totalsCell.value)'")
 
             // All-nil modelUsage values also must not enable the fallback.
             let recWithNilModels = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
@@ -1870,43 +1877,34 @@ struct I2Tests {
                 "\"modelUsage\":{\"ghost\":{\"inputTokens\":null,\"outputTokens\":null," +
                 "\"cacheReadInputTokens\":null,\"cacheCreationInputTokens\":null}}}"
             ))
-            let ghostFallback: Int? = {
-                guard recWithNilModels.details?.totals == nil,
-                      let models = recWithNilModels.modelUsage,
-                      models.values.contains(where: { $0.hasAnyComponent }) else { return nil }
-                return models.values.map(\.totalTokens).reduce(0, +)
-            }()
-            expect(ghostFallback == nil, "all-nil ModelUsage does not masquerade as an observed zero total")
+            let ghostTotals = totalsTokensDisplay(recWithNilModels)
+            expect(ghostTotals.value == "—", "all-nil ModelUsage does not masquerade as an observed zero total, got '\(ghostTotals.value)'")
 
             // Provider tokens: nil stays "—".
             let ghostProvider = ProviderUsage(tokens: nil, subscriptionTokens: nil, estimatedCostUsd: nil)
-            let providerCell = ghostProvider.tokens.map { compactTokens(Double($0)) } ?? "—"
-            expect(providerCell == "—", "nil provider tokens → '—', got '\(providerCell)'")
+            let providerCell = providerTokensDisplay(ghostProvider)
+            expect(providerCell.value == "—", "nil provider tokens → '—', got '\(providerCell.value)'")
+            expect(providerCell.help.contains("not zero"), "nil provider tokens help clarifies not zero")
         }
 
         print("A7: genuine zero is preserved as zero (nil-vs-zero duality intact)")
         do {
-            let todayZero = 0
-            let cell = compactTokens(Double(todayZero))
-            expect(cell == "0", "observed zero today tokens render '0', got '\(cell)'")
+            let recZeroToday = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"todayTotalTokens\":0}"
+            ))
+            expect(todayTokensCellDisplay(recZeroToday).value == "0", "observed zero today tokens render '0'")
             let observedModel = ModelUsage(inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0)
-            expect(observedModel.hasAnyComponent, "all-zero ModelUsage counts as observed")
+            expect(observedModel.hasAnyComponent && observedModel.hasAllComponents, "all-zero ModelUsage counts as completely observed")
             let ax = formatModelAccessibilityLabel(modelName: "m", mu: observedModel)
             expect(ax.contains("0 total"), "observed all-zero model still announces its measured 0 → '\(ax)'")
             let recZeroTotal = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
                 "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
                 "\"details\":{\"totals\":{\"tokens\":0}}}"
             ))
-            expect(recZeroTotal.details?.totals?.tokens == 0, "observed zero total decodes and stays zero")
+            expect(totalsTokensDisplay(recZeroTotal).value == "0", "observed zero total renders '0'")
         }
 
-        // A7 (t_58805a08): the all-nil model ROW — the production view path.
-        // The earlier A7 tests covered the totals chips and the AX formatter;
-        // native verification found the model row itself still rendered a
-        // right-hand "0" with four nil-coerced "0" components, and AXHelp
-        // inherited "0 tokens" from the total Text's .help. These tests drive
-        // the same production helpers the view calls, on the exact synthetic
-        // fixture from the native verification record.
+        // A7/#17/#46: all-nil and partially observed model row helpers (no early return on failure).
         do {
             let fixture = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
                 "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
@@ -1914,27 +1912,24 @@ struct I2Tests {
                 "\"details\":{\"scope\":\"PAYLOAD_SCOPE_CANARY\",\"coverage\":\"bounded local history\",\"truncated\":false,\"totals\":{}}," +
                 "\"accounts\":[]}"
             ))
-            guard let mu = fixture.modelUsage?["Synthetic absent model"] else {
+            if let mu = fixture.modelUsage?["Synthetic absent model"] {
+                expect(!mu.hasAnyComponent, "all-nil model is recognized as unobserved at the row boundary")
+
+                let recordedTotal = mu.totalTokens
+                expect(recordedTotal == 0, "all-nil recorded total is the assumed zero (input to the row helpers)")
+
+                let totalText = modelRowTotalText(recordedTotal: recordedTotal, mu: mu)
+                expect(totalText == "—", "all-nil model row total renders '—', got '\(totalText)'")
+                let totalHelp = modelRowTotalHelp(recordedTotal: recordedTotal, mu: mu)
+                expect(!totalHelp.contains("0 tokens"), "all-nil model row help carries no '0 tokens', got '\(totalHelp)'")
+                expect(totalHelp == "Token components not observed", "all-nil model row help names the absence")
+
+                let ax = formatModelAccessibilityLabel(modelName: "Synthetic absent model", mu: mu)
+                expect(ax == "Synthetic absent model, token components not observed", "AXValue unchanged by the row fix")
+            } else {
+                // #17: never return from main() before exit status computation!
                 expect(false, "fixture decodes with all-nil Synthetic absent model")
-                return // unreachable in a passing run; satisfies the guard
             }
-            expect(!mu.hasAnyComponent, "all-nil model is recognized as unobserved at the row boundary")
-
-            // The recorded total the view feeds the row (allSortedModels
-            // shape: mu.totalTokens == 0 for an all-nil model).
-            let recordedTotal = mu.totalTokens
-            expect(recordedTotal == 0, "all-nil recorded total is the assumed zero (input to the row helpers)")
-
-            // Production presentation calls for the right-hand total.
-            let totalText = modelRowTotalText(recordedTotal: recordedTotal, mu: mu)
-            expect(totalText == "—", "all-nil model row total renders '—', got '\(totalText)'")
-            let totalHelp = modelRowTotalHelp(recordedTotal: recordedTotal, mu: mu)
-            expect(!totalHelp.contains("0 tokens"), "all-nil model row help carries no '0 tokens', got '\(totalHelp)'")
-            expect(totalHelp == "Token components not observed", "all-nil model row help names the absence")
-
-            // AXValue stays the A7 contract string.
-            let ax = formatModelAccessibilityLabel(modelName: "Synthetic absent model", mu: mu)
-            expect(ax == "Synthetic absent model, token components not observed", "AXValue unchanged by the row fix")
 
             // Preserved behavior 1: real observed zero stays numeric.
             let observedZero = ModelUsage(inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0)
@@ -1942,23 +1937,37 @@ struct I2Tests {
                    "observed all-zero model row total stays '0'")
             expect(modelRowTotalHelp(recordedTotal: 0, mu: observedZero) == "0 tokens",
                    "observed all-zero model row help stays '0 tokens'")
+            expect(modelComponentDisplay(0) == "0", "observed zero component displays '0'")
 
-            // Preserved behavior 2: partially observed model keeps its numeric
-            // total and component rendering path (hasAnyComponent true).
+            // #46: partially observed model renders "—" for missing components,
+            // qualifies total with "≥", and announces unavailable components (never 0).
             let partial = ModelUsage(inputTokens: 1500, outputTokens: nil, cacheReadInputTokens: nil, cacheCreationInputTokens: nil)
-            expect(modelRowTotalText(recordedTotal: 1500, mu: partial) == "1.5k",
-                   "partially observed model keeps numeric total, got '\(modelRowTotalText(recordedTotal: 1500, mu: partial))'")
-            expect(partial.hasAnyComponent, "partial model renders component rows, not the not-observed message")
+            expect(partial.hasAnyComponent && partial.isPartiallyObserved, "partial model recognized as partially observed")
+            expect(modelRowTotalText(recordedTotal: 1500, mu: partial) == "≥ 1.5k",
+                   "#46: partially observed model qualifies total as '≥ 1.5k', got '\(modelRowTotalText(recordedTotal: 1500, mu: partial))'")
+            expect(modelRowTotalHelp(recordedTotal: 1500, mu: partial).contains("At least 1,500 tokens"),
+                   "#46: partially observed model help qualifies total")
+            expect(modelComponentDisplay(partial.inputTokens) == "1,500", "present component formatted")
+            expect(modelComponentDisplay(partial.outputTokens) == "—", "#46: missing component displays '—', not '0'")
+            let partialAx = formatModelAccessibilityLabel(modelName: "partial-m", mu: partial)
+            expect(partialAx == "partial-m, at least 1,500 total (partial components). Input 1,500, Output unavailable, Cache read unavailable, Cache write unavailable",
+                   "#46: partial model AX announces unavailable components, got '\(partialAx)'")
+
+            // Fallback totalsTokensDisplay also qualifies when a model is partially observed.
+            let partialFallbackRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"modelUsage\":{\"m\":{\"inputTokens\":18}}}"
+            ))
+            let pf = totalsTokensDisplay(partialFallbackRec)
+            expect(pf.value == "≥ 18" && pf.isPartial, "#46: fallback totals qualifies partial model sum, got '\(pf.value)'")
 
             // Preserved behavior 3: row without a ModelUsage entry at all
             // (mu == nil) keeps the legacy numeric path.
             expect(modelRowTotalText(recordedTotal: 42, mu: nil) == "42", "mu==nil row keeps numeric total")
         }
 
-        print("A5: quota-only record renders accounts section alongside empty local state")
+        print("A5/#21: quota-only record reaches accountsSection via production routing helper")
         do {
-            // Producer-valid quota-only payload: hasLocalStats=false with a
-            // fresh account observation (expiresAt well past any test clock).
             let future = Int(Date().timeIntervalSince1970) + 3600
             let fetched = Int(Date().timeIntervalSince1970)
             let quotaOnlyJSON =
@@ -1969,43 +1978,37 @@ struct I2Tests {
                 "\"plan\":\"pro\",\"windows\":[{\"label\":\"5h\",\"usedPercent\":40.0,\"remainingPercent\":60.0,\"resetAt\":\(future)}]," +
                 "\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\"}]}"
             let rec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(quotaOnlyJSON))
-            // The mainContent routing condition for A5: quota-only records must
-            // show accountsSection. Pre-fix, the .noData branch rendered
-            // emptySection ONLY — accountsSection was unreachable.
-            let isQuotaOnly = rec.hasLocalStats == false && !(rec.accounts ?? []).isEmpty
-            expect(isQuotaOnly, "fixture is a producer-valid quota-only record")
-            // Mirror of the exact routing predicate added to mainContent:
-            func quotaSectionReachable(_ rec: UsageRecord) -> Bool {
-                if let accounts = rec.accounts, !accounts.isEmpty { return true }
-                return false
-            }
-            expect(quotaSectionReachable(rec), "quota-only record reaches accountsSection (was unreachable pre-fix)")
-            // The account itself must be fresh by the same predicate the view uses.
-            let snap = rec.accounts!.first!
+            let accounts = rec.accounts ?? []
+            // #21: drives the REAL production routing predicate consumed by ContentView.mainContent.
+            expect(shouldShowAccountsSection(loadState: .noData, record: rec, accounts: accounts),
+                   "production routing shows accountsSection for quota-only .noData")
+            expect(!shouldShowAccountsSection(loadState: .noData, record: rec, accounts: []),
+                   "production routing hides accountsSection for .noData with no accounts")
+            expect(shouldShowAccountsSection(loadState: .unreadable("err"), record: nil, accounts: accounts),
+                   "#8: production routing shows accountsSection alongside .unreadable when accounts exist")
+            expect(!shouldShowAccountsSection(loadState: .unreadable("err"), record: nil, accounts: []),
+                   "production routing hides accountsSection for .unreadable with no accounts")
+            let snap = accounts.first!
             expect(isSnapshotFresh(snap), "quota-only account snapshot is fresh")
             expect(snap.available && !snap.windows.isEmpty, "account carries an observable 5h window")
-            // Window values survive intact end-to-end (value-level, not string-shape).
             expect(snap.windows.first?.remainingPercent == 60.0, "remainingPercent preserved at 60.0")
         }
 
-        print("A1: scope label is measured from the launch environment, not asserted")
+        print("A1/#15: scope label is measured from launch environment and matches collector empty-string semantics")
         do {
-            // No HERMES_HOME → the app-selected default root label.
             expect(captureLaunchScope(environment: [:]) == .appDefaultRoot,
                    "absent HERMES_HOME → appDefaultRoot")
-            // Present HERMES_HOME (any value, including empty) → inherited,
-            // and the label must disclose it.
+            expect(captureLaunchScope(environment: ["HERMES_HOME": ""]) == .appDefaultRoot,
+                   "#15: empty-string HERMES_HOME matches collector fallback → appDefaultRoot")
+            expect(captureLaunchScope(environment: ["HERMES_HOME": "   "]) == .inheritedHermesHome,
+                   "#15: nonempty whitespace HERMES_HOME is NOT trimmed → inheritedHermesHome")
             expect(captureLaunchScope(environment: ["HERMES_HOME": "/Users/x/.hermes/profiles/turing"]) == .inheritedHermesHome,
                    "profile-scoped HERMES_HOME → inheritedHermesHome")
-            expect(captureLaunchScope(environment: ["HERMES_HOME": ""]) == .inheritedHermesHome,
-                   "empty-string HERMES_HOME still counts as inherited")
-            // The two labels differ when the coverage differs (audit A1 verification).
             let defaultLabel = scopeDescription(launchScope: .appDefaultRoot)
             let inheritedLabel = scopeDescription(launchScope: .inheritedHermesHome)
             expect(defaultLabel != inheritedLabel, "scope labels differ between default and inherited roots")
             expect(defaultLabel.contains("All profiles"), "default label names all-profiles scope")
             expect(inheritedLabel.contains("inherited Hermes home"), "inherited label discloses the inherited root")
-            // The receipt states the measured scope, never a bare intent claim.
             let rec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
                 "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
                 "\"details\":{\"scope\":\"device\",\"coverage\":\"bounded local history\"}}"
@@ -2055,64 +2058,341 @@ struct I2Tests {
                    "inherited store paths must not name ~/.hermes as the source, got \(pathsInherited)")
         }
 
-        // ---- Palette contrast invariant (t_9b863783) ----
-        // Recompute WCAG relative-sRGB luminance for every palette token
-        // against its appearance background. Text tokens must clear 4.5:1;
-        // accent/graphic tokens must clear 3:1 (non-text threshold).
-        // This replaces the former "assert ratio in a comment" approach.
-        print("Palette: WCAG contrast invariant — all tokens vs their backgrounds")
+        // ---- Palette contrast invariant (#21: reads production AppPalette values) ----
+        print("Palette/#21: WCAG contrast invariant — production AppPalette tokens vs backgrounds")
         do {
             func srgbToLinear(_ c: Double) -> Double {
                 let s = c / 255.0
                 return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)
             }
-            func luminance(_ r: Double, _ g: Double, _ b: Double) -> Double {
-                0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b)
+            func luminance(_ rgb: AppPalette.RGB) -> Double {
+                0.2126 * srgbToLinear(rgb.r) + 0.7152 * srgbToLinear(rgb.g) + 0.0722 * srgbToLinear(rgb.b)
             }
-            func ratio(_ r1: Double, _ g1: Double, _ b1: Double, _ r2: Double, _ g2: Double, _ b2: Double) -> Double {
-                let L1 = luminance(r1, g1, b1)
-                let L2 = luminance(r2, g2, b2)
-                let lighter = max(L1, L2)
-                let darker = min(L1, L2)
-                return (lighter + 0.05) / (darker + 0.05)
+            func ratio(_ fg: AppPalette.RGB, _ bg: AppPalette.RGB) -> Double {
+                let L1 = luminance(fg)
+                let L2 = luminance(bg)
+                return (max(L1, L2) + 0.05) / (min(L1, L2) + 0.05)
             }
 
-            // Backgrounds
-            let lightBg: (Double, Double, Double) = (0xF2, 0xF2, 0xF2)
-            let darkBg: (Double, Double, Double) = (0x1E, 0x1E, 0x1E)
-
-            // Text tokens — must clear 4.5:1
-            struct TextToken { let name: String; let fg: (Double, Double, Double); let bg: (Double, Double, Double); let minRatio: Double }
-            let textTokens: [TextToken] = [
-                TextToken(name: "light primary #1D1D1F",    fg: (0x1D, 0x1D, 0x1F), bg: lightBg, minRatio: 4.5),
-                TextToken(name: "light secondary #5A5A60",  fg: (0x5A, 0x5A, 0x60), bg: lightBg, minRatio: 4.5),
-                TextToken(name: "light tertiary #6E6E73",   fg: (0x6E, 0x6E, 0x73), bg: lightBg, minRatio: 4.5),
-                TextToken(name: "dark primary #FFFFFF",     fg: (0xFF, 0xFF, 0xFF), bg: darkBg, minRatio: 4.5),
-                TextToken(name: "dark secondary #C7C7CC",   fg: (0xC7, 0xC7, 0xCC), bg: darkBg, minRatio: 4.5),
-                TextToken(name: "dark tertiary #B0B0B8",    fg: (0xB0, 0xB0, 0xB8), bg: darkBg, minRatio: 4.5),
+            let textTokens: [(String, AppPalette.RGB, AppPalette.RGB)] = [
+                ("light primary", AppPalette.lightPrimary, AppPalette.lightBg),
+                ("light secondary", AppPalette.lightSecondary, AppPalette.lightBg),
+                ("light tertiary", AppPalette.lightTertiary, AppPalette.lightBg),
+                ("dark primary", AppPalette.darkPrimary, AppPalette.darkBg),
+                ("dark secondary", AppPalette.darkSecondary, AppPalette.darkBg),
+                ("dark tertiary", AppPalette.darkTertiary, AppPalette.darkBg),
             ]
-            for t in textTokens {
-                let r = ratio(t.fg.0, t.fg.1, t.fg.2, t.bg.0, t.bg.1, t.bg.2)
-                expect(r >= t.minRatio, "\(t.name) = \(String(format: "%.3f", r)):1 >= 4.5:1")
+            for (name, fg, bg) in textTokens {
+                let r = ratio(fg, bg)
+                expect(r >= 4.5, "\(name) = \(String(format: "%.3f", r)):1 >= 4.5:1")
             }
 
-            // Accent/graphic tokens — must clear 3:1 (non-text)
-            // scoped* tokens now style supplementary glyphs only (t_40db1924).
-            struct GraphicToken { let name: String; let fg: (Double, Double, Double); let bg: (Double, Double, Double); let minRatio: Double }
-            let graphicTokens: [GraphicToken] = [
-                GraphicToken(name: "light accent orange #B25E00", fg: (0xB2, 0x5E, 0x00), bg: lightBg, minRatio: 3.0),
-                GraphicToken(name: "light accent green #0A6B2E",  fg: (0x0A, 0x6B, 0x2E), bg: lightBg, minRatio: 3.0),
-                GraphicToken(name: "dark accent orange #FF9F0A",   fg: (0xFF, 0x9F, 0x0A), bg: darkBg, minRatio: 3.0),
-                GraphicToken(name: "dark accent green #30D158",    fg: (0x30, 0xD1, 0x58), bg: darkBg, minRatio: 3.0),
-                GraphicToken(name: "light scopedWarning #602900",     fg: (0x60, 0x29, 0x00), bg: lightBg, minRatio: 3.0),
-                GraphicToken(name: "dark scopedWarning #FF9F0A",      fg: (0xFF, 0x9F, 0x0A), bg: darkBg, minRatio: 3.0),
-                GraphicToken(name: "light scopedCopySuccess #004512", fg: (0x00, 0x45, 0x12), bg: lightBg, minRatio: 3.0),
-                GraphicToken(name: "dark scopedCopySuccess #30D158",  fg: (0x30, 0xD1, 0x58), bg: darkBg, minRatio: 3.0),
+            let graphicTokens: [(String, AppPalette.RGB, AppPalette.RGB)] = [
+                ("light accent orange", AppPalette.lightAccentOrange, AppPalette.lightBg),
+                ("light accent green", AppPalette.lightAccentGreen, AppPalette.lightBg),
+                ("dark accent orange", AppPalette.darkAccentOrange, AppPalette.darkBg),
+                ("dark accent green", AppPalette.darkAccentGreen, AppPalette.darkBg),
+                ("light scopedWarning", AppPalette.lightScopedWarning, AppPalette.lightBg),
+                ("dark scopedWarning", AppPalette.darkScopedWarning, AppPalette.darkBg),
+                ("light scopedCopySuccess", AppPalette.lightScopedCopySuccess, AppPalette.lightBg),
+                ("dark scopedCopySuccess", AppPalette.darkScopedCopySuccess, AppPalette.darkBg),
             ]
-            for t in graphicTokens {
-                let r = ratio(t.fg.0, t.fg.1, t.fg.2, t.bg.0, t.bg.1, t.bg.2)
-                expect(r >= t.minRatio, "\(t.name) = \(String(format: "%.3f", r)):1 >= 3:1 (graphic)")
+            for (name, fg, bg) in graphicTokens {
+                let r = ratio(fg, bg)
+                expect(r >= 3.0, "\(name) = \(String(format: "%.3f", r)):1 >= 3:1 (graphic)")
             }
+        }
+
+        // ---- Audit round-1 regression suite (#1, #7, #8, #9, #10, #12, #13, #16, #36) ----
+        print("#1: qualified estimates round toward negative infinity (true lower bound)")
+        do {
+            expect(compactCost(0.016) == "$0.02", "unqualified compactCost(0.016) unchanged → $0.02")
+            expect(compactCostFloor(0.016) == "$0.01", "qualified floor(0.016) → $0.01")
+            expect(compactCostFloor(0.0199) == "$0.01", "qualified floor(0.0199) → $0.01")
+            expect(compactCostFloor(0.00999) == "$0.0099", "qualified floor(0.00999) → $0.0099")
+            expect(compactCostFloor(0.57) == "$0.57", "exact 0.57 stays $0.57 (no binary-float drop)")
+            expect(compactCostFloor(19.99) == "$19.99", "exact 19.99 stays $19.99 (no binary-float drop)")
+            expect(compactCostFloor(0.0) == "$0.00", "floor(0.0) → $0.00")
+            expect(compactCostFloor(nil) == "—", "floor(nil) → —")
+
+            let rec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"totals\":{\"estimatedUsd\":0.016,\"latestStatusRows\":{\"estimated\":1,\"unknown\":1}}," +
+                "\"providers\":{\"p1\":{\"estimatedUsd\":0.016},\"p2\":{\"estimatedUsd\":null}}}," +
+                "\"providerUsage\":{\"p1\":{\"tokens\":100,\"estimatedCostUsd\":0.016},\"p2\":{\"tokens\":50,\"estimatedCostUsd\":null}}}"
+            ))
+            expect(totalsCostChipText(rec) == "≥ $0.01", "#1: chip formats $0.016 unknown-contributor floor as '≥ $0.01', got '\(totalsCostChipText(rec))'")
+            let receipt = formatUsageReceipt(rec, loadState: .success, launchScope: .appDefaultRoot)
+            expect(receipt.contains("Estimated cost: ≥ $0.01 (sum of known providers;"),
+                   "#1: receipt shares floored lower bound with chip")
+        }
+
+        print("#7: model uses accountingDate / producer updatedAt rather than refresh completion time")
+        do {
+            let cal = Calendar.current
+            let yesterday = cal.date(byAdding: .day, value: -1, to: Date())!
+            let yestStr = dayParser.string(from: yesterday)
+            let m = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                    "\"updatedAt\":\"2026-12-06T23:55:00Z\",\"accountingDate\":\"\(yestStr)\",\"todayTotalTokens\":100}"
+                )), elapsed: 0.05)])
+                return UsageModel(executor: ex, collectorTimeout: 5)
+            }
+            _ = await drainModel(m)
+            expect(m.isDayStale, "#7: yesterday's accountingDate marks model isDayStale=true even when just refreshed")
+            expect(m.menuBarWarning, "#7: yesterday's accountingDate enables menuBarWarning")
+            expect(dayAgeLabel(updatedAt: m.accountingDate) == "yesterday",
+                   "#7: dayAgeLabel reports 'yesterday', got '\(dayAgeLabel(updatedAt: m.accountingDate))'")
+
+            // #7 + R2 #16: Legacy record without accountingDate falls back to parsed
+            // updatedAt (not receipt time). Derive yesterday from the SAME fixed local
+            // reference clock so the assertion holds in every time zone (e.g. UTC+13).
+            var comps = DateComponents(); comps.year = 2026; comps.month = 12; comps.day = 7; comps.hour = 12
+            let fixedLocalNow = cal.date(from: comps)!
+            let fixedLocalYesterday = cal.date(byAdding: .day, value: -1, to: fixedLocalNow)!
+            let isoFormatter = ISO8601DateFormatter()
+            isoFormatter.formatOptions = [.withInternetDateTime]
+            let yesterdayISO = isoFormatter.string(from: fixedLocalYesterday)
+            let legacyRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"\(yesterdayISO)\",\"todayTotalTokens\":50}"
+            ))
+            let legacyReceipt = formatUsageReceipt(legacyRec, loadState: .success, launchScope: .appDefaultRoot, now: fixedLocalNow)
+            expect(legacyReceipt.contains("Daily estimate (yesterday): 50 tokens"),
+                   "#7/R2#16: legacy receipt uses producer updatedAt day in any TZ, got '\(legacyReceipt)'")
+        }
+
+        print("#8 & #12: unreadable local usage and overflowing local counts still preserve valid quota observations")
+        do {
+            let future = Int(Date().timeIntervalSince1970) + 600
+            let fetched = Int(Date().timeIntervalSince1970)
+            let nousAccount = "{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\"," +
+                "\"accountSelection\":\"Hermes-resolved credential; may differ from this conversation; not a pool total\"," +
+                "\"fetchedAt\":\(fetched),\"expiresAt\":\(future),\"source\":\"hermes-account-usage\"," +
+                "\"plan\":\"Pro\",\"windows\":[],\"available\":true,\"status\":\"observed\"," +
+                "\"accessStatus\":\"allowed\",\"remainingUsd\":5.0,\"currency\":\"USD\"}"
+
+            // Unreadable local store with valid Nous $5 quota
+            let m1 = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":false," +
+                    "\"details\":{\"truncated\":true},\"accounts\":[\(nousAccount)]}"
+                )), elapsed: 0.05)])
+                return UsageModel(executor: ex, collectorTimeout: 5)
+            }
+            _ = await drainModel(m1)
+            if case .unreadable = m1.loadState { expect(true, "#8: local state stays .unreadable") }
+            else { expect(false, "#8: expected .unreadable, got \(m1.loadState)") }
+            expect(m1.record == nil, "#8/F2: unreadable envelope still does not store local usage record")
+            expect(m1.effectiveAccounts.count == 1 && m1.effectiveAccounts.first?.remainingUsd == 5.0,
+                   "#8: valid Nous $5 quota preserved alongside .unreadable local usage")
+
+            // Overflowing Int64 in local todayTotalTokens still preserves valid accounts
+            let m2 = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                    "\"todayTotalTokens\":9223372036854775808,\"accounts\":[\(nousAccount)]}"
+                )), elapsed: 0.05)])
+                return UsageModel(executor: ex, collectorTimeout: 5)
+            }
+            _ = await drainModel(m2)
+            expect(m2.effectiveAccounts.count == 1 && m2.effectiveAccounts.first?.remainingUsd == 5.0,
+                   "#12: valid quota observations preserved even when a local integer overflows Int64")
+
+            // RecentDay with saturated null messageCount decodes cleanly
+            let satRec = try? JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"recentDays\":[{\"date\":\"2026-12-07\",\"messageCount\":null}],\"details\":{\"truncated\":true,\"saturated\":true}}"
+            ))
+            expect(satRec != nil && satRec?.recentDays?.first?.messageCount == nil && satRec?.details?.saturated == true,
+                   "#12: saturated null RecentDay.messageCount and details.saturated decode cleanly")
+        }
+
+        print("#9: nextQuotaBoundary picks earliest future resetAt or expiresAt")
+        do {
+            let now = Date(timeIntervalSince1970: 1_700_000_000)
+            let snap = AccountSnapshot(
+                schemaVersion: 1, provider: "nous", scope: "account", accountSelection: "auto",
+                fetchedAt: 1_699_999_900, expiresAt: 1_700_000_500, source: "test", plan: "Pro",
+                windows: [
+                    AccountWindow(label: "Past", usedPercent: 100, remainingPercent: 0, resetAt: 1_699_999_990),
+                    AccountWindow(label: "Soon", usedPercent: 50, remainingPercent: 50, resetAt: 1_700_000_120),
+                    AccountWindow(label: "Nil", usedPercent: 10, remainingPercent: 90, resetAt: nil),
+                ],
+                available: true, status: "observed", accessStatus: "allowed",
+                remainingUsd: 12.25, currency: "USD"
+            )
+            let b1 = nextQuotaBoundary(accounts: [snap], now: now)
+            expect(b1 == Date(timeIntervalSince1970: 1_700_000_120), "#9: earliest boundary is Soon.resetAt")
+            // Once Soon.resetAt passes, next boundary is snap.expiresAt
+            let b2 = nextQuotaBoundary(accounts: [snap], now: Date(timeIntervalSince1970: 1_700_000_121))
+            expect(b2 == Date(timeIntervalSince1970: 1_700_000_500), "#9: after resetAt passes, next boundary is expiresAt")
+            // Once expired, no boundary remains
+            let b3 = nextQuotaBoundary(accounts: [snap], now: Date(timeIntervalSince1970: 1_700_000_501))
+            expect(b3 == nil, "#9: after expiresAt passes, no future boundary remains")
+        }
+
+        print("#10: canonical providerKeySpace uses exact lookup; legacy cleanProvider trims after truncation")
+        do {
+            expect(cleanProvider(String(repeating: "a", count: 31) + " suffix") == String(repeating: "a", count: 31),
+                   "#10: cleanProvider trims trailing space left after 32-char truncation")
+            let canonical = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"providerUsage\":{\"nous\":{\"tokens\":100}}," +
+                "\"details\":{\"providerKeySpace\":\"canonical\",\"providers\":{\" nous \":{\"estimatedUsd\":1.0},\"nous\":{\"estimatedUsd\":0.5}}}}"
+            ))
+            expect(resolveProviderCost(rec: canonical, providerName: "nous", legacyCost: nil) == 0.5,
+                   "#10: canonical providerKeySpace performs exact lookup (0.5, does not fold ' nous ')")
+        }
+
+        print("#13: receipt describes retained snapshot coverage separately from refresh progress/failure")
+        do {
+            let partialRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"2026-12-06T12:00:00Z\",\"accountingDate\":\"2026-12-06\",\"todayTotalTokens\":100," +
+                "\"details\":{\"truncated\":true,\"totals\":{\"tokens\":500,\"calls\":5,\"estimatedUsd\":0.25}}}"
+            ))
+            let loadingReceipt = formatUsageReceipt(partialRec, loadState: .loading, launchScope: .appDefaultRoot)
+            expect(!loadingReceipt.contains("Status: not yet collected"),
+                   "#13: copying retained record during .loading never says 'not yet collected'")
+            expect(loadingReceipt.contains("Status: partial collection"),
+                   "#13: copying retained record during .loading preserves partial coverage status")
+            expect(loadingReceipt.contains("Refresh: in progress (showing previous data)"),
+                   "#13: copying during .loading reports refresh progress in separate field")
+
+            let stalePartialReceipt = formatUsageReceipt(partialRec, loadState: .stale("timeout"), launchScope: .appDefaultRoot)
+            expect(stalePartialReceipt.contains("Status: partial collection"),
+                   "#13: stale receipt does NOT mask retained partial collection status")
+            expect(stalePartialReceipt.contains("Refresh: failed (showing previous data)"),
+                   "#13: stale receipt reports refresh failure in separate field")
+        }
+
+        print("#16 & #36: accountAccessibilityLabel includes plan, Allowed, AND both windows + USD credit independently")
+        do {
+            let now = Date(timeIntervalSince1970: 1_700_000_000)
+            let combinedSnap = AccountSnapshot(
+                schemaVersion: 1, provider: "nous", scope: "account", accountSelection: "auto",
+                fetchedAt: 1_699_999_900, expiresAt: 1_700_000_500, source: "hermes-account-usage",
+                plan: "Pro",
+                windows: [
+                    AccountWindow(label: "Weekly", usedPercent: 25, remainingPercent: 75, resetAt: 1_700_000_120)
+                ],
+                available: true, status: "observed", accessStatus: "allowed",
+                remainingUsd: 12.25, currency: "USD"
+            )
+            let beforeReset = accountAccessibilityLabel(combinedSnap, now: now)
+            expect(beforeReset.contains("Nous"), "#16: includes provider")
+            expect(beforeReset.contains("Allowed"), "#16: includes Allowed access status, got '\(beforeReset)'")
+            expect(beforeReset.contains("Pro"), "#16: includes plan name, got '\(beforeReset)'")
+            expect(beforeReset.contains("Weekly 75% remaining"), "#36: includes quota window")
+            expect(beforeReset.contains("$12.25 remaining credit"), "#36: includes independent USD credit alongside window, got '\(beforeReset)'")
+
+            // After window resetAt passes (before snapshot expiresAt): stale % omitted, USD credit remains!
+            let afterReset = accountAccessibilityLabel(combinedSnap, now: Date(timeIntervalSince1970: 1_700_000_200))
+            expect(!afterReset.contains("75%"), "#16/#36: post-reset omits stale percentage")
+            expect(afterReset.contains("Weekly reset passed, awaiting re-observation"), "#36: post-reset announces reset passed")
+            expect(afterReset.contains("$12.25 remaining credit"), "#36: post-reset retains valid USD credit until snapshot expiry")
+
+            // After snapshot expiresAt passes: NO stale percentage or credit announced!
+            let afterExpiry = accountAccessibilityLabel(combinedSnap, now: Date(timeIntervalSince1970: 1_700_000_600))
+            expect(!afterExpiry.contains("75%") && !afterExpiry.contains("$12.25"),
+                   "#16: expired snapshot omits all stale allowances, got '\(afterExpiry)'")
+            expect(afterExpiry.contains("Freshness: expired"), "#16: expired snapshot announces expired freshness")
+        }
+
+        // ---- Round 2 regression tests (R2 #2, #8, #9) ----
+        print("R2 #2: overflowing ModelUsage and fallback sums never trap")
+        do {
+            let twoTo62 = 1 << 62
+            let overflowModel = ModelUsage(
+                inputTokens: twoTo62,
+                outputTokens: twoTo62,
+                cacheReadInputTokens: 0,
+                cacheCreationInputTokens: 0
+            )
+            expect(overflowModel.hasAnyComponent, "R2 #2: overflow model has observed components")
+            expect(overflowModel.checkedTotalTokens == nil, "R2 #2: checkedTotalTokens is nil on Int overflow")
+            expect(overflowModel.didTotalOverflow, "R2 #2: didTotalOverflow is true")
+            expect(modelRowTotalText(recordedTotal: overflowModel.checkedTotalTokens, mu: overflowModel) == "—",
+                   "R2 #2: overflowing model row total renders '—'")
+            expect(modelRowTotalHelp(recordedTotal: overflowModel.checkedTotalTokens, mu: overflowModel).contains("unavailable"),
+                   "R2 #2: overflowing model row help explains unavailability")
+            let overflowAx = formatModelAccessibilityLabel(modelName: "big-model", mu: overflowModel)
+            expect(overflowAx.contains("total tokens unavailable"), "R2 #2: overflowing model AX does not trap and states unavailable, got '\(overflowAx)'")
+
+            let overflowRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"modelUsage\":{\"big\":{\"inputTokens\":\(twoTo62),\"outputTokens\":\(twoTo62),\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0}," +
+                "\"small\":{\"inputTokens\":10,\"outputTokens\":5,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0}}}"
+            ))
+            let sorted = sortedModelEntries(overflowRec)
+            expect(sorted.count == 2 && sorted.first?.0 == "big" && sorted.first?.1 == nil,
+                   "R2 #2: sortedModelEntries handles overflowing model without trapping")
+            let fallbackDisp = totalsTokensDisplay(overflowRec)
+            expect(fallbackDisp.value == "—" && fallbackDisp.help.contains("unavailable"),
+                   "R2 #2: fallback totalsTokensDisplay handles overflow without trapping")
+        }
+
+        print("R2 #8: per-component partial coverage marks affected components and totals as partial")
+        do {
+            let mixedPartial = try! JSONDecoder().decode(ModelUsage.self, from: jsonData(
+                "{\"inputTokens\":18,\"outputTokens\":4,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0," +
+                "\"partialComponents\":[\"outputTokens\"]}"
+            ))
+            expect(mixedPartial.hasAllComponents && mixedPartial.hasPartialComponent && mixedPartial.isPartiallyObserved,
+                   "R2 #8: non-null model with partialComponents is recognized as partially observed")
+            expect(modelComponentDisplay(mixedPartial.inputTokens, partial: mixedPartial.isComponentPartial("inputTokens")) == "18",
+                   "R2 #8: complete component renders exact '18'")
+            expect(modelComponentDisplay(mixedPartial.outputTokens, partial: mixedPartial.isComponentPartial("outputTokens")) == "≥ 4",
+                   "R2 #8: partial component renders '≥ 4'")
+            expect(modelRowTotalText(recordedTotal: mixedPartial.checkedTotalTokens, mu: mixedPartial) == "≥ 22",
+                   "R2 #8: model total with partial component renders '≥ 22'")
+            let ax = formatModelAccessibilityLabel(modelName: "m", mu: mixedPartial)
+            expect(ax.contains("at least 22 total (partial components)") && ax.contains("Output at least 4 (partial)"),
+                   "R2 #8: AX announces partial total and partial output component, got '\(ax)'")
+        }
+
+        print("R2 #9: qualified partial token counts round DOWN (true lower bound)")
+        do {
+            expect(compactTokens(1_599) == "1.6k", "unqualified compactTokens(1599) unchanged → 1.6k")
+            expect(compactTokensFloor(1_599) == "1.5k", "R2 #9: compactTokensFloor(1599) → 1.5k (true lower bound)")
+            expect(compactTokensFloor(9_999) == "9.9k", "R2 #9: compactTokensFloor(9999) → 9.9k")
+            expect(compactTokensFloor(10_999) == "10k", "R2 #9: compactTokensFloor(10999) → 10k")
+            expect(compactTokensFloor(999_999) == "999k", "R2 #9: compactTokensFloor(999999) → 999k")
+            expect(compactTokensFloor(1_599_999) == "1.5M", "R2 #9: compactTokensFloor(1599999) → 1.5M")
+            let partial1599 = ModelUsage(inputTokens: 1_599, outputTokens: nil, cacheReadInputTokens: nil, cacheCreationInputTokens: nil)
+            expect(modelRowTotalText(recordedTotal: 1_599, mu: partial1599) == "≥ 1.5k",
+                   "R2 #9: model row formats 1,599 partial as '≥ 1.5k', got '\(modelRowTotalText(recordedTotal: 1_599, mu: partial1599))'")
+            let partialRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"modelUsage\":{\"m\":{\"inputTokens\":1599}}}"
+            ))
+            expect(totalsTokensDisplay(partialRec).value == "≥ 1.5k",
+                   "R2 #9: fallback totals chip formats 1,599 partial as '≥ 1.5k', got '\(totalsTokensDisplay(partialRec).value)'")
+        }
+
+        print("R3 #3: Swift qualifies recorded history, today, and provider totals when partialTokens/tokensPartial is set")
+        do {
+            let mixedRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":1599,\"todayTokensPartial\":true," +
+                "\"providerUsage\":{\"nous\":{\"tokens\":1599,\"tokensPartial\":true,\"estimatedCostUsd\":0.04}}," +
+                "\"details\":{\"truncated\":true,\"totals\":{\"tokens\":1599,\"partialTokens\":true,\"estimatedUsd\":0.04}}}"
+            ))
+            let totDisp = totalsTokensDisplay(mixedRec)
+            expect(totDisp.value == "≥ 1.5k" && totDisp.isPartial,
+                   "R3 #3: recorded details.totals with partialTokens=true qualifies with floor '≥ 1.5k', got '\(totDisp.value)'")
+            let dayDisp = todayTokensCellDisplay(mixedRec)
+            expect(dayDisp.value == "≥ 1.5k" && dayDisp.help.contains("At least 1,599"),
+                   "R3 #3: todayTokensCellDisplay with todayTokensPartial=true qualifies '≥ 1.5k', got '\(dayDisp.value)'")
+            let provDisp = providerTokensDisplay(mixedRec.providerUsage!["nous"]!)
+            expect(provDisp.value == "≥ 1.5k" && provDisp.help.contains("At least 1,599"),
+                   "R3 #3: providerTokensDisplay with tokensPartial=true qualifies '≥ 1.5k', got '\(provDisp.value)'")
+            let receipt = formatUsageReceipt(mixedRec, loadState: .success, launchScope: .appDefaultRoot)
+            expect(receipt.contains("Daily estimate") && receipt.contains("at least 1,599 tokens"),
+                   "R3 #3: receipt qualifies partial daily estimate")
+            expect(receipt.contains("Recorded history: at least 1,599 tokens"),
+                   "R3 #3: receipt qualifies partial recorded history")
         }
 
         print("")

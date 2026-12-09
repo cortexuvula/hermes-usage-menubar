@@ -147,31 +147,76 @@ synthetic producer-shaped snapshots.
 
 ## Build
 
+From any clone location, pass an explicit install directory:
+
 ```bash
-./build.sh
+HERMES_USAGE_INSTALL_DIR="$PWD/dist" ./build.sh
 ```
 
-Builds from the checkout the script lives in (no hard-coded paths). Requires
-Xcode command-line tools (`swiftc`), Python 3 with Pillow (for the icon), and
-the upstream collector checkout. The current target is **arm64 (Apple
-Silicon) only**.
+Or build and install into a temporary directory without touching `~/Applications`:
+
+```bash
+HERMES_USAGE_BUILD_DIR=/tmp/hermes-build HERMES_USAGE_INSTALL_DIR=/tmp/hermes-apps ./build.sh
+```
+
+Requires Xcode command-line tools (`swiftc`) and Python 3 with Pillow (for icon
+generation). The repository includes its own vendored collector
+(`collector/hermes-usage.py` and `hermes-usage-export/quota_io.py`), so local
+builds, CI, and releases package the exact same collector with no external
+checkout required. The current target is **arm64 (Apple Silicon) only**.
 
 Configuration (environment variables):
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `COLLECTOR_SRC` | `~/Development/omarchy-hermes-usage` | Upstream collector checkout |
-| `HERMES_USAGE_INSTALL_DIR` | `~/Applications` | Install destination (redirect for CI/testing) |
+| `HERMES_USAGE_INSTALL_DIR` | `~/Applications` | Install destination (required when building outside the canonical checkout) |
+| `HERMES_USAGE_BUILD_DIR` | `<src>/build` | Build output directory (redirect for CI/testing) |
+| `COLLECTOR_SRC` | `<src>` (repo-owned collector) | Optional compatibility override for an external `omarchy-hermes-usage` checkout |
 | `HERMES_USAGE_SRC` | script's directory | Source root (rarely needed) |
+| `PYTHON` | `python3` | Python interpreter with Pillow used for `make_icon.py` |
 
-All inputs are validated before any previous build output is removed.
-Output installs to `~/Applications/HermesUsage.app` by default.
+**Live-app safety guard:** Installing or building directly into
+`~/Applications/HermesUsage.app` without redirecting `HERMES_USAGE_INSTALL_DIR`
+is only permitted from the canonical checkout (`~/Development/hermes-usage-menubar`).
+From any other clone location, `build.sh` refuses to overwrite the live app unless
+you set `HERMES_USAGE_INSTALL_DIR` (and `HERMES_USAGE_BUILD_DIR` if redirected there).
+
+All inputs (including Pillow availability and destination path checks) are validated
+before building in a private staging directory; existing bundles are only replaced
+after compilation, codesigning, plist linting, and strict signature verification
+succeed.
 
 ## Start at login
 
-A LaunchAgent is already installed at
-`~/Library/LaunchAgents/ca.andrehugo.hermes-usage.plist` (runs the app at login).
-Remove it with:
+Automatic launch at login is **opt-in** — `build.sh` does not create a LaunchAgent.
+To start the app automatically at login, copy the built `HermesUsage.app` to
+`~/Applications/HermesUsage.app` and create
+`~/Library/LaunchAgents/ca.andrehugo.hermes-usage.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>ca.andrehugo.hermes-usage</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/open</string>
+        <string>-a</string>
+        <string>/Users/YOU/Applications/HermesUsage.app</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+```
+
+Load it with:
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ca.andrehugo.hermes-usage.plist
+```
+
+If you previously installed that LaunchAgent and want to remove it:
 
 ```bash
 launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/ca.andrehugo.hermes-usage.plist
@@ -180,9 +225,14 @@ rm ~/Library/LaunchAgents/ca.andrehugo.hermes-usage.plist
 
 ## Notes / differences from the Omarchy original
 
-- The collector (`collector/hermes-usage.py`) is used unmodified; the Linux-only
-  pidfd supervision (`launch.py`/`bootstrap.py`) is not needed — the app runs the
-  collector directly via `/usr/bin/python3 -B ... --force`.
+- The collector (`collector/hermes-usage.py`) and quota schema helper
+  (`hermes-usage-export/quota_io.py`) are vendored from
+  [r0b0tlab/omarchy-hermes-usage](https://github.com/r0b0tlab/omarchy-hermes-usage)
+  and maintained in-repo with local accuracy and hardening fixes (unified
+  canonical provider keys, bounded read-only transactions, lifetime-scoped daily
+  attribution, consistent accounting date, and aggregate overflow protection).
+  The Linux-only pidfd supervision (`launch.py`/`bootstrap.py`) is not needed —
+  the app runs the collector directly via `/usr/bin/python3 -I -B ... --force`.
 - Quota export (`hermes-usage-export`) is a separate, optional Hermes plugin
   (`hermes plugins install <repo>#hermes-usage-export`); the collector includes
   any exported `accounts` observations in its JSON. The app now renders
@@ -217,14 +267,40 @@ covering a rare failure, so the behaviour is documented here rather than fixed.
 Reordering the code does not help: the receipt is already constructed before the
 clipboard is touched, and the clear/write pair is atomic from the app's side.
 
-## Known collector caveat (unmodified upstream behavior)
+## Collector SQLite read-only behavior
 
-The bundled collector is kept byte-identical to upstream
-(`omarchy-hermes-usage`). Its SQLite fallback path (`hermes-usage.py`
-`connect()`) is not strictly read-only at the filesystem level: if a store
-file disappears between discovery and connection, the plain
-`sqlite3.connect()` fallback creates a 0-byte database at that path before
-`PRAGMA query_only` engages. The window is milliseconds, the effect is an
-empty file inside the user's own `~/.hermes`, and no data is read or
-written beyond that. A fail-closed open belongs upstream; this repo tracks
-upstream for the collector rather than diverging.
+The vendored collector (`collector/hermes-usage.py` `connect()`) opens stores
+strictly without creating files: it attempts SQLite URI `mode=ro` first, and if
+a WAL setup rejects `mode=ro`, falls back only to URI `mode=rw` (which refuses
+missing files instead of creating empty ones) with immediate `PRAGMA query_only = ON`.
+
+## Collector known limits
+
+The collector reads each store under a fixed budget of 5,000,000 SQLite VM
+operations. A store that exceeds it is marked truncated and its local statistics
+are omitted; quota sections are not affected.
+
+For today's session and prompt counts the collector prefers a timestamp index
+over a plain table scan: it seeks only the spellings that can fall on today's
+date, which is what keeps large stores affordable. The seek path costs about
+6,000 operations before its first row and then 15 to 18.5 per row dated today; a
+plain scan costs 4 per row. That trade leaves stores that complete on the scan
+but not on the seek path. They are documented here rather than fixed. Each was
+measured on SQLite 3.51.0 with a synthetic store built to the edge of the budget;
+a smaller store of the same shape completes on both paths, and the two paths
+always return the same counts.
+
+- The plain scan itself fits about 800,000 rows (4.4M operations). The all-time
+  prompt count alone fits about 3.3 million.
+- Rows whose timestamp starts with a sign, a space or a zero are all visited, as
+  are exponent spellings whose mantissa is a date-like prefix with another
+  exponent (`1781593e5`) and 11-digit values that sort like today's date but read
+  as milliseconds: 800,000 such rows cost 6.0M operations.
+- Every BLOB key falls in the seek path's last range and is visited: 800,000
+  numeric BLOB timestamps take the seek path to 5.2M operations, where the scan
+  needs 4.4M.
+- From about 40% of a store's rows dated today the seek path is the dearer one,
+  and from about 240,000 of 400,000 rows it exceeds the budget (5.04M against
+  4.00M for the scan).
+- Without a usable timestamp index, or in a database whose encoding is not UTF-8,
+  the collector always takes the plain scan.
