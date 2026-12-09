@@ -27,34 +27,6 @@ struct HermesUsageApp: App {
         }
         .windowResizability(.contentMinSize)
     }
-
-    private var statusText: String {
-        if model.menuBarWarning, let rec = model.record, let t = rec.todayTotalTokens {
-            return "⚠︎ " + compactTokens(Double(t))
-        }
-        if let rec = model.record, let t = rec.todayTotalTokens {
-            return compactTokens(Double(t))
-        }
-        return "…"
-    }
-
-    /// F8: menuBarHelp qualifies the snapshot date using dayAgeLabel, so the
-    /// help text agrees with the status item AXTitle and the body heading.
-    private var menuBarHelp: String {
-        let age = dayAgeLabel(updatedAt: model.updatedAt)
-        var parts: [String] = []
-        if let rec = model.record, let t = rec.todayTotalTokens {
-            parts.append("\(age.capitalized): \(exactTokens(t))")
-        } else {
-            parts.append("\(age.capitalized): —")
-        }
-        parts.append(scopeDescription(launchScope: model.launchScope))
-        if let u = model.updatedAt {
-            parts.append("Updated \(relativeAgeFormatter.localizedString(for: u, relativeTo: Date()))")
-        }
-        parts.append("Estimated, not billed")
-        return parts.joined(separator: " · ")
-    }
 }
 
 // MARK: - t_c9ec490a: About panel
@@ -121,31 +93,28 @@ struct AboutPanel: View {
 struct MenuBarLabelView: View {
     @ObservedObject var model: UsageModel
 
-    /// R7: day age derived from model.updatedAt (the @Published collection time),
-    /// which is the only honest source of record age. Do NOT use activeDays
-    /// (count of distinct activity days in history, not record age) or stale/
-    /// refresh flags (a failed refresh does not age the data).
+    /// R7 + #7: day age derived from model.accountingDate (falling back to updatedAt).
     private var dayLabel: String {
-        dayAgeLabel(updatedAt: model.updatedAt)
+        _ = model.displayTick
+        return dayAgeLabel(updatedAt: model.accountingDate ?? model.updatedAt)
     }
 
     private var statusText: String {
-        if model.menuBarWarning, let rec = model.record, let t = rec.todayTotalTokens {
-            return "⚠︎ " + compactTokens(Double(t))
-        }
         if let rec = model.record, let t = rec.todayTotalTokens {
-            return compactTokens(Double(t))
+            let formatted = rec.todayTokensPartial == true ? "≥ \(compactTokensFloor(t))" : compactTokens(Double(t))
+            return model.menuBarWarning ? "⚠︎ \(formatted)" : formatted
         }
         return "…"
     }
 
-    /// F8: menuBarHelp qualifies the snapshot date using dayAgeLabel, so the
-    /// help text agrees with the status item AXTitle and the body heading.
+    /// F8 + #7 + R3 #3: menuBarHelp qualifies the snapshot date using dayAgeLabel over accountingDate.
     private var menuBarHelp: String {
-        let age = dayAgeLabel(updatedAt: model.updatedAt)
+        _ = model.displayTick
+        let age = dayAgeLabel(updatedAt: model.accountingDate ?? model.updatedAt)
         var parts: [String] = []
         if let rec = model.record, let t = rec.todayTotalTokens {
-            parts.append("\(age.capitalized): \(exactTokens(t))")
+            let countText = rec.todayTokensPartial == true ? "at least \(exactTokens(t))" : exactTokens(t)
+            parts.append("\(age.capitalized): \(countText)")
         } else {
             parts.append("\(age.capitalized): —")
         }

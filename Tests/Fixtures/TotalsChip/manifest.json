@@ -1,6 +1,6 @@
 {
   "source": "t_d59ed1ce/rig-d59e1ce/fixtures/manifest.json @ dd84bbe; historical captures remain immutable",
-  "purpose": "Current capture expectations; help units corrected by t_f48b329a. t9-qualified-chip is the historical malformed-input control, not collector-realistic.",
+  "purpose": "Capture expectations for totals chip and provider fold. t9-qualified-chip and t9-collector-realistic are preserved historical pre-unification controls; t9-current-collector covers the current canonical-key collector output.",
   "totals_expectations": {
     "t9-qualified-chip.json": {
       "totals.tokens": 2000,
@@ -11,7 +11,7 @@
       "expect_cost_chip_help": "Sum of known providers; 1 usage row with unknown cost \u2014 total may be higher",
       "expect_cost_legend": "\u2014 Cost unavailable; not zero",
       "expect_provider_row_cost": "\u2014",
-      "question": "numeric totals + one unknown contributor -> qualified chip, never exact"
+      "question": "historical control: numeric totals + one unknown contributor -> qualified chip, never exact"
     },
     "t9-widest-qualified.json": {
       "totals.estimatedUsd": 12345.67,
@@ -28,7 +28,18 @@
       "expect_cost_chip_help": "Sum of known providers; 1 usage row with unknown cost \u2014 total may be higher",
       "expect_cost_legend": "\u2014 Cost unavailable; not zero",
       "expect_provider_row_cost": "\u2014",
-      "question": "collector-realistic numeric totals (known sum S=0.01, U=1 unknown) -> qualified '\u2265 $0.01', never bare $0.01"
+      "question": "historical pre-unification control: two 64-char detail keys colliding onto one 32-char providerUsage key -> nil-poisoned provider row, legend shown, qualified chip"
+    },
+    "t9-current-collector.json": {
+      "totals.tokens": 2000,
+      "totals.estimatedUsd": 0.01,
+      "totals.calls": 2,
+      "expect_total_tokens_chip": "2.0k",
+      "expect_total_cost_chip": "\u2265 $0.01",
+      "expect_cost_chip_help": "Sum of known providers; 1 usage row with unknown cost \u2014 total may be higher",
+      "expect_cost_legend": null,
+      "expect_provider_row_cost": "$0.01",
+      "question": "current canonical-key collector: merged single detail bucket carries $0.01 estimate (no unavailable-provider legend), while 1 unknown-status usage row still qualifies the totals chip as '\u2265 $0.01'"
     },
     "t9-zero-known.json": {
       "totals.estimatedUsd": 0.0,

@@ -1,10 +1,11 @@
-// XCTest-free lifecycle test driver for R1/I2 (I2 commit adds the CI-wired
-// runner; this file is compiled only for `swift test`, never into the app).
-// Uses the real PythonCollectorExecutor against synthetic python scripts.
+// XCTest-free lifecycle test driver for R1/I2 (compiled only for tests, never
+// into the app). Uses the real PythonCollectorExecutor against synthetic python
+// scripts and the repository-owned collector.
 import Foundation
 
 var failures = 0
 var passes = 0
+var tempDirs: [String] = []
 
 func expect(_ cond: Bool, _ label: String) {
     if cond { passes += 1; print("  ✓ \(label)") }
@@ -14,14 +15,23 @@ func expect(_ cond: Bool, _ label: String) {
 func writeScript(_ body: String) -> String {
     let dir = NSTemporaryDirectory() + "/hermes-r1-\(UUID().uuidString)"
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    tempDirs.append(dir)
     let p = dir + "/collector.py"
     try? body.write(toFile: p, atomically: true, encoding: .utf8)
     return p
 }
 
+func cleanupTempDirs() {
+    for dir in tempDirs {
+        try? FileManager.default.removeItem(atPath: dir)
+    }
+}
+
 @main
 struct R1Tests {
     static func main() {
+        defer { cleanupTempDirs() }
+
         print("R1: oversized stdout (2 MiB, 32x pipe capacity)")
         do {
             let script = writeScript("""
@@ -97,6 +107,62 @@ struct R1Tests {
             expect(elapsed < 8, "no deadlock in worst case (took \(String(format: "%.2f", elapsed))s)")
         }
 
+        print("R1/#11: child exits quickly while helper holds pipe open past deadline")
+        do {
+            let script = writeScript("""
+            import subprocess, sys
+            sys.stdout.write('{}')
+            sys.stdout.flush()
+            # Background grandchild inherits stdout pipe and holds it open for 4s
+            subprocess.Popen(['/bin/sleep', '4'])
+            """)
+            let start = Date()
+            let out = PythonCollectorExecutor(scriptPath: script)
+                .run(timeout: 1.0, maxOutputBytes: CollectorRunner.maxOutputBytes,
+                     maxErrorBytes: CollectorRunner.maxErrorBytes)
+            let elapsed = Date().timeIntervalSince(start)
+            if case .failure(let msg) = out.kind {
+                expect(msg.contains("timed out"), "pipe-held drain past deadline fails as timeout: \(msg)")
+            } else {
+                expect(false, "expected timeout failure when pipe stays open past deadline, got \(out.kind)")
+            }
+            expect(elapsed < 2.5, "bounded by single monotonic deadline (took \(String(format: "%.2f", elapsed))s)")
+            expect(out.elapsed >= 0.9, "reported elapsed reflects total drain wait (\(String(format: "%.2f", out.elapsed))s)")
+        }
+
+        print("R1/#48: isolated Python ignores inherited PYTHONHOME/PYTHONPATH")
+        do {
+            let env = sanitizedCollectorEnvironment([
+                "PYTHONHOME": "/var/empty",
+                "PYTHONPATH": "/nonexistent",
+                "VIRTUAL_ENV": "/nonexistent/venv",
+                "HERMES_HOME": "/tmp/preserved-hermes",
+                "HOME": "/Users/example",
+            ])
+            expect(env["PYTHONHOME"] == nil && env["PYTHONPATH"] == nil && env["VIRTUAL_ENV"] == nil,
+                   "sanitizedCollectorEnvironment strips PYTHON* and VIRTUAL_ENV")
+            expect(env["HERMES_HOME"] == "/tmp/preserved-hermes" && env["HOME"] == "/Users/example",
+                   "sanitizedCollectorEnvironment preserves HERMES_HOME and HOME")
+
+            // End-to-end subprocess check with PYTHONHOME set in parent environment
+            let prevPythonHome = getenv("PYTHONHOME").map { String(cString: $0) }
+            setenv("PYTHONHOME", "/var/empty", 1)
+            defer {
+                if let prev = prevPythonHome { setenv("PYTHONHOME", prev, 1) }
+                else { unsetenv("PYTHONHOME") }
+            }
+            let script = writeScript("import sys; print('{\"isolated\":true}')")
+            let out = PythonCollectorExecutor(scriptPath: script)
+                .run(timeout: 5, maxOutputBytes: CollectorRunner.maxOutputBytes,
+                     maxErrorBytes: CollectorRunner.maxErrorBytes)
+            if case .success(let data) = out.kind {
+                expect(String(data: data, encoding: .utf8)?.contains("isolated") == true,
+                       "collector runs cleanly despite inherited PYTHONHOME=/var/empty")
+            } else {
+                expect(false, "expected success under isolated Python despite PYTHONHOME=/var/empty, got \(out.kind)")
+            }
+        }
+
         print("R1: normal quick exit")
         do {
             let script = writeScript("""
@@ -136,43 +202,43 @@ struct R1Tests {
             } else { expect(false, "expected success on fresh run") }
         }
 
-        // t_8b4c98d0: the vendored collector's details.providers fold must
-        // share the providerUsage key space (same clean_provider normalizer,
-        // cap MAX_MODELS=64). Runs the REAL vendored collector as a subprocess
-        // against a synthetic HERMES_HOME exercising the three memo shapes:
-        //   L  (blank billing_provider, KNOWN cost)  — must key "local"
-        //   R33 (named providers ranked 33-64)        — must survive the fold
-        //   U  (named provider, cost never observed)  — must stay nil
-        // and then asserts the app-side fold over the decoded record: rows
-        // resolve their real cost, and the totals chip is unqualified when
-        // every contributor's cost is known (was: "—" rows + false "≥ $X").
-        print("t_8b4c98d0: collector details.providers key space == providerUsage (L/R33/U)")
+        // t_8b4c98d0 + #4 + #10 + #23: repository-owned collector key space
+        // unification, post-truncation trim canonicalization, and safe path encoding.
+        print("t_8b4c98d0/#10: collector details.providers key space == providerUsage (L/R33/U/trailing-space)")
         do {
             let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            let collectorPath = repoRoot.appendingPathComponent(
-                "build/HermesUsage.app/Contents/Resources/collector/hermes-usage.py").path
+            let collectorPath = repoRoot.appendingPathComponent("collector/hermes-usage.py").path
             expect(FileManager.default.fileExists(atPath: collectorPath),
-                   "vendored collector present at \(collectorPath)")
+                   "repository-owned collector present at \(collectorPath)")
+            // #23: encode path as base64 UTF-8 bytes so quotes/special chars in checkout paths are safe data.
+            let collectorPathB64 = Data(collectorPath.utf8).base64EncodedString()
 
             func collectorRecord(withGhost: Bool) -> UsageRecord? {
                 let script = writeScript("""
-                import os, runpy, sqlite3, sys, tempfile, time
+                import base64, os, runpy, shutil, sqlite3, sys, tempfile, time
                 home = tempfile.mkdtemp(prefix="hu-r1-t8b4c98d0-")
-                conn = sqlite3.connect(os.path.join(home, "state.db"))
-                conn.execute("CREATE TABLE session_model_usage (session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL, api_call_count INTEGER, task TEXT)")
-                now = time.time()
-                rows = [("sL", "", 100, 1.23, "estimated")]
-                rows += [("sr" + str(i), "p" + str(i).zfill(2), 10000 - i * 100, 0.10, "estimated") for i in range(1, 41)]
-                include_ghost = \(withGhost ? "True" : "False")
-                if include_ghost:
-                    rows += [("sU", "ghost", 500, None, "unknown")]
-                for sid, bp, inp, est, status in rows:
-                    conn.execute("INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                                 (sid, "m", bp, "", inp, 100, 0, 0, 0, est, None, status, now - 7200, now, 1, None))
-                conn.commit(); conn.close()
-                os.environ["HERMES_HOME"] = home
-                sys.argv = ["hermes-usage.py", "--force"]
-                runpy.run_path("\(collectorPath)", run_name="__main__")
+                try:
+                    conn = sqlite3.connect(os.path.join(home, "state.db"))
+                    conn.execute("CREATE TABLE session_model_usage (session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL, api_call_count INTEGER, task TEXT)")
+                    now = time.time()
+                    rows = [
+                        ("sL", "", 100, 1.23, "estimated"),
+                        ("sTrim", "a" * 31 + " suffix", 200, 0.50, "estimated"),
+                    ]
+                    rows += [("sr" + str(i), "p" + str(i).zfill(2), 10000 - i * 100, 0.10, "estimated") for i in range(1, 41)]
+                    include_ghost = \(withGhost ? "True" : "False")
+                    if include_ghost:
+                        rows += [("sU", "ghost", 500, None, "unknown")]
+                    for sid, bp, inp, est, status in rows:
+                        conn.execute("INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                     (sid, "m", bp, "", inp, 100, 0, 0, 0, est, None, status, now - 7200, now, 1, None))
+                    conn.commit(); conn.close()
+                    os.environ["HERMES_HOME"] = home
+                    sys.argv = ["hermes-usage.py", "--force"]
+                    collector_path = base64.b64decode("\(collectorPathB64)").decode("utf-8")
+                    runpy.run_path(collector_path, run_name="__main__")
+                finally:
+                    shutil.rmtree(home, ignore_errors=True)
                 """)
                 let out = PythonCollectorExecutor(scriptPath: script)
                     .run(timeout: 30, maxOutputBytes: CollectorRunner.maxOutputBytes,
@@ -181,14 +247,24 @@ struct R1Tests {
                 return try? JSONDecoder().decode(UsageRecord.self, from: data)
             }
 
-            // Mixed store: L + R33 + genuine-unknown ghost.
+            let trimmedKey = String(repeating: "a", count: 31)
+
+            // Mixed store: L + post-truncation-space + R33 + genuine-unknown ghost.
             if let rec = collectorRecord(withGhost: true) {
                 let pu = Set((rec.providerUsage ?? [:]).keys)
                 let det = rec.details?.providers ?? [:]
+                expect(rec.details?.providerKeySpace == "canonical",
+                       "collector emits providerKeySpace='canonical'")
+                expect(rec.accountingDate != nil,
+                       "collector emits accountingDate")
                 expect(pu == Set(det.keys),
                        "details.providers keys == providerUsage keys (\(det.count) buckets)")
                 expect(det["local"] != nil && det["unknown"] == nil,
                        "blank billing_provider keys 'local' in details, not 'unknown'")
+                expect(det[trimmedKey] != nil && pu.contains(trimmedKey),
+                       "#10: 'a'*31 + ' suffix' canonicalizes to identical trimmed key in both maps")
+                expect(abs((resolveProviderCost(rec: rec, providerName: trimmedKey, legacyCost: 0.50) ?? -1) - 0.50) < 0.005,
+                       "#10: post-truncation trimmed provider resolves real cost 0.50")
                 expect(det["other"] == nil, "no 'other' collapse below the 64 cap")
                 expect(abs((det["local"]?.estimatedUsd ?? -1) - 1.23) < 0.005,
                        "L: local detail cost 1.23, got \(det["local"]?.estimatedUsd ?? -1)")
@@ -206,12 +282,12 @@ struct R1Tests {
                 expect(lsr?["unknown"] == 1, "latestStatusRows unchanged: 1 unknown row, got \(lsr?["unknown"] ?? -1)")
             } else { expect(false, "mixed-store collector run produced no decodable record") }
 
-            // Clean store: L + R33 only — every contributor's cost known.
+            // Clean store: L + post-truncation-space + R33 only — every contributor's cost known.
             if let rec = collectorRecord(withGhost: false) {
                 expect(!hasNilProviderCost(rec),
-                       "clean store: no nil-cost provider — false qualification gone (was 11 false positives)")
-                expect(totalsCostChipText(rec) == "$5.23",
-                       "clean store chip unqualified $5.23, got \(totalsCostChipText(rec))")
+                       "clean store: no nil-cost provider — false qualification gone")
+                expect(totalsCostChipText(rec) == "$5.73",
+                       "clean store chip unqualified $5.73, got \(totalsCostChipText(rec))")
             } else { expect(false, "clean-store collector run produced no decodable record") }
         }
 

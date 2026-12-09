@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 
 // MARK: - Models (mirrors collector/hermes-usage.py JSON record)
 
@@ -8,10 +9,14 @@ struct UsageRecord: Codable {
     let name: String?
     let schemaVersion: Int?
     let updatedAt: String?
+    /// Local accounting calendar date (YYYY-MM-DD) captured once per collector run.
+    let accountingDate: String?
     let hasLocalStats: Bool?
     let todayPrompts: Int?
     let todaySessions: Int?
     let todayTotalTokens: Int?
+    /// True when today's observed token total omits missing-token rows (R3 #3).
+    let todayTokensPartial: Bool?
     let todayTokensByModel: [String: Int]?
     let recentDays: [RecentDay]?
     let totalPrompts: Int?
@@ -26,9 +31,29 @@ struct UsageRecord: Codable {
     let accounts: [AccountSnapshot]?
 }
 
+/// Lightweight envelope decoder used as fallback when full UsageRecord decoding
+/// fails (e.g., an overflowing local token aggregate) so independently valid
+/// quota observations are still preserved.
+struct QuotaFallbackEnvelope: Codable {
+    let id: String?
+    let name: String?
+    let schemaVersion: Int?
+    let hasLocalStats: Bool?
+    let accounts: [AccountSnapshot]?
+}
+
 struct RecentDay: Codable {
     let date: String
-    let messageCount: Int
+    /// Nullable when an aggregate saturates past Int64 bounds or day is cost-only.
+    let messageCount: Int?
+    /// True when this day had both observed and missing-token rows (R3 #3).
+    let partial: Bool?
+
+    init(date: String, messageCount: Int?, partial: Bool? = nil) {
+        self.date = date
+        self.messageCount = messageCount
+        self.partial = partial
+    }
 }
 
 struct ModelUsage: Codable {
@@ -36,17 +61,46 @@ struct ModelUsage: Codable {
     let outputTokens: Int?
     let cacheReadInputTokens: Int?
     let cacheCreationInputTokens: Int?
+    /// Keys of components that had at least one NULL row alongside observed
+    /// rows when aggregated across rows/stores (R2 #8).
+    let partialComponents: [String]?
+
+    init(inputTokens: Int?,
+         outputTokens: Int?,
+         cacheReadInputTokens: Int?,
+         cacheCreationInputTokens: Int?,
+         partialComponents: [String]? = nil) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadInputTokens = cacheReadInputTokens
+        self.cacheCreationInputTokens = cacheCreationInputTokens
+        self.partialComponents = partialComponents
+    }
 }
 
 struct ProviderUsage: Codable {
     let tokens: Int?
     let subscriptionTokens: Int?
     let estimatedCostUsd: Double?
+    /// True when this provider's token total omits missing-token rows (R3 #3).
+    let tokensPartial: Bool?
+
+    init(tokens: Int?, subscriptionTokens: Int?, estimatedCostUsd: Double?, tokensPartial: Bool? = nil) {
+        self.tokens = tokens
+        self.subscriptionTokens = subscriptionTokens
+        self.estimatedCostUsd = estimatedCostUsd
+        self.tokensPartial = tokensPartial
+    }
 }
 
 struct Details: Codable {
     let totals: Totals?
     let truncated: Bool?
+    /// True when one or more integer aggregates exceeded shared Int64 bounds.
+    let saturated: Bool?
+    /// "canonical" when emitted by the unified-key collector (exact lookup);
+    /// nil for legacy records that require client-side key normalization.
+    let providerKeySpace: String?
     /// Per-provider detail buckets with nullable cost fields (R3).
     /// Keyed by cleaned provider name, matching providerUsage keys.
     let providers: [String: ProviderDetail]?
@@ -101,6 +155,7 @@ struct ProviderDetail: Codable {
     let calls: Int?
     let unknownCallRows: Int?
     let tokens: Int?
+    let partialTokens: Bool?
     let reasoning: Int?
     let cacheRead: Int?
     let estimatedUsd: Double?
@@ -113,6 +168,8 @@ struct Totals: Codable {
     let calls: Int?
     let unknownCallRows: Int?
     let tokens: Int?
+    /// True when the recorded token subtotal omits missing-token rows (R3 #3).
+    let partialTokens: Bool?
     let reasoning: Int?
     let cacheRead: Int?
     let estimatedUsd: Double?
@@ -157,13 +214,55 @@ func compactTokens(_ n: Double) -> String {
     return String(format: "%.0f", n)
 }
 
+/// Qualified lower-bound compact token formatter (R2 #9): rounds DOWN toward
+/// negative infinity using exact integer arithmetic at the same bands as
+/// compactTokens so "≥ X" is always a true lower bound (e.g. 1,599 → "1.5k",
+/// never "1.6k"). Unqualified compactTokens stays unchanged.
+func compactTokensFloor(_ n: Int) -> String {
+    if n <= 0 { return "0" }
+    if n >= 1_000_000 {
+        let tenths = n / 100_000
+        return "\(tenths / 10).\(tenths % 10)M"
+    }
+    if n >= 10_000 {
+        return "\(n / 1_000)k"
+    }
+    if n >= 1_000 {
+        let tenths = n / 100
+        return "\(tenths / 10).\(tenths % 10)k"
+    }
+    return "\(n)"
+}
+
 /// Cost with a hard distinction between "not observed" and "known zero":
 /// nil → "—", 0 → "$0.00".
 func compactCost(_ n: Double?) -> String {
-    guard let n = n else { return "—" }
+    guard let n = n, n.isFinite else { return "—" }
     if n == 0 { return "$0.00" }
     if n < 0.01 { return String(format: "$%.4f", n) }
     return String(format: "$%.2f", n)
+}
+
+/// Qualified lower-bound cost formatter: rounds toward negative infinity at the
+/// display precision using decimal arithmetic so "≥ $X" is always a true lower
+/// bound (e.g. $0.016 → "$0.01", never "$0.02", while exact $0.57 stays "$0.57").
+func compactCostFloor(_ n: Double?) -> String {
+    guard let n = n, n.isFinite else { return "—" }
+    if n <= 0 { return "$0.00" }
+    let scale = (n < 0.01) ? 4 : 2
+    let posix = Locale(identifier: "en_US_POSIX")
+    var decimal = Decimal(string: String(n), locale: posix) ?? Decimal(n)
+    var rounded = Decimal()
+    NSDecimalRound(&rounded, &decimal, scale, .down)
+    let fmt = NumberFormatter()
+    fmt.locale = posix
+    fmt.numberStyle = .decimal
+    fmt.usesGroupingSeparator = false
+    fmt.minimumFractionDigits = scale
+    fmt.maximumFractionDigits = scale
+    let formatted = fmt.string(from: NSDecimalNumber(decimal: rounded))
+        ?? (scale == 4 ? String(format: "%.4f", n) : String(format: "%.2f", n))
+    return "$\(formatted)"
 }
 
 /// Exact localized count for hover help / accessibility, e.g. "3,234,511 tokens".
@@ -231,12 +330,12 @@ let relativeAgeFormatter: RelativeDateTimeFormatter = {
     return f
 }()
 
-/// Mirror of the collector's clean_provider() — strips whitespace, truncates
-/// to 32 characters, defaults to 'local'. Used to normalize detail-dictionary
-/// keys so they match the providerUsage keys (R3 key-space mismatch).
+/// Mirror of the collector's clean_provider() — strips whitespace before AND
+/// after truncating to 32 characters, defaulting empty to 'local'. Used for
+/// legacy detail-dictionary key normalization.
 func cleanProvider(_ s: String) -> String {
     let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-    let truncated = String(trimmed.prefix(32))
+    let truncated = String(trimmed.prefix(32)).trimmingCharacters(in: .whitespacesAndNewlines)
     return truncated.isEmpty ? "local" : truncated
 }
 
@@ -265,18 +364,40 @@ func parseISODate(_ s: String) -> Date? {
     return formatter.date(from: s)
 }
 
-/// R4: Format snapshot date as "today", "yesterday", or YYYY-MM-DD
-func formatSnapshotDay(_ date: Date) -> String {
+/// R4: Format snapshot date as "today", "yesterday", or YYYY-MM-DD relative to `now`.
+func formatSnapshotDay(_ date: Date, now: Date = Date()) -> String {
     let cal = Calendar.current
-    if cal.isDateInToday(date) {
+    let startD = cal.startOfDay(for: date)
+    let startNow = cal.startOfDay(for: now)
+    let days = cal.dateComponents([.day], from: startD, to: startNow).day ?? 0
+    if days == 0 {
         return "today"
-    } else if cal.isDateInYesterday(date) {
+    } else if days == 1 {
         return "yesterday"
     } else {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        return dayParser.string(from: startD)
     }
+}
+
+/// Resolve the producer's collection timestamp (parsed `updatedAt`), falling
+/// back to receipt time only for legacy records without a parseable timestamp.
+func recordCollectedAt(_ rec: UsageRecord, fallbackReceivedAt: Date? = nil) -> Date? {
+    if let updatedAt = rec.updatedAt, let parsed = parseISODate(updatedAt) {
+        return parsed
+    }
+    return fallbackReceivedAt
+}
+
+/// Resolve the record's local accounting day: explicit `accountingDate` first,
+/// then producer `updatedAt` (for legacy records), then `fallbackReceivedAt`.
+func recordAccountingDate(_ rec: UsageRecord, fallbackReceivedAt: Date? = nil) -> Date? {
+    if let accDateStr = rec.accountingDate, let parsed = dayParser.date(from: accDateStr) {
+        return Calendar.current.startOfDay(for: parsed)
+    }
+    if let collected = recordCollectedAt(rec, fallbackReceivedAt: fallbackReceivedAt) {
+        return Calendar.current.startOfDay(for: collected)
+    }
+    return nil
 }
 
 // MARK: - B4: Aggregate reasoning helper
@@ -414,6 +535,76 @@ func hasAccessRestriction(_ snap: AccountSnapshot) -> Bool {
     return snap.accessStatus == "denied" || snap.accessStatus == "member-cap-exceeded"
 }
 
+/// Shared access status display text for BOTH visual row and AX label (#16).
+func accountAccessStatusDisplay(_ snap: AccountSnapshot) -> String? {
+    if hasAccessRestriction(snap) {
+        return formatAccessStatus(snap.accessStatus, provider: snap.provider)
+    }
+    if snap.accessStatus == "allowed" {
+        return "Allowed"
+    }
+    return nil
+}
+
+/// Shared accessibility label for an account snapshot row (#9, #16, #36).
+/// Built from the same plan, access status, windows, credit, and single `now`
+/// timestamp as the visual row, never announcing expired or reset allowances.
+func accountAccessibilityLabel(_ snap: AccountSnapshot, now: Date = Date()) -> String {
+    var parts: [String] = [accountProviderLabel(snap.provider)]
+
+    if let access = accountAccessStatusDisplay(snap) {
+        parts.append(access)
+    }
+
+    if !snap.plan.isEmpty {
+        parts.append(snap.plan)
+    }
+
+    if !isSnapshotFresh(snap, now: now) {
+        parts.append("Quota snapshot expired")
+        parts.append("Freshness: expired")
+        return parts.joined(separator: ", ")
+    }
+
+    if snap.available {
+        let hasWindows = !snap.windows.isEmpty
+        let hasCredit = (snap.remainingUsd != nil && snap.currency == "USD")
+        if hasWindows {
+            for window in snap.windows {
+                parts.append(accountWindowAnnouncement(window, now: now))
+            }
+        }
+        if let usd = snap.remainingUsd, snap.currency == "USD" {
+            parts.append("\(compactCost(usd)) remaining credit")
+        }
+        if !hasWindows && !hasCredit {
+            parts.append("Quota unavailable")
+        }
+    } else {
+        parts.append("Quota unavailable")
+    }
+
+    parts.append("Freshness: \(snapshotFreshness(snap, now: now))")
+
+    return parts.joined(separator: ", ")
+}
+
+/// Earliest future boundary (window resetAt or snapshot expiresAt) across all
+/// fresh account snapshots, used to schedule exact UI invalidation (#9).
+func nextQuotaBoundary(accounts: [AccountSnapshot], now: Date = Date()) -> Date? {
+    let nowEpoch = now.timeIntervalSince1970
+    var earliest: Double?
+    for snap in accounts where snap.expiresAt > nowEpoch {
+        earliest = earliest.map { min($0, snap.expiresAt) } ?? snap.expiresAt
+        for window in snap.windows {
+            if let resetAt = window.resetAt, resetAt > nowEpoch {
+                earliest = earliest.map { min($0, resetAt) } ?? resetAt
+            }
+        }
+    }
+    return earliest.map { Date(timeIntervalSince1970: $0) }
+}
+
 // MARK: - F5: Provider cost helpers
 
 /// F5: True when any provider row has a nil cost (so the legend should show
@@ -469,10 +660,11 @@ func unknownCostContributorPhrase(_ rec: UsageRecord) -> String {
 /// t_d59ed1ce: Chip text for the Collected-history Est. USD total.
 /// Gate false → compactCost unchanged (a genuine $0.00 stays "$0.00" — the
 /// gate is about unknown contributors, not about zero). Gate true with a
-/// non-nil totals value → qualified "≥ $0.02". Totals nil → "—" unchanged.
+/// non-nil totals value → qualified "≥ $X" floored toward negative infinity so
+/// the displayed figure is always a true lower bound. Totals nil → "—" unchanged.
 func totalsCostChipText(_ rec: UsageRecord) -> String {
     guard let n = rec.details?.totals?.estimatedUsd else { return compactCost(nil) }
-    return hasUnknownCostContributor(rec) ? "≥ \(compactCost(n))" : compactCost(n)
+    return hasUnknownCostContributor(rec) ? "≥ \(compactCostFloor(n))" : compactCost(n)
 }
 
 /// t_d59ed1ce: Help text for the Collected-history Est. USD chip. When
@@ -572,7 +764,8 @@ func formatCallAvailability(calls: Int?, unknownCallRows: Int?) -> String {
 /// what was actually collected under, never just the producer's constant
 /// intent label.
 func formatUsageReceipt(_ rec: UsageRecord, loadState: UsageModel.LoadState,
-                        launchScope: CollectionLaunchScope) -> String {
+                        launchScope: CollectionLaunchScope,
+                        now: Date = Date()) -> String {
     var lines: [String] = []
 
     // Header
@@ -585,6 +778,9 @@ func formatUsageReceipt(_ rec: UsageRecord, loadState: UsageModel.LoadState,
     } else {
         lines.append("Collected: timestamp unavailable")
     }
+    if let accDate = rec.accountingDate {
+        lines.append("Accounting date: \(accDate)")
+    }
 
     // Intended scope (from details or root)
     let scope = rec.details?.scope ?? "device"
@@ -596,14 +792,22 @@ func formatUsageReceipt(_ rec: UsageRecord, loadState: UsageModel.LoadState,
     lines.append("Collected under: \(scopeDescription(launchScope: launchScope))")
     lines.append("Coverage: \(coverage)")
 
-    // Collection state
+    // Retained snapshot status (derived from the saved record itself when
+    // copying during .loading or .stale, so refresh state never masks partial
+    // coverage or claims "not yet collected" for a populated saved snapshot).
+    let recordStatusLine: String = {
+        if rec.hasLocalStats == false {
+            return "Status: no local data found"
+        }
+        if rec.details?.truncated == true {
+            return "Status: partial collection (some data may be missing)"
+        }
+        return "Status: complete collection"
+    }()
+
     switch loadState {
     case .success:
-        if rec.details?.truncated == true {
-            lines.append("Status: partial collection (some data may be missing)")
-        } else {
-            lines.append("Status: complete collection")
-        }
+        lines.append(recordStatusLine)
     case .noData:
         lines.append("Status: no local data found")
     case .noStores:
@@ -615,17 +819,25 @@ func formatUsageReceipt(_ rec: UsageRecord, loadState: UsageModel.LoadState,
     case .failed:
         lines.append("Status: collection failed")
     case .stale:
-        lines.append("Status: showing previous data (refresh failed)")
-    case .initial, .loading:
+        lines.append(recordStatusLine)
+        lines.append("Refresh: failed (showing previous data)")
+    case .loading:
+        lines.append(recordStatusLine)
+        lines.append("Refresh: in progress (showing previous data)")
+    case .initial:
         lines.append("Status: not yet collected")
     }
 
     lines.append("")
 
-    // R4: Daily estimate qualified by snapshot date, not copy-time "Today"
-    let snapshotDayLabel = rec.updatedAt.flatMap { parseISODate($0) }.map { formatSnapshotDay($0) } ?? "snapshot day"
+    // R4 + #7 + R3 #3: Daily estimate qualified by accounting date and partial token flag
+    let snapshotDayLabel = recordAccountingDate(rec).map { formatSnapshotDay($0, now: now) } ?? "snapshot day"
     if let todayTokens = rec.todayTotalTokens {
-        lines.append("Daily estimate (\(snapshotDayLabel)): \(exactTokens(todayTokens)) (estimated)")
+        if rec.todayTokensPartial == true {
+            lines.append("Daily estimate (\(snapshotDayLabel)): at least \(exactTokens(todayTokens)) (estimated; some token counts unavailable)")
+        } else {
+            lines.append("Daily estimate (\(snapshotDayLabel)): \(exactTokens(todayTokens)) (estimated)")
+        }
     } else {
         lines.append("Daily estimate (\(snapshotDayLabel)): unavailable")
     }
@@ -633,7 +845,11 @@ func formatUsageReceipt(_ rec: UsageRecord, loadState: UsageModel.LoadState,
     // Recorded history totals
     if let totals = rec.details?.totals {
         if let tokens = totals.tokens {
-            lines.append("Recorded history: \(exactTokens(tokens))")
+            if totals.partialTokens == true || (rec.modelUsage?.values.contains(where: { $0.hasPartialComponent }) == true) {
+                lines.append("Recorded history: at least \(exactTokens(tokens)) (some token counts unavailable)")
+            } else {
+                lines.append("Recorded history: \(exactTokens(tokens))")
+            }
         } else {
             lines.append("Recorded history: unavailable")
         }
@@ -720,17 +936,22 @@ struct AppVersion: Equatable {
     /// nil when the plist is unreadable or the key is missing/empty.
     let shortVersion: String?
     let build: String?
+    /// Explicit release-channel metadata (`HermesUsageReleaseChannel`). Only
+    /// published tag builds set "release"; local/probe builds leave this nil.
+    let releaseChannel: String?
 
     /// The ONE read of Bundle.main.infoDictionary (static let = read once).
     static let current = AppVersion(infoDictionary: Bundle.main.infoDictionary)
 
-    /// Injectable init — tests drive the release / untagged-dev /
-    /// plist-failure paths without touching Bundle.main.
+    /// Injectable init — tests drive the release / versioned-local /
+    /// untagged-dev / plist-failure paths without touching Bundle.main.
     init(infoDictionary: [String: Any]?) {
         let short = infoDictionary?["CFBundleShortVersionString"] as? String
         let build = infoDictionary?["CFBundleVersion"] as? String
+        let channel = infoDictionary?["HermesUsageReleaseChannel"] as? String
         self.shortVersion = (short?.isEmpty == false) ? short : nil
         self.build = (build?.isEmpty == false) ? build : nil
+        self.releaseChannel = (channel?.isEmpty == false) ? channel : nil
     }
 
     /// Parity with t_b2280a32's single guard: identity is available only
@@ -738,9 +959,14 @@ struct AppVersion: Equatable {
     var isAvailable: Bool { shortVersion != nil && build != nil }
 
     /// Untagged builds are stamped 0.0.0 by build.sh by design (no tag
-    /// exists), so 0.0.0 IS the dev-build signal — derived from the same
-    /// source the stamp came from, not from a separate marker.
+    /// exists), so 0.0.0 IS the dev-build signal.
     var isDevBuild: Bool { shortVersion == "0.0.0" }
+
+    /// True only when the bundle carries explicit published release metadata
+    /// alongside a non-dev marketing version.
+    var isPublishedRelease: Bool {
+        isAvailable && !isDevBuild && releaseChannel == "release"
+    }
 
     /// One-line identity used by the copied receipt and the post-copy AX
     /// announcement. Byte-identical to t_b2280a32's rendered contract.
@@ -755,10 +981,11 @@ struct AppVersion: Equatable {
     // on the failure path — "version unavailable", never empty.
     var shortVersionDisplay: String { shortVersion ?? "version unavailable" }
     var buildDisplay: String { build ?? "version unavailable" }
-    /// A dev build must be unmistakable and can never pose as a release.
+    /// Distinguishes published releases, local/probe versioned builds, and untagged dev builds.
     var statusDisplay: String {
         guard isAvailable else { return "version unavailable" }
-        return isDevBuild ? "Development build (untagged)" : "Release"
+        if isDevBuild { return "Development build (untagged)" }
+        return isPublishedRelease ? "Release" : "Versioned build"
     }
 }
 
@@ -865,14 +1092,12 @@ func emptySectionScopeCaveat(launchScope: CollectionLaunchScope) -> String {
         + "a rare fallback path may create an empty file if a store vanishes mid-scan"
 }
 
-/// A1: Capture the launch scope BEFORE any refresh. Call once at app/model
-/// startup: if HERMES_HOME is ambient in the app's own environment, every
-/// collector run this session inherits it, so the scope label must say so
-/// for the whole session — not flip per refresh. ANY present value counts as
-/// an inherited override (including empty) — only its absence leaves the
-/// app-selected default discovery in force.
+/// A1 + #15: Capture the launch scope BEFORE any refresh. Matches the
+/// collector's `os.environ.get("HERMES_HOME") or "~/.hermes"` semantics:
+/// absent OR empty HERMES_HOME uses the default root; any nonempty string
+/// (without trimming) is an inherited override.
 func captureLaunchScope(environment: [String: String] = ProcessInfo.processInfo.environment) -> CollectionLaunchScope {
-    if environment["HERMES_HOME"] != nil {
+    if let home = environment["HERMES_HOME"], !home.isEmpty {
         return .inheritedHermesHome
     }
     return .appDefaultRoot
@@ -900,36 +1125,19 @@ func resolveProviderCost(rec: UsageRecord, providerName: String, legacyCost: Dou
         // No detail data at all — legacy field is the only source.
         return legacyCost
     }
-    // Normalize detail keys to match providerUsage keys, summing the
-    // estimatedUsd of every bucket that lands on the same normalized key.
-    // Sums are capped like upstream's min(1e12, ...) accumulation so a
-    // collision can never produce a value the producer itself cannot emit.
-    //
-    // Fold order is DETERMINISTIC: buckets combine in sorted-key order,
-    // never in Swift Dictionary iteration order (which is randomized per
-    // process via the hash seed). With three or more colliding buckets the
-    // addition order changes the exact Double result — (0.01+0.02)+0.03 is
-    // 0.06 while (0.01+0.03)+0.02 is 0.060000000000000005 — so a hash-order
-    // fold made the same payload produce different values on different runs.
-    // Display rounds to cents, so no user-visible figure changes; what is
-    // removed is a per-process nondeterminism source (review t_ee403c54).
+    // Current canonical producer records share one unified key space across
+    // providerUsage and details.providers — use exact lookup without re-folding.
+    if rec.details?.providerKeySpace == "canonical" {
+        return providers[providerName]?.estimatedUsd
+    }
+    // Legacy compatibility: normalize detail keys to match providerUsage keys,
+    // summing estimatedUsd of colliding buckets in deterministic sorted-key order.
     var normalized: [String: Double?] = [:]
     for key in providers.keys.sorted() {
         let mapped = cleanProvider(key)
         let value = providers[key]!.estimatedUsd
-        // NOTE: normalized[mapped] is Double?? — the outer optional is key
-        // presence, the inner is the known/unknown cost. A stored nil (an
-        // earlier unknown constituent) must STAY nil when more buckets
-        // collide: the unobserved part is positive-unknown, so any specific
-        // sum would understate it.
         if let existing = normalized[mapped] {
             guard let existingCost = existing, let valueCost = value else {
-                // CAUTION: `normalized[mapped] = nil` would REMOVE the key —
-                // the subscript setter on [String: Double?] reads a bare nil
-                // as Double??.none. We must STORE an inner nil (unknown cost
-                // that stays unknown for later colliding buckets), hence the
-                // explicit .some(nil). A regression test covers a nil bucket
-                // that sorts BEFORE known buckets (t_ee403c54).
                 normalized[mapped] = .some(nil)
                 continue
             }
@@ -1038,10 +1246,24 @@ enum CollectorRunner {
     }
 }
 
+/// Build a sanitized environment for the bundled Python collector (#48):
+/// preserves application inputs like HERMES_HOME/HOME/TZ/PATH while stripping
+/// inherited Python interpreter configuration variables (PYTHON*, VIRTUAL_ENV).
+func sanitizedCollectorEnvironment(_ base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+    base.filter { key, _ in
+        let upper = key.uppercased()
+        if upper.hasPrefix("PYTHON") || upper == "VIRTUAL_ENV" {
+            return false
+        }
+        return true
+    }
+}
+
 /// Real subprocess executor: drains stdout AND stderr on dedicated threads
-/// while the child runs, enforces a wall-clock deadline, and terminates
-/// (SIGTERM → SIGKILL) an overdue child before reaping it. Cannot deadlock
-/// on pipe backpressure (R1).
+/// while the child runs, enforces ONE monotonic wall-clock deadline across
+/// process exit and both cancellable drains, isolates Python from inherited
+/// interpreter config (-I -B + filtered env), and terminates (SIGTERM → SIGKILL)
+/// an overdue child before reaping it (R1, #11, #48).
 struct PythonCollectorExecutor: CollectorExecuting {
     let scriptPath: String
 
@@ -1050,31 +1272,36 @@ struct PythonCollectorExecutor: CollectorExecuting {
              maxErrorBytes: Int) -> CollectorOutcome {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        task.arguments = ["-B", scriptPath, "--force"]
-        // A1: pin the child's environment explicitly to the app's own rather
-        // than leaving implicit inheritance. The scope label is derived from
-        // the same source (captureLaunchScope at model init), so the
-        // displayed scope and the collected tree cannot silently diverge.
-        // Default LaunchAgent context has no HERMES_HOME; if the app itself
-        // was launched with one, it is preserved here AND disclosed by the
-        // scope label as an inherited Hermes home.
-        task.environment = ProcessInfo.processInfo.environment
+        // -I: isolated mode (ignores PYTHON* env vars, user site, script dir on sys.path)
+        // -B: don't write .pyc bytecode inside the signed app bundle
+        task.arguments = ["-I", "-B", scriptPath, "--force"]
+        task.environment = sanitizedCollectorEnvironment()
         let outPipe = Pipe()
         let errPipe = Pipe()
         task.standardOutput = outPipe
         task.standardError = errPipe
 
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let deadlineUptime = startUptime + max(0, timeout)
+
         do {
             try task.run()
         } catch {
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForWriting.close()
             return CollectorOutcome(
                 kind: .failure("Failed to start python3: \(error.localizedDescription)"),
                 elapsed: 0)
         }
 
+        // Close parent copies of write ends immediately so EOF propagates
+        // accurately when the child (and any subprocess) closes them.
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+
         // Drain both pipes on background threads while the child runs.
-        // Each pipe gets its own thread — this is what breaks the
-        // wait-before-read deadlock: the child can always make write progress.
         let outReader = PipeReader(handle: outPipe.fileHandleForReading, cap: maxOutputBytes)
         let errReader = PipeReader(handle: errPipe.fileHandleForReading, cap: maxErrorBytes)
         let outThread = JoinableThread(name: "collector-stdout") { outReader.drain() }
@@ -1082,61 +1309,81 @@ struct PythonCollectorExecutor: CollectorExecuting {
         outThread.start()
         errThread.start()
 
-        let start = Date()
         var timedOut = false
-        // Poll with a deadline instead of an unbounded waitUntilExit.
         while task.isRunning {
-            if Date().timeIntervalSince(start) >= timeout {
+            let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 {
                 timedOut = true
                 break
             }
-            task.waitUntilExit(withTimeout: 0.05)
+            task.waitUntilExit(withTimeout: min(0.05, remaining))
         }
-        let elapsed = Date().timeIntervalSince(start)
+
+        func cancelAndCloseDrains() {
+            outReader.cancel()
+            errReader.cancel()
+            _ = outThread.join(timeout: 0.5)
+            _ = errThread.join(timeout: 0.5)
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+        }
 
         if timedOut {
             task.terminate() // SIGTERM first, gentle shutdown
-            // Give it a moment to exit on SIGTERM, then SIGKILL.
-            let killDeadline = Date().addingTimeInterval(2.0)
-            while task.isRunning && Date() < killDeadline {
+            let killDeadline = ProcessInfo.processInfo.systemUptime + 2.0
+            while task.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
                 task.waitUntilExit(withTimeout: 0.05)
             }
             if task.isRunning {
-                let force = Process()
-                force.executableURL = URL(fileURLWithPath: "/usr/bin/kill")
-                force.arguments = ["-9", "\(task.processIdentifier)"]
-                try? force.run()
-                // Reap: block until the kernel releases the child.
+                kill(task.processIdentifier, SIGKILL)
                 task.waitUntilExit()
             }
-            // Closing our read ends unblocks the drain threads (they see EOF
-            // or EPIPE) so they finish even if the child never flushes.
-            try? outPipe.fileHandleForReading.close()
-            try? errPipe.fileHandleForReading.close()
-            outThread.join()
-            errThread.join()
+            cancelAndCloseDrains()
+            let elapsed = ProcessInfo.processInfo.systemUptime - startUptime
             return CollectorOutcome(kind: .failure(
                 "Collector timed out after \(Int(elapsed.rounded()))s and was terminated"),
                 elapsed: elapsed)
         }
 
-        // Normal exit: pipes hit EOF on their own; wait for the readers.
-        outThread.join()
-        errThread.join()
+        // Enforce the SAME monotonic deadline across both stdout and stderr drains.
+        let outRemaining = max(0, deadlineUptime - ProcessInfo.processInfo.systemUptime)
+        let outJoined = outThread.join(timeout: outRemaining)
+        let errRemaining = max(0, deadlineUptime - ProcessInfo.processInfo.systemUptime)
+        let errJoined = errThread.join(timeout: errRemaining)
+
+        if !outJoined || !errJoined {
+            cancelAndCloseDrains()
+            let elapsed = ProcessInfo.processInfo.systemUptime - startUptime
+            return CollectorOutcome(kind: .failure(
+                "Collector timed out after \(Int(elapsed.rounded()))s while draining output"),
+                elapsed: elapsed)
+        }
+
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
+
+        let outResult = outReader.completedSnapshot()
+        let errResult = errReader.completedSnapshot()
+        let elapsed = ProcessInfo.processInfo.systemUptime - startUptime
+
+        guard outResult.finishedEOF && errResult.finishedEOF else {
+            return CollectorOutcome(kind: .failure(
+                "Collector output capture ended prematurely"),
+                elapsed: elapsed)
+        }
 
         return CollectorRunner.classify(
             exitStatus: task.terminationStatus,
             timedOut: false,
-            outputTruncated: outReader.truncated,
-            data: outReader.data,
-            stderrText: String(data: errReader.data, encoding: .utf8) ?? "",
+            outputTruncated: outResult.truncated,
+            data: outResult.data,
+            stderrText: String(data: errResult.data, encoding: .utf8) ?? "",
             elapsed: elapsed)
     }
 }
 
-/// Minimal joinable thread wrapper — Foundation's Thread gained no join()
-/// API at our deployment target (macOS 13), so block on a semaphore the
-/// body signals when it finishes.
+/// Minimal joinable thread wrapper — blocks on a semaphore up to a monotonic
+/// timeout and reports whether the thread actually completed.
 final class JoinableThread {
     private let body: () -> Void
     private let done = DispatchSemaphore(value: 0)
@@ -1156,47 +1403,107 @@ final class JoinableThread {
         t.start()
     }
 
-    func join() {
-        _ = done.wait(timeout: .now() + 10)
+    @discardableResult
+    func join(timeout: TimeInterval = 10) -> Bool {
+        let waitTime = max(0, timeout)
+        return done.wait(timeout: .now() + waitTime) == .success
     }
 }
 
-/// Reads a file handle up to `cap` bytes, recording truncation. Thread-safe
-/// enough for its single-drain-thread use: only the owning thread touches
-/// `data`/`truncated` until `drain()` returns.
+/// Cancellable, synchronized POSIX pipe reader. Polls in short slices so
+/// cancellation returns promptly without closing an fd beneath a blocked
+/// read syscall or throwing uncatchable ObjC FileHandle exceptions.
 private final class PipeReader {
-    let handle: FileHandle
-    let cap: Int
-    private(set) var data = Data()
-    private(set) var truncated = false
+    private let handle: FileHandle
+    private let cap: Int
+    private let lock = NSLock()
+    private var cancelled = false
+    private var data = Data()
+    private var truncated = false
+    private var finishedEOF = false
 
     init(handle: FileHandle, cap: Int) {
         self.handle = handle
         self.cap = cap
     }
 
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    private func isCancelled() -> Bool {
+        lock.lock()
+        let value = cancelled
+        lock.unlock()
+        return value
+    }
+
     func drain() {
-        while true {
-            let chunk = handle.availableData
-            if chunk.isEmpty { break } // EOF
-            if data.count + chunk.count > cap {
-                let room = max(0, cap - data.count)
-                if room > 0 { data.append(chunk.prefix(room)) }
-                truncated = true
-                // Keep draining without storing so the child never blocks on
-                // us — we must consume the stream to EOF for it to exit.
+        let fd = handle.fileDescriptor
+        guard fd >= 0 else { return }
+        var buf = [UInt8](repeating: 0, count: 16384)
+        var localData = Data()
+        var localTruncated = false
+        var hitEOF = false
+
+        while !isCancelled() {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, 50)
+            if rc < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if rc == 0 {
                 continue
             }
-            data.append(chunk)
+            if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                break
+            }
+            let n = buf.withUnsafeMutableBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return -1 }
+                return Darwin.read(fd, base, ptr.count)
+            }
+            if n > 0 {
+                if localData.count + n > cap {
+                    let room = max(0, cap - localData.count)
+                    if room > 0 {
+                        localData.append(contentsOf: buf[0..<room])
+                    }
+                    localTruncated = true
+                } else {
+                    localData.append(contentsOf: buf[0..<n])
+                }
+            } else if n == 0 {
+                hitEOF = true
+                break
+            } else {
+                if errno == EINTR || errno == EAGAIN { continue }
+                break
+            }
         }
+
+        lock.lock()
+        data = localData
+        truncated = localTruncated
+        finishedEOF = hitEOF
+        lock.unlock()
+    }
+
+    func completedSnapshot() -> (data: Data, truncated: Bool, finishedEOF: Bool) {
+        lock.lock()
+        let snap = (data: data, truncated: truncated, finishedEOF: finishedEOF)
+        lock.unlock()
+        return snap
     }
 }
 
 extension Process {
-    /// Waits for exit for at most `seconds`; returns without throwing.
+    /// Waits for exit for at most `seconds` using a monotonic clock.
     func waitUntilExit(withTimeout seconds: TimeInterval) {
-        let deadline = Date().addingTimeInterval(seconds)
-        while isRunning && Date() < deadline {
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0, seconds)
+        while isRunning && ProcessInfo.processInfo.systemUptime < deadline {
             usleep(10_000) // 10 ms
         }
     }
@@ -1224,15 +1531,21 @@ final class UsageModel: ObservableObject {
     }
 
     @Published var record: UsageRecord?
+    /// Independently retained account quota observations (#8, #12): preserved
+    /// even when local usage stores are unreadable or local aggregates overflow.
+    @Published var accounts: [AccountSnapshot]?
     @Published var errorText: String?
+    /// Collection timestamp (parsed from producer `updatedAt`, or receipt time for legacy records).
     @Published var updatedAt: Date?
+    /// Local accounting calendar day for the retained record (#7).
+    @Published var accountingDate: Date?
     @Published var isLoading = false
     @Published var loadState: LoadState = .initial
     /// True when the last refresh failed but we still show a previous record.
     @Published var isStale = false
-    /// R7: lightweight display clock for time-dependent UI (day-rollover,
-    /// relative-age). Bumped every 60s and on wake; does NOT trigger
-    /// collection. Views observing this re-render on clock boundaries.
+    /// R7 + #9: lightweight display clock for time-dependent UI (day-rollover,
+    /// relative-age, quota reset/expiry boundaries). Bumped every 60s, at exact
+    /// quota boundaries, on popover show, and on wake; does NOT trigger collection.
     @Published var displayTick = 0
     /// A1: the measured launch scope for this session — captured once at
     /// init from the app's own environment, before any refresh. Views and
@@ -1245,6 +1558,15 @@ final class UsageModel: ObservableObject {
     /// (R1/I2 — lifecycle tests drive synthetic collectors through this).
     private let executor: CollectorExecuting
     private let collectorTimeout: TimeInterval
+    private var displayTimer: Timer?
+    private var refreshTimer: Timer?
+    private var quotaBoundaryTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
+    private var dayChangeObserver: NSObjectProtocol?
+
+    var effectiveAccounts: [AccountSnapshot] {
+        accounts ?? record?.accounts ?? []
+    }
 
     init(executor: CollectorExecuting? = nil,
          collectorTimeout: TimeInterval = CollectorRunner.defaultTimeout,
@@ -1260,8 +1582,41 @@ final class UsageModel: ObservableObject {
         // Kick off collection immediately at launch, not on first popover open.
         startIfNeeded()
         // R7: start lightweight display clock (60s interval, no collection).
-        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        displayTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.displayTick += 1 }
+        }
+        // #9: explicit wake and calendar-day-change observers so quota resets,
+        // expiries, and day rollovers update immediately after sleep/midnight.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleClockOrVisibilityEvent()
+                self?.refreshIfStale()
+            }
+        }
+        dayChangeObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleClockOrVisibilityEvent()
+            }
+        }
+    }
+
+    deinit {
+        displayTimer?.invalidate()
+        refreshTimer?.invalidate()
+        quotaBoundaryTimer?.invalidate()
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = dayChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 
@@ -1275,8 +1630,30 @@ final class UsageModel: ObservableObject {
 
     func start() {
         refresh()
-        Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    /// Recompute time-dependent state on popover show or system wake (#9).
+    func handleClockOrVisibilityEvent(now: Date = Date()) {
+        displayTick += 1
+        rescheduleQuotaBoundaryTimer(now: now)
+    }
+
+    /// Schedule a one-shot timer for the earliest upcoming quota window reset or
+    /// snapshot expiry so stale allowances disappear right at the boundary (#9).
+    func rescheduleQuotaBoundaryTimer(now: Date = Date()) {
+        quotaBoundaryTimer?.invalidate()
+        quotaBoundaryTimer = nil
+        guard let boundary = nextQuotaBoundary(accounts: effectiveAccounts, now: now) else {
+            return
+        }
+        let delay = max(0.05, boundary.timeIntervalSince(now) + 0.05)
+        quotaBoundaryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleClockOrVisibilityEvent()
+            }
         }
     }
 
@@ -1284,6 +1661,7 @@ final class UsageModel: ObservableObject {
     /// older than the auto interval, or from a previous day) (R6: also retry
     /// initial failures).
     func refreshIfStale() {
+        handleClockOrVisibilityEvent()
         guard !isLoading else { return }
         // Retry initial failures and error states
         if case .initial = loadState { refresh(); return }
@@ -1296,11 +1674,11 @@ final class UsageModel: ObservableObject {
         if let t = updatedAt, Date().timeIntervalSince(t) >= refreshInterval { refresh() }
     }
 
-    /// True when the retained record was collected on a previous calendar day,
+    /// True when the retained record's accounting day is not today (#7),
     /// so "today" numbers must not silently be yesterday's.
     var isDayStale: Bool {
-        guard let t = updatedAt else { return false }
-        return !Calendar.current.isDateInToday(t)
+        guard let day = accountingDate ?? updatedAt else { return false }
+        return !Calendar.current.isDateInToday(day)
     }
 
     var menuBarWarning: Bool {
@@ -1330,6 +1708,7 @@ final class UsageModel: ObservableObject {
                 maxErrorBytes: CollectorRunner.maxErrorBytes)
             await MainActor.run {
                 self.isLoading = false
+                let receivedAt = Date()
                 switch outcome.kind {
                 case .success(let data):
                     let decoder = JSONDecoder()
@@ -1342,14 +1721,13 @@ final class UsageModel: ObservableObject {
                             self.loadState = self.record != nil ? .stale(msg) : .unrecognized(msg)
                             return
                         }
+                        // #8: accept valid quota observations independently of local store readability.
+                        if let incomingAccounts = rec.accounts {
+                            self.accounts = incomingAccounts
+                            self.rescheduleQuotaBoundaryTimer(now: receivedAt)
+                        }
                         // R6 + A3: distinguish states
                         if rec.hasLocalStats == false {
-                            // A3: hasLocalStats=false + truncated=true means stores exist but
-                            // couldn't be read, not genuine emptiness. If we have a prior
-                            // valid record, retain it as stale; otherwise show unreadable.
-                            // F2: never store an unreadable envelope as a record — it is an
-                            // error, not data. Repeated unreadable results must stay
-                            // .unreadable, not become false "saved results".
                             if rec.details?.truncated == true {
                                 let msg = "Couldn't read local usage"
                                 if self.record != nil {
@@ -1361,23 +1739,38 @@ final class UsageModel: ObservableObject {
                                     self.isStale = false
                                     self.errorText = msg
                                     // F2: do NOT set record or updatedAt — an unreadable
-                                    // envelope is not valid usage data
+                                    // envelope is not valid local usage data (accounts above
+                                    // are tracked independently per #8).
                                 }
                             } else {
                                 self.loadState = .noData
                                 self.record = rec
-                                self.updatedAt = Date()
+                                self.updatedAt = recordCollectedAt(rec, fallbackReceivedAt: receivedAt)
+                                self.accountingDate = recordAccountingDate(rec, fallbackReceivedAt: receivedAt)
                                 self.isStale = false
                                 self.errorText = nil
                             }
                         } else {
                             self.loadState = .success
                             self.record = rec
-                            self.updatedAt = Date()
+                            self.updatedAt = recordCollectedAt(rec, fallbackReceivedAt: receivedAt)
+                            self.accountingDate = recordAccountingDate(rec, fallbackReceivedAt: receivedAt)
                             self.isStale = false
                             self.errorText = nil
                         }
                     } else {
+                        // #12 + #8: if full local-usage decode failed (e.g., an overflowing
+                        // integer in a legacy/external payload), still extract independently
+                        // valid quota observations when the producer identity matches.
+                        if let quotaEnv = try? decoder.decode(QuotaFallbackEnvelope.self, from: data),
+                           quotaEnv.id == "hermes",
+                           quotaEnv.name == "Hermes Agent",
+                           quotaEnv.schemaVersion == 1,
+                           quotaEnv.hasLocalStats != nil,
+                           let incomingAccounts = quotaEnv.accounts {
+                            self.accounts = incomingAccounts
+                            self.rescheduleQuotaBoundaryTimer(now: receivedAt)
+                        }
                         self.isStale = (self.record != nil)
                         self.errorText = "Could not parse collector output"
                         self.loadState = self.record != nil ? .stale("Could not parse collector output") : .failed("Could not parse collector output")
@@ -1416,6 +1809,141 @@ final class UsageModel: ObservableObject {
     }
 }
 
+// MARK: - Production palette & routing/presentation helpers (#21, #46)
+
+/// Single source of truth for opaque appearance-specific sRGB colors used by
+/// ContentView AND verified by the WCAG contrast contract tests (#21).
+enum AppPalette {
+    struct RGB: Equatable {
+        let r: Double
+        let g: Double
+        let b: Double
+        var color: Color { Color(red: r / 255.0, green: g / 255.0, blue: b / 255.0) }
+    }
+
+    static let lightBg = RGB(r: 0xF2, g: 0xF2, b: 0xF2)
+    static let darkBg = RGB(r: 0x1E, g: 0x1E, b: 0x1E)
+
+    static let lightPrimary = RGB(r: 0x1D, g: 0x1D, b: 0x1F)
+    static let darkPrimary = RGB(r: 0xFF, g: 0xFF, b: 0xFF)
+
+    static let lightSecondary = RGB(r: 0x5A, g: 0x5A, b: 0x60)
+    static let darkSecondary = RGB(r: 0xC7, g: 0xC7, b: 0xCC)
+
+    static let lightTertiary = RGB(r: 0x6E, g: 0x6E, b: 0x73)
+    static let darkTertiary = RGB(r: 0xB0, g: 0xB0, b: 0xB8)
+
+    static let lightAccentOrange = RGB(r: 0xB2, g: 0x5E, b: 0x00)
+    static let darkAccentOrange = RGB(r: 0xFF, g: 0x9F, b: 0x0A)
+
+    static let lightAccentGreen = RGB(r: 0x0A, g: 0x6B, b: 0x2E)
+    static let darkAccentGreen = RGB(r: 0x30, g: 0xD1, b: 0x58)
+
+    static let lightScopedWarning = RGB(r: 0x60, g: 0x29, b: 0x00)
+    static let darkScopedWarning = RGB(r: 0xFF, g: 0x9F, b: 0x0A)
+
+    static let lightScopedCopySuccess = RGB(r: 0x00, g: 0x45, b: 0x12)
+    static let darkScopedCopySuccess = RGB(r: 0x30, g: 0xD1, b: 0x58)
+}
+
+/// Production routing predicate for displaying the Account Quotas section (#8, #21).
+/// Consumed directly by ContentView.mainContent and driven directly by tests.
+func shouldShowAccountsSection(loadState: UsageModel.LoadState,
+                               record: UsageRecord?,
+                               accounts: [AccountSnapshot]) -> Bool {
+    switch loadState {
+    case .noData:
+        return !accounts.isEmpty
+    case .unreadable, .failed, .noStores, .unrecognized:
+        return !accounts.isEmpty
+    case .success, .stale:
+        if record?.hasLocalStats == false {
+            return !accounts.isEmpty
+        }
+        return record != nil || !accounts.isEmpty
+    case .initial, .loading:
+        return false
+    }
+}
+
+/// Production display helper for today's token cell (#21, A7, R3 #3).
+func todayTokensCellDisplay(_ rec: UsageRecord) -> (value: String, help: String) {
+    if let t = rec.todayTotalTokens {
+        if rec.todayTokensPartial == true {
+            return ("≥ \(compactTokensFloor(t))", "At least \(exactTokens(t)) (some token counts unavailable)")
+        }
+        return (compactTokens(Double(t)), exactTokens(t))
+    }
+    return ("—", "Tokens not observed; not zero")
+}
+
+/// Production display helper for the Collected-history Tokens chip (#21, #46, R2 #2, R2 #9, R3 #3, A7).
+func totalsTokensDisplay(_ rec: UsageRecord) -> (value: String, help: String, isPartial: Bool) {
+    if let recorded = rec.details?.totals?.tokens {
+        let recordedPartial = (rec.details?.totals?.partialTokens == true)
+            || (rec.modelUsage?.values.contains(where: { $0.hasPartialComponent }) == true)
+        if recordedPartial {
+            return ("≥ \(compactTokensFloor(recorded))",
+                    "At least \(exactTokens(recorded)) (some token counts unavailable)",
+                    true)
+        }
+        return (compactTokens(Double(recorded)), exactTokens(recorded), false)
+    }
+    guard rec.details?.totals == nil,
+          let models = rec.modelUsage,
+          models.values.contains(where: { $0.hasAnyComponent }) else {
+        return ("—", "Tokens not observed; not zero", false)
+    }
+    var sum = 0
+    var partial = false
+    for mu in models.values {
+        if !mu.hasAnyComponent {
+            partial = true
+            continue
+        }
+        guard let modelTotal = mu.checkedTotalTokens else {
+            return ("—", "Total tokens unavailable (count exceeds display limit)", false)
+        }
+        let (next, overflow) = sum.addingReportingOverflow(modelTotal)
+        if overflow {
+            return ("—", "Total tokens unavailable (count exceeds display limit)", false)
+        }
+        sum = next
+        if mu.isPartiallyObserved {
+            partial = true
+        }
+    }
+    if partial {
+        return ("≥ \(compactTokensFloor(sum))",
+                "At least \(exactTokens(sum)) (some token components unavailable)",
+                true)
+    }
+    return (compactTokens(Double(sum)), exactTokens(sum), false)
+}
+
+/// Production display helper for a provider row's token column (#21, A7, R3 #3).
+func providerTokensDisplay(_ usage: ProviderUsage) -> (value: String, help: String) {
+    if let t = usage.tokens {
+        if usage.tokensPartial == true {
+            return ("≥ \(compactTokensFloor(t))", "At least \(exactTokens(t)) (some token counts unavailable)")
+        }
+        return (compactTokens(Double(t)), exactTokens(t))
+    }
+    return ("—", "Tokens not observed; not zero")
+}
+
+/// Production display helper for a single model token component (#46, R2 #8).
+func modelComponentDisplay(_ value: Int?, partial: Bool = false) -> String {
+    guard let value = value else { return "—" }
+    return partial ? "≥ \(tokenCountString(value))" : tokenCountString(value)
+}
+
+/// Production accessibility text for a single model token component (#46, R2 #8).
+func modelComponentAccessibilityValue(_ value: Int?, partial: Bool = false) -> String {
+    guard let value = value else { return "unavailable" }
+    return partial ? "at least \(tokenCountString(value)) (partial)" : tokenCountString(value)
+}
+
 // MARK: - Weekly bar chart
 
 struct WeekBars: View {
@@ -1424,7 +1952,7 @@ struct WeekBars: View {
     let paletteSecondary: Color
 
     private var maxTokens: Double {
-        max(Double(days.map { $0.messageCount }.max() ?? 0), 1)
+        max(Double(days.compactMap { $0.messageCount }.max() ?? 0), 1)
     }
 
     private var todayString: String {
@@ -1433,9 +1961,9 @@ struct WeekBars: View {
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 6) {
-            ForEach(Array(days.enumerated()), id: \.offset) { _, day in
+            ForEach(Array(days.enumerated()), id: \.element.date) { _, day in
                 VStack(spacing: 3) {
-                    Text(compactTokens(Double(day.messageCount)))
+                    Text(day.messageCount.map { day.partial == true ? "≥ \(compactTokensFloor($0))" : compactTokens(Double($0)) } ?? "—")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(paletteSecondary)
                         .lineLimit(1)
@@ -1462,14 +1990,16 @@ struct WeekBars: View {
         dateStr == todayString
     }
 
-    /// Zero days get a 2pt baseline tick so "zero" reads differently from "no bar".
+    /// Zero/missing days get a 2pt baseline tick so "zero" reads differently from "no bar".
     private func barHeight(_ day: RecentDay) -> CGFloat {
-        day.messageCount > 0 ? max(3, 44 * Double(day.messageCount) / maxTokens) : 2
+        guard let count = day.messageCount, count > 0 else { return 2 }
+        return max(3, 44 * Double(count) / maxTokens)
     }
 
     private func fillColor(_ day: RecentDay) -> Color {
         if isToday(day.date) { return Color.accentColor }
-        return day.messageCount > 0 ? Color.secondary.opacity(0.45) : Color.secondary.opacity(0.15)
+        let count = day.messageCount ?? 0
+        return count > 0 ? Color.secondary.opacity(0.45) : Color.secondary.opacity(0.15)
     }
 
     private func dayLabel(_ dateStr: String) -> String {
@@ -1479,7 +2009,13 @@ struct WeekBars: View {
     }
 
     private func barHelp(_ day: RecentDay) -> String {
-        "\(day.date) · \(exactTokens(day.messageCount))"
+        if let count = day.messageCount {
+            if day.partial == true {
+                return "\(day.date) · At least \(exactTokens(count)) (some token counts unavailable)"
+            }
+            return "\(day.date) · \(exactTokens(count))"
+        }
+        return "\(day.date) · Tokens unavailable"
     }
 }
 
@@ -1495,62 +2031,30 @@ struct ContentView: View {
     @State private var clipboardError: String?
     @State private var feedbackTimer: DispatchWorkItem?
 
-    // MARK: - Opaque appearance-specific background (t_dba69d81)
-    // Pinned palette: opaque backgrounds remove wallpaper dependence.
-    // Light: #F2F2F2, Dark: #1E1E1E
+    // MARK: - Opaque appearance-specific palette (from AppPalette single source of truth)
     private var panelBackground: Color {
-        colorScheme == .dark ? Color(red: 0x1E/255, green: 0x1E/255, blue: 0x1E/255)
-                              : Color(red: 0xF2/255, green: 0xF2/255, blue: 0xF2/255)
+        (colorScheme == .dark ? AppPalette.darkBg : AppPalette.lightBg).color
     }
-
-    // MARK: - Pinned neutral palette (t_dba69d81)
-    // Primary: light #1D1D1F (15.034:1), dark #FFFFFF (16.671:1)
     private var palettePrimary: Color {
-        colorScheme == .dark ? Color(red: 1.0, green: 1.0, blue: 1.0)
-                              : Color(red: 0x1D/255, green: 0x1D/255, blue: 0x1F/255)
+        (colorScheme == .dark ? AppPalette.darkPrimary : AppPalette.lightPrimary).color
     }
-    // Secondary: light #5A5A60 (6.118:1), dark #C7C7CC (9.899:1)
     private var paletteSecondary: Color {
-        colorScheme == .dark ? Color(red: 0xC7/255, green: 0xC7/255, blue: 0xCC/255)
-                              : Color(red: 0x5A/255, green: 0x5A/255, blue: 0x60/255)
+        (colorScheme == .dark ? AppPalette.darkSecondary : AppPalette.lightSecondary).color
     }
-    // Tertiary: light #6E6E73 (4.530:1), dark #B0B0B8 (7.739:1 dimmer alt)
     private var paletteTertiary: Color {
-        colorScheme == .dark ? Color(red: 0xB0/255, green: 0xB0/255, blue: 0xB8/255)
-                              : Color(red: 0x6E/255, green: 0x6E/255, blue: 0x73/255)
+        (colorScheme == .dark ? AppPalette.darkTertiary : AppPalette.lightTertiary).color
     }
-
-    // MARK: - Pinned accent palette (t_dba69d81)
-    // Accents are per-appearance. Never share hex across appearances.
-    // Orange: light #B25E00 (graphic only, 3:1 ✓), dark #FF9F0A (8.110:1)
     private var paletteAccentOrange: Color {
-        colorScheme == .dark ? Color(red: 0xFF/255, green: 0x9F/255, blue: 0x0A/255)
-                              : Color(red: 0xB2/255, green: 0x5E/255, blue: 0x00/255)
+        (colorScheme == .dark ? AppPalette.darkAccentOrange : AppPalette.lightAccentOrange).color
     }
-    // Green: light #0A6B2E (5.945:1), dark #30D158 (8.246:1)
     private var paletteAccentGreen: Color {
-        colorScheme == .dark ? Color(red: 0x30/255, green: 0xD1/255, blue: 0x58/255)
-                              : Color(red: 0x0A/255, green: 0x6B/255, blue: 0x2E/255)
+        (colorScheme == .dark ? AppPalette.darkAccentGreen : AppPalette.lightAccentGreen).color
     }
-
-    // MARK: - Contrast-scoped status glyphs (t_98d271e9, revised t_40db1924)
-    // Two colour systems coexist by design (t_9b863783):
-    //   • palette* (Primary/Secondary/Tertiary/Accent): general UI hierarchy
-    //   • scoped* (Warning/CopySuccess): status glyph accents only — NEVER text
-    // Text is always neutral (paletteSecondary). Status colour rides a
-    // supplementary glyph beside the text, marked .accessibilityHidden(true)
-    // so screen readers hear the status once from the words, not twice.
-    // scopedSupportingText removed — its role duplicates paletteSecondary.
-    // All ratios verified by contract test in Tests/I2ContractTests.swift.
-    //
-    // Opaque sRGB values per appearance; no opacity multiplier.
     private var scopedWarningText: Color {
-        colorScheme == .dark ? Color(red: 0xFF/255, green: 0x9F/255, blue: 0x0A/255)
-                              : Color(red: 0x60/255, green: 0x29/255, blue: 0x00/255)
+        (colorScheme == .dark ? AppPalette.darkScopedWarning : AppPalette.lightScopedWarning).color
     }
     private var scopedCopySuccessText: Color {
-        colorScheme == .dark ? Color(red: 0x30/255, green: 0xD1/255, blue: 0x58/255)
-                              : Color(red: 0x00/255, green: 0x45/255, blue: 0x12/255)
+        (colorScheme == .dark ? AppPalette.darkScopedCopySuccess : AppPalette.lightScopedCopySuccess).color
     }
 
     var body: some View {
@@ -1578,9 +2082,17 @@ struct ContentView: View {
         .background(panelBackground)
     }
 
-    /// A3/A6: route the main content area to the correct state-specific view.
+    /// A3/A6/#8/#21: route the main content area to the correct state-specific view.
+    /// Account quotas are routed independently via shouldShowAccountsSection so
+    /// unreadable/empty local stores never suppress valid quota observations.
     @ViewBuilder
     private var mainContent: some View {
+        let effectiveAccounts = model.effectiveAccounts
+        let showAccounts = shouldShowAccountsSection(
+            loadState: model.loadState,
+            record: model.record,
+            accounts: effectiveAccounts
+        )
         switch model.loadState {
         case .initial, .loading:
             ProgressView("Loading usage…")
@@ -1588,29 +2100,35 @@ struct ContentView: View {
                 .padding(.vertical, 24)
         case .noStores(let diagnostic):
             noStoresSection(diagnostic)
+            if showAccounts {
+                accountsSection(accounts: effectiveAccounts)
+            }
         case .unreadable(let diagnostic):
             unreadableSection(diagnostic)
+            if showAccounts {
+                accountsSection(accounts: effectiveAccounts)
+            }
         case .unrecognized(let diagnostic):
             unrecognizedSection(diagnostic)
+            if showAccounts {
+                accountsSection(accounts: effectiveAccounts)
+            }
         case .failed(let diagnostic):
-            // First-run failure: show wrapped diagnostic with retry
             failedSection(diagnostic)
+            if showAccounts {
+                accountsSection(accounts: effectiveAccounts)
+            }
         case .noData:
-            // A5: a quota-only record (hasLocalStats=false + accounts) is a
-            // GENUINE no-local-data case, but its account observations are
-            // valid data the collector deliberately provides. Local-usage
-            // emptiness must not suppress them — route the two independently.
             emptySection
-            if let rec = model.record, let accounts = rec.accounts, !accounts.isEmpty {
-                accountsSection(rec)
+            if showAccounts {
+                accountsSection(accounts: effectiveAccounts)
             }
         case .success, .stale:
             if let rec = model.record {
                 if rec.hasLocalStats == false {
-                    // A5: same quota-only reachability as .noData.
                     emptySection
-                    if let accounts = rec.accounts, !accounts.isEmpty {
-                        accountsSection(rec)
+                    if showAccounts {
+                        accountsSection(accounts: effectiveAccounts)
                     }
                 } else {
                     todaySection(rec)
@@ -1618,9 +2136,13 @@ struct ContentView: View {
                     totalsSection(rec)
                     modelsSection(rec)
                     providersSection(rec)
-                    accountsSection(rec)
+                    if showAccounts {
+                        accountsSection(accounts: effectiveAccounts)
+                    }
                     workloadsSection(rec)
                 }
+            } else if showAccounts {
+                accountsSection(accounts: effectiveAccounts)
             }
         }
     }
@@ -1819,18 +2341,17 @@ struct ContentView: View {
     }
 
     private func todaySection(_ rec: UsageRecord) -> some View {
-        let dayLabel = model.updatedAt.map { dayAgeLabel(updatedAt: $0) } ?? "unknown"
+        _ = model.displayTick
+        let dayLabel = (model.accountingDate ?? model.updatedAt).map { dayAgeLabel(updatedAt: $0) } ?? "unknown"
+        let tokensCell = todayTokensCellDisplay(rec)
         return VStack(alignment: .leading, spacing: 4) {
             Label("\(dayLabel.capitalized) — estimated tokens", systemImage: "sun.max")
                 .font(.subheadline.weight(.semibold))
                 .help("Collection timestamp: \(model.updatedAt?.formatted(date: .complete, time: .shortened) ?? "unknown")")
             HStack(spacing: 14) {
-                // A7: nil is "not observed" and must never render as an
-                // observed zero — same nil→"—" / 0→"0" convention as
-                // compactCost (HermesUsage.swift:136-141).
                 statCell(label: "Tokens",
-                         value: rec.todayTotalTokens.map { compactTokens(Double($0)) } ?? "—",
-                         help: rec.todayTotalTokens.map { exactTokens($0) } ?? "Tokens not observed; not zero")
+                         value: tokensCell.value,
+                         help: tokensCell.help)
                 statCell(label: "Prompts",
                          value: rec.todayPrompts.map(String.init) ?? "—",
                          help: rec.todayPrompts.map { "\($0) prompts" })
@@ -1840,8 +2361,8 @@ struct ContentView: View {
             }
             if let byModel = rec.todayTokensByModel, !byModel.isEmpty {
                 DisclosureGroup("By model") {
-                    let sorted = byModel.sorted { $0.value > $1.value }
-                    ForEach(Array(sorted.enumerated()), id: \.offset) { _, entry in
+                    let sorted = byModel.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+                    ForEach(sorted, id: \.key) { entry in
                         HStack {
                             Text(entry.key)
                                 .font(.caption)
@@ -1880,7 +2401,8 @@ struct ContentView: View {
     }
 
     private func weekSection(_ rec: UsageRecord) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        _ = model.displayTick
+        return VStack(alignment: .leading, spacing: 6) {
             Label("Last 7 days — estimated tokens", systemImage: "calendar")
                 .font(.subheadline.weight(.semibold))
             if let days = rec.recentDays, !days.isEmpty {
@@ -1918,25 +2440,13 @@ struct ContentView: View {
                     ? "Totals from partial local collection — some older activity may be omitted."
                     : "Totals from complete local collection on this Mac.")
             HStack(spacing: 10) {
-                // A7: totals chips never coerce a missing total into an
-                // observed zero. Order of precedence: recorded detail total,
-                // then (only when at least one component was actually
-                // observed anywhere) the model-sum fallback, else "—".
-                let recordedTokens = rec.details?.totals?.tokens
-                let fallbackTokens: Int? = {
-                    guard rec.details?.totals == nil,
-                          let models = rec.modelUsage,
-                          models.values.contains(where: { $0.hasAnyComponent }) else { return nil }
-                    return models.values.map(\.totalTokens).reduce(0, +)
-                }()
-                let allTokens = recordedTokens ?? fallbackTokens
-                totalChip("Tokens", allTokens.map { compactTokens(Double($0)) } ?? "—",
-                          help: allTokens.map { exactTokens($0) } ?? "Tokens not observed; not zero")
+                let totalsTokens = totalsTokensDisplay(rec)
+                totalChip("Tokens", totalsTokens.value, help: totalsTokens.help)
                 // F6: "Reported calls" not "Calls"
                 totalChip("Reported calls", rec.details?.totals?.calls.map(String.init) ?? "—",
                           help: rec.details?.totals?.calls.map { "\($0) reported calls" } ?? "")
-                // t_d59ed1ce: qualified when a contributing provider's cost is
-                // unknown — the chip never presents a partial sum as exact.
+                // t_d59ed1ce + #1: qualified (floored) when a contributing provider's cost is
+                // unknown — the chip never presents a partial sum as exact or overstates a floor.
                 totalChip("Est. USD", totalsCostChipText(rec),
                           help: totalsCostChipHelp(rec))
             }
@@ -2072,7 +2582,7 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(paletteSecondary)
             } else {
-                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                ForEach(rows, id: \.0) { row in
                     let (modelName, totalTokens) = row
                     let mu = rec.modelUsage?[modelName]
                     VStack(alignment: .leading, spacing: 2) {
@@ -2083,10 +2593,7 @@ struct ContentView: View {
                                 .truncationMode(.middle)
                                 .help(modelName)
                             Spacer()
-                            // A7: an all-nil ModelUsage's recorded total is a
-                            // sum of nil-coerced components — assumed, not
-                            // measured. Show "—" and say so in help; a real
-                            // observed zero stays a numeric "0".
+                            // A7 + #46: all-nil renders "—"; partial model qualifies total.
                             Text(modelRowTotalText(recordedTotal: totalTokens, mu: mu))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(paletteSecondary)
@@ -2099,13 +2606,13 @@ struct ContentView: View {
                                         GridRow {
                                             HStack(spacing: 4) {
                                                 Text("In:")
-                                                Text(tokenCountString(mu.inputTokens ?? 0))
+                                                Text(modelComponentDisplay(mu.inputTokens, partial: mu.isComponentPartial("inputTokens")))
                                                     .lineLimit(1)
                                                     .minimumScaleFactor(0.7)
                                             }
                                             HStack(spacing: 4) {
                                                 Text("Out:")
-                                                Text(tokenCountString(mu.outputTokens ?? 0))
+                                                Text(modelComponentDisplay(mu.outputTokens, partial: mu.isComponentPartial("outputTokens")))
                                                     .lineLimit(1)
                                                     .minimumScaleFactor(0.7)
                                             }
@@ -2113,51 +2620,46 @@ struct ContentView: View {
                                         GridRow {
                                             HStack(spacing: 4) {
                                                 Text("Cache read:")
-                                                Text(tokenCountString(mu.cacheReadInputTokens ?? 0))
+                                                Text(modelComponentDisplay(mu.cacheReadInputTokens, partial: mu.isComponentPartial("cacheReadInputTokens")))
                                                     .lineLimit(1)
                                                     .minimumScaleFactor(0.7)
                                             }
                                             HStack(spacing: 4) {
                                                 Text("Cache write:")
-                                                Text(tokenCountString(mu.cacheCreationInputTokens ?? 0))
+                                                Text(modelComponentDisplay(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))
                                                     .lineLimit(1)
                                                     .minimumScaleFactor(0.7)
-                                                    .help("Token components: some stores or providers may not record every component")
+                                                    .help("Token components: some stores or providers may not record every component (— means unavailable, not zero)")
                                             }
                                         }
                                     }
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 4) {
                                             Text("In:")
-                                            Text(tokenCountString(mu.inputTokens ?? 0))
+                                            Text(modelComponentDisplay(mu.inputTokens, partial: mu.isComponentPartial("inputTokens")))
                                                 .lineLimit(1)
                                         }
                                         HStack(spacing: 4) {
                                             Text("Out:")
-                                            Text(tokenCountString(mu.outputTokens ?? 0))
+                                            Text(modelComponentDisplay(mu.outputTokens, partial: mu.isComponentPartial("outputTokens")))
                                                 .lineLimit(1)
                                         }
                                         HStack(spacing: 4) {
                                             Text("Cache read:")
-                                            Text(tokenCountString(mu.cacheReadInputTokens ?? 0))
+                                            Text(modelComponentDisplay(mu.cacheReadInputTokens, partial: mu.isComponentPartial("cacheReadInputTokens")))
                                                 .lineLimit(1)
                                         }
                                         HStack(spacing: 4) {
                                             Text("Cache write:")
-                                            Text(tokenCountString(mu.cacheCreationInputTokens ?? 0))
+                                            Text(modelComponentDisplay(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))
                                                 .lineLimit(1)
-                                            .help("Token components: some stores or providers may not record every component")
+                                            .help("Token components: some stores or providers may not record every component (— means unavailable, not zero)")
                                         }
                                     }
                                 }
                                 .font(.caption2)
                                 .foregroundStyle(paletteSecondary)
                             } else {
-                                // A7: nothing was observed for this model —
-                                // say so once, full width, instead of four
-                                // nil-coerced "0" component rows. Hidden from
-                                // AX: the row's combined label already says
-                                // "token components not observed".
                                 Text("Token components not observed")
                                     .font(.caption2)
                                     .foregroundStyle(paletteSecondary)
@@ -2168,7 +2670,11 @@ struct ContentView: View {
                     }
                     .padding(.vertical, 1)
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel(mu != nil ? formatModelAccessibilityLabel(modelName: modelName, mu: mu!) : "\(modelName), \(exactTokens(totalTokens))")
+                    .accessibilityLabel(
+                        mu != nil
+                            ? formatModelAccessibilityLabel(modelName: modelName, mu: mu!)
+                            : (totalTokens.map { "\(modelName), \(exactTokens($0))" } ?? "\(modelName), tokens unavailable")
+                    )
                 }
                 if total > 8 {
                     Button(showAllModels ? "Show fewer" : "Show all models (\(total))") {
@@ -2199,13 +2705,11 @@ struct ContentView: View {
         }
     }
 
-    private func allSortedModels(_ rec: UsageRecord) -> [(String, Int)] {
-        guard let m = rec.modelUsage else { return [] }
-        return m.map { ($0.key, $0.value.totalTokens) }
-            .sorted { $0.1 > $1.1 }
+    private func allSortedModels(_ rec: UsageRecord) -> [(String, Int?)] {
+        sortedModelEntries(rec)
     }
 
-    private func sortedModels(_ rec: UsageRecord) -> [(String, Int)] {
+    private func sortedModels(_ rec: UsageRecord) -> [(String, Int?)] {
         Array(allSortedModels(rec).prefix(8))
     }
 
@@ -2235,8 +2739,9 @@ struct ContentView: View {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(paletteTertiary)
                 .padding(.bottom, 2)
-                ForEach(Array(rowsWithCost.enumerated()), id: \.offset) { _, row in
+                ForEach(rowsWithCost, id: \.0) { row in
                     let (providerName, providerUsage, costUsd) = row
+                    let tokDisplay = providerTokensDisplay(providerUsage)
                     HStack {
                         Text(providerLabel(providerName))
                             .font(.caption)
@@ -2249,12 +2754,10 @@ struct ContentView: View {
                             .foregroundStyle(paletteSecondary)
                             .frame(width: 64, alignment: .trailing)
                             .help(costHelp(costUsd))
-                        // A7: nil tokens are "not observed", rendered as "—"
-                        // with an explicit help string — never an observed 0.
-                        Text(providerUsage.tokens.map { compactTokens(Double($0)) } ?? "—")
+                        Text(tokDisplay.value)
                             .font(.caption.monospacedDigit())
                             .frame(width: 52, alignment: .trailing)
-                            .help(providerUsage.tokens.map { exactTokens($0) } ?? "Tokens not observed; not zero")
+                            .help(tokDisplay.help)
                     }
                     .padding(.vertical, 1)
                 }
@@ -2280,21 +2783,17 @@ struct ContentView: View {
 
     // MARK: - B6: Account quotas section
 
-    /// B6: Account quota section showing per-provider quota windows or USD credit.
-    /// Empty accounts array means no snapshot available (not that plugin is uninstalled
-    /// or access denied). Preserves distinct states: unknown, zero, unavailable,
-    /// denied, expired. Uses scoped contrast tokens to avoid reintroducing the
-    /// supporting-text contrast failure being fixed in t_98d271e9.
-    private func accountsSection(_ rec: UsageRecord) -> some View {
-        let accounts = rec.accounts ?? []
-        let freshAccounts = accounts.filter { isSnapshotFresh($0) }
+    /// B6 + #8 + #9 + #16 + #36: Account quota section showing per-provider quota
+    /// windows and/or USD credit. Observes model.displayTick and uses ONE shared
+    /// `now` timestamp for visual rows and AX announcements.
+    private func accountsSection(accounts: [AccountSnapshot]) -> some View {
+        _ = model.displayTick
+        let now = Date()
+        let freshAccounts = accounts.filter { isSnapshotFresh($0, now: now) }
         let total = accounts.count
 
         return DisclosureGroup {
             if accounts.isEmpty {
-                // Empty accounts array: no quota snapshot available.
-                // NOT that plugin is uninstalled, NOT that access denied.
-                // Use neutral wording; reserve "denied" for explicit status.
                 VStack(alignment: .leading, spacing: 4) {
                     Text("No quota snapshot available")
                         .font(.caption.weight(.medium))
@@ -2306,7 +2805,6 @@ struct ContentView: View {
                 }
                 .padding(.vertical, 4)
             } else if freshAccounts.isEmpty {
-                // All snapshots expired (past 600s TTL).
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Quota snapshots expired")
                         .font(.caption.weight(.medium))
@@ -2318,10 +2816,9 @@ struct ContentView: View {
                 }
                 .padding(.vertical, 4)
             } else {
-                // Render fresh snapshots with quota windows or USD credit.
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(freshAccounts.enumerated()), id: \.offset) { _, snap in
-                        accountSnapshotRow(snap)
+                        accountSnapshotRow(snap, now: now)
                     }
                 }
                 .padding(.vertical, 4)
@@ -2332,30 +2829,32 @@ struct ContentView: View {
         }
     }
 
-    /// B6: Render a single account snapshot row showing quota windows or USD credit,
-    /// reset time, and freshness. Exactly one caveat per combined row.
-    private func accountSnapshotRow(_ snap: AccountSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    /// B6 + #9 + #16 + #36: Render a single account snapshot row showing quota
+    /// windows and/or USD credit independently, using one shared `now` timestamp
+    /// for both visual content and AX label.
+    private func accountSnapshotRow(_ snap: AccountSnapshot, now: Date) -> some View {
+        let accessDisplay = accountAccessStatusDisplay(snap)
+        let hasWindows = !snap.windows.isEmpty
+        let hasCredit = (snap.remainingUsd != nil && snap.currency == "USD")
+        return VStack(alignment: .leading, spacing: 4) {
             // Provider name and access status
             HStack {
                 Text(accountProviderLabel(snap.provider))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(palettePrimary)
                 Spacer()
-                if hasAccessRestriction(snap) {
-                    // Only nous carries denied/member-cap-exceeded inside 600s window.
-                    // Represent that asymmetry faithfully.
+                if hasAccessRestriction(snap), let accessDisplay {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption2)
                             .foregroundStyle(scopedWarningText)
                             .accessibilityHidden(true)
-                        Text(formatAccessStatus(snap.accessStatus, provider: snap.provider))
+                        Text(accessDisplay)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(paletteSecondary)
                     }
-                } else if snap.accessStatus == "allowed" {
-                    Text("Allowed")
+                } else if let accessDisplay {
+                    Text(accessDisplay)
                         .font(.caption2)
                         .foregroundStyle(paletteSecondary)
                 }
@@ -2369,13 +2868,11 @@ struct ContentView: View {
                     .lineLimit(1)
             }
 
-            // Quota windows or USD credit
-            if snap.available {
-                if !snap.windows.isEmpty {
-                    // Show quota windows (usedPercent, remainingPercent, resetAt)
+            // Quota windows AND/OR USD credit (rendered independently per #36)
+            if snap.available && (hasWindows || hasCredit) {
+                if hasWindows {
                     ForEach(Array(snap.windows.enumerated()), id: \.offset) { _, window in
-                        if isWindowResetPassed(window) {
-                            // Window crossed resetAt while popover was open — don't show stale %
+                        if isWindowResetPassed(window, now: now) {
                             HStack {
                                 Text(window.label)
                                     .font(.caption2)
@@ -2386,11 +2883,6 @@ struct ContentView: View {
                                     .foregroundStyle(paletteTertiary)
                             }
                         } else if window.resetAt == nil {
-                            // Producer retained a window with `reset is None`:
-                            // timing data is missing. The full sentence doesn't
-                            // fit the 44pt timing column; render it as a
-                            // supporting line at full row width instead of
-                            // letting it wrap four lines inside the column.
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack {
                                     Text(window.label)
@@ -2400,19 +2892,12 @@ struct ContentView: View {
                                     Text(formatPercent(window.remainingPercent))
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(palettePrimary)
-                                    // Nonsemantic 44pt reservation keeping this
-                                    // row's percentage right edge aligned with
-                                    // sibling rows (same 8pt Text/element gap as
-                                    // the normal branch's timing column — probe-
-                                    // measured). Explicitly zero-height, hidden
-                                    // from accessibility and inert to hits, so
-                                    // it adds no speech, help, focus or target.
                                     Color.clear
                                         .frame(width: 44, height: 0)
                                         .accessibilityHidden(true)
                                         .allowsHitTesting(false)
                                 }
-                                Text(formatResetTime(window.resetAt))
+                                Text(formatResetTime(window.resetAt, now: now))
                                     .font(.caption2)
                                     .foregroundStyle(paletteSecondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -2426,15 +2911,15 @@ struct ContentView: View {
                                 Text(formatPercent(window.remainingPercent))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(palettePrimary)
-                                Text(formatResetTime(window.resetAt))
+                                Text(formatResetTime(window.resetAt, now: now))
                                     .font(.caption2)
                                     .foregroundStyle(paletteSecondary)
                                     .frame(width: 44, alignment: .trailing)
                             }
                         }
                     }
-                } else if let usd = snap.remainingUsd, snap.currency == "USD" {
-                    // Show USD credit (only nous provider per quota_io.py)
+                }
+                if let usd = snap.remainingUsd, snap.currency == "USD" {
                     HStack {
                         Text("Remaining credit")
                             .font(.caption2)
@@ -2446,7 +2931,6 @@ struct ContentView: View {
                     }
                 }
             } else {
-                // Status is "unavailable" — no windows, no USD
                 Text("Quota unavailable")
                     .font(.caption2)
                     .foregroundStyle(paletteSecondary)
@@ -2457,40 +2941,14 @@ struct ContentView: View {
                 Text("Freshness:")
                     .font(.caption2)
                     .foregroundStyle(paletteTertiary)
-                Text(snapshotFreshness(snap))
+                Text(snapshotFreshness(snap, now: now))
                     .font(.caption2)
                     .foregroundStyle(paletteSecondary)
             }
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(accountAccessibilityLabel(snap))
-    }
-
-    /// B6: Format accessibility label for an account snapshot row.
-    /// Combines provider, access status, quota windows or USD, and freshness.
-    private func accountAccessibilityLabel(_ snap: AccountSnapshot) -> String {
-        var parts: [String] = [accountProviderLabel(snap.provider)]
-
-        if hasAccessRestriction(snap) {
-            parts.append(formatAccessStatus(snap.accessStatus, provider: snap.provider))
-        }
-
-        if snap.available {
-            if !snap.windows.isEmpty {
-                for window in snap.windows {
-                    parts.append(accountWindowAnnouncement(window))
-                }
-            } else if let usd = snap.remainingUsd, snap.currency == "USD" {
-                parts.append("\(compactCost(usd)) remaining credit")
-            }
-        } else {
-            parts.append("Quota unavailable")
-        }
-
-        parts.append("Freshness: \(snapshotFreshness(snap))")
-
-        return parts.joined(separator: ", ")
+        .accessibilityLabel(accountAccessibilityLabel(snap, now: now))
     }
 
     // MARK: - B2: Workloads section
@@ -2595,14 +3053,20 @@ struct ContentView: View {
     private func sortedTasks(_ rec: UsageRecord) -> [(name: String, tokens: Int?, calls: Int?, estimatedUsd: Double?)] {
         guard let tasks = rec.details?.tasks else { return [] }
 
-        // Sort by tokens descending, but ensure "other" and "unknown" appear last
+        // Sort by tokens descending with deterministic key tie-breaker,
+        // ensuring "ordinary", "unknown", and "other" appear last.
         let sorted = tasks.sorted { lhs, rhs in
             let lhsPriority = taskSortPriority(lhs.key)
             let rhsPriority = taskSortPriority(rhs.key)
             if lhsPriority != rhsPriority {
                 return lhsPriority < rhsPriority
             }
-            return (lhs.value.tokens ?? 0) > (rhs.value.tokens ?? 0)
+            let lhsTokens = lhs.value.tokens ?? 0
+            let rhsTokens = rhs.value.tokens ?? 0
+            if lhsTokens != rhsTokens {
+                return lhsTokens > rhsTokens
+            }
+            return lhs.key < rhs.key
         }
 
         return sorted.map { (name: $0.key, tokens: $0.value.tokens, calls: $0.value.calls, estimatedUsd: $0.value.estimatedUsd) }
@@ -2611,7 +3075,11 @@ struct ContentView: View {
     private func sortedProviders(_ rec: UsageRecord) -> [(String, ProviderUsage)] {
         guard let p = rec.providerUsage else { return [] }
         return p.map { ($0.key, $0.value) }
-            .sorted { ($0.1.tokens ?? 0) > ($1.1.tokens ?? 0) }
+            .sorted {
+                let l = $0.1.tokens ?? 0
+                let r = $1.1.tokens ?? 0
+                return l == r ? $0.0 < $1.0 : l > r
+            }
     }
 
     private func providerLabel(_ p: String) -> String {
@@ -2751,9 +3219,9 @@ struct ContentView: View {
             return "Last successful update \(relativeAgeFormatter.localizedString(for: t, relativeTo: Date()))"
         }
         if model.isDayStale {
-            // R7: calculate actual days since update using calendar days (not 24-hour periods)
+            // R7 + #7: calculate actual days using accountingDate (falling back to updatedAt)
             let cal = Calendar.current
-            let startT = cal.startOfDay(for: t)
+            let startT = cal.startOfDay(for: model.accountingDate ?? t)
             let startNow = cal.startOfDay(for: Date())
             let days = cal.dateComponents([.day], from: startT, to: startNow).day ?? 1
             let dayLabel = days == 1 ? "Yesterday's" : "\(days) days old"
@@ -2769,53 +3237,128 @@ extension ContentView {
     }
 }
 
+/// Overflow-safe model sorter consumed by ContentView and tests (R2 #2).
+/// Places overflowed models first, then finite counts descending, then
+/// unobserved all-nil models last, with deterministic alphabetical tie-breaks.
+func sortedModelEntries(_ rec: UsageRecord) -> [(String, Int?)] {
+    guard let m = rec.modelUsage else { return [] }
+    return m.sorted { lhs, rhs in
+        let lOverflow = lhs.value.didTotalOverflow
+        let rOverflow = rhs.value.didTotalOverflow
+        if lOverflow != rOverflow { return lOverflow }
+        let lHas = lhs.value.hasAnyComponent
+        let rHas = rhs.value.hasAnyComponent
+        if lHas != rHas { return lHas }
+        let lTotal = lhs.value.checkedTotalTokens ?? 0
+        let rTotal = rhs.value.checkedTotalTokens ?? 0
+        if lTotal != rTotal { return lTotal > rTotal }
+        return lhs.key < rhs.key
+    }.map { ($0.key, $0.value.checkedTotalTokens) }
+}
+
 extension ModelUsage {
+    /// Overflow-safe total of observed components (R2 #2). Returns nil if no
+    /// components were observed OR if summing observed components overflows Int.
+    var checkedTotalTokens: Int? {
+        guard hasAnyComponent else { return nil }
+        var sum = 0
+        for value in [inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens] {
+            guard let v = value else { continue }
+            let (next, overflow) = sum.addingReportingOverflow(v)
+            if overflow { return nil }
+            sum = next
+        }
+        return sum
+    }
+
+    /// True when at least one component was observed, but summing them overflows Int.
+    var didTotalOverflow: Bool {
+        hasAnyComponent && checkedTotalTokens == nil
+    }
+
+    /// Non-trapping compatibility total; saturates at Int.max on overflow.
+    /// Production UI and sorting use `checkedTotalTokens` / `didTotalOverflow`.
     var totalTokens: Int {
-        (inputTokens ?? 0) + (outputTokens ?? 0) + (cacheReadInputTokens ?? 0) + (cacheCreationInputTokens ?? 0)
+        if let checked = checkedTotalTokens { return checked }
+        return hasAnyComponent ? Int.max : 0
     }
 
     /// A7: true when any of the four components was actually observed.
-    /// An all-nil ModelUsage decodes fine, but its total is a sum of assumed
-    /// zeros — it must not be presented as a measured value anywhere.
     var hasAnyComponent: Bool {
         inputTokens != nil || outputTokens != nil || cacheReadInputTokens != nil || cacheCreationInputTokens != nil
     }
+
+    /// #46: true only when all four token components were observed.
+    var hasAllComponents: Bool {
+        inputTokens != nil && outputTokens != nil && cacheReadInputTokens != nil && cacheCreationInputTokens != nil
+    }
+
+    /// R2 #8: true when a specific component had missing observations in some rows.
+    func isComponentPartial(_ key: String) -> Bool {
+        partialComponents?.contains(key) == true
+    }
+
+    /// R2 #8: true when any component subtotal had missing observations in some rows.
+    var hasPartialComponent: Bool {
+        !(partialComponents?.isEmpty ?? true)
+    }
+
+    /// #46 + R2 #8: true when at least one component was observed, and either
+    /// another component is absent or any component subtotal is partial.
+    var isPartiallyObserved: Bool {
+        hasAnyComponent && (!hasAllComponents || hasPartialComponent)
+    }
 }
 
-/// A7: visible right-hand total for a model row. The row's recorded total is
-/// a sum over nil-coerced components for an all-nil ModelUsage, so the row
-/// must show "—" — an em dash meaning "not observed", never an assumed 0.
-/// The string literal (not compactTokens(nil)) keeps this function callable
-/// from non-view tests without touching compactTokens' signature.
-func modelRowTotalText(recordedTotal: Int, mu: ModelUsage?) -> String {
-    if let mu, !mu.hasAnyComponent { return "—" }
-    return compactTokens(Double(recordedTotal))
+/// A7 + #46 + R2 #2 + R2 #9: visible right-hand total for a model row.
+/// All-nil and overflowing sums render "—"; partially observed models qualify
+/// the total using downward floor rounding ("≥ ...") so it is a true lower bound.
+func modelRowTotalText(recordedTotal: Int?, mu: ModelUsage?) -> String {
+    if let mu {
+        if !mu.hasAnyComponent || mu.didTotalOverflow { return "—" }
+        guard let total = recordedTotal ?? mu.checkedTotalTokens else { return "—" }
+        if mu.isPartiallyObserved { return "≥ \(compactTokensFloor(total))" }
+        return compactTokens(Double(total))
+    }
+    guard let total = recordedTotal else { return "—" }
+    return compactTokens(Double(total))
 }
 
-/// A7: hover-help for the right-hand total. Names the absence for an all-nil
-/// model so inherited AXHelp never carries "0 tokens". The message matches
-/// the AXValue primary label ("token components not observed") deliberately.
-func modelRowTotalHelp(recordedTotal: Int, mu: ModelUsage?) -> String {
-    if let mu, !mu.hasAnyComponent { return "Token components not observed" }
-    return exactTokens(recordedTotal)
+/// A7 + #46 + R2 #2: hover-help for the right-hand total.
+func modelRowTotalHelp(recordedTotal: Int?, mu: ModelUsage?) -> String {
+    if let mu {
+        if !mu.hasAnyComponent { return "Token components not observed" }
+        if mu.didTotalOverflow { return "Total tokens unavailable (count exceeds display limit)" }
+        guard let total = recordedTotal ?? mu.checkedTotalTokens else { return "Tokens unavailable" }
+        if mu.isPartiallyObserved {
+            return "At least \(exactTokens(total)) (some token components unavailable)"
+        }
+        return exactTokens(total)
+    }
+    guard let total = recordedTotal else { return "Tokens unavailable" }
+    return exactTokens(total)
 }
 
 // MARK: - B4: Token makeup
 
-/// B4: Build accessibility label for a model row with token components.
+/// B4 + #46 + R2 #2 + R2 #8: Build accessibility label for a model row with
+/// token components. Handles overflow without trapping, announces unavailable
+/// components explicitly, and marks partial component subtotals.
 func formatModelAccessibilityLabel(modelName: String, mu: ModelUsage, reasoning: Int? = nil) -> String {
-    // A7: an all-nil ModelUsage has no observed components — its zero total
-    // is assumed, not measured. Name the absence instead of announcing "0".
     guard mu.hasAnyComponent else {
         return "\(modelName), token components not observed"
     }
-    let total = mu.totalTokens
-    var label = "\(modelName), \(tokenCountString(total)) total"
-    let input = mu.inputTokens ?? 0
-    let output = mu.outputTokens ?? 0
-    let cacheRead = mu.cacheReadInputTokens ?? 0
-    let cacheWrite = mu.cacheCreationInputTokens ?? 0
-    label += ". Input \(tokenCountString(input)), Output \(tokenCountString(output)), Cache read \(tokenCountString(cacheRead)), Cache write \(tokenCountString(cacheWrite))"
+    var label: String
+    if let total = mu.checkedTotalTokens {
+        if mu.isPartiallyObserved {
+            label = "\(modelName), at least \(tokenCountString(total)) total (partial components)"
+        } else {
+            label = "\(modelName), \(tokenCountString(total)) total"
+        }
+    } else {
+        label = "\(modelName), total tokens unavailable (exceeds display limit)"
+    }
+    label += ". Input \(modelComponentAccessibilityValue(mu.inputTokens, partial: mu.isComponentPartial("inputTokens"))), Output \(modelComponentAccessibilityValue(mu.outputTokens, partial: mu.isComponentPartial("outputTokens"))), Cache read \(modelComponentAccessibilityValue(mu.cacheReadInputTokens, partial: mu.isComponentPartial("cacheReadInputTokens"))), Cache write \(modelComponentAccessibilityValue(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))"
     if let r = reasoning, r > 0 {
         label += ", Reasoning \(tokenCountString(r))"
     }
