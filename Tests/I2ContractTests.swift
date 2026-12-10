@@ -2761,6 +2761,526 @@ struct I2Tests {
             expect(ex.runCount == 2, "refreshIfStale skips re-read when both local record and accounts are fresh")
         }
 
+        // ---- Tier 2 Swift UI & Contract Tests (#5.3, #5.4, #6.15, Blind Spot #3, #6.12/#5.8, Blind Spot #1, #5.2) ----
+
+        print("Tier 2 (#5.3): saturation detection, UI/receipt/menubar surfacing, and nil-token help text")
+        do {
+            let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
+            let satByFlag = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"2025-06-15T12:00:00Z\",\"accountingDate\":\"2025-06-15\"," +
+                "\"todayTotalTokens\":null," +
+                "\"recentDays\":[{\"date\":\"2025-06-15\",\"messageCount\":null}]," +
+                "\"modelUsage\":{\"m\":{\"inputTokens\":null,\"outputTokens\":null,\"cacheReadInputTokens\":null,\"cacheCreationInputTokens\":null}}," +
+                "\"providerUsage\":{\"nous\":{\"tokens\":null,\"estimatedCostUsd\":0.5}}," +
+                "\"details\":{\"truncated\":true,\"saturated\":true,\"totals\":{\"tokens\":null,\"calls\":5,\"estimatedUsd\":0.5}," +
+                "\"tasks\":{\"ordinary\":{\"tokens\":null,\"calls\":5,\"estimatedUsd\":0.5}}}}"
+            ))
+            expect(isRecordSaturated(satByFlag), "details.saturated == true detected")
+
+            let satByWarning = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"truncated\":false,\"saturated\":false,\"warnings\":[\"counter_saturated\"]}}"
+            ))
+            expect(isRecordSaturated(satByWarning), "warnings containing 'counter_saturated' detected even if saturated flag false")
+
+            let notSat = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"truncated\":false,\"saturated\":false,\"warnings\":[]}}"
+            ))
+            expect(!isRecordSaturated(notSat), "non-saturated record returns false")
+
+            // Nil-token help text must explain 64-bit saturation, NOT "Tokens not observed; not zero"
+            let satToday = todayTokensCellDisplay(satByFlag)
+            expect(satToday.value == "—" && satToday.help.contains("64-bit") && !satToday.help.contains("not zero"),
+                   "saturated nil todayTokens help explains 64-bit limit, got '\(satToday.help)'")
+
+            let satTotals = totalsTokensDisplay(satByFlag)
+            expect(satTotals.value == "—" && satTotals.help.contains("64-bit") && !satTotals.help.contains("not zero"),
+                   "saturated nil totalsTokens help explains 64-bit limit, got '\(satTotals.help)'")
+
+            let satProv = providerTokensDisplay(satByFlag.providerUsage!["nous"]!, saturated: true)
+            expect(satProv.value == "—" && satProv.help.contains("64-bit") && !satProv.help.contains("not zero"),
+                   "saturated nil providerTokens help explains 64-bit limit, got '\(satProv.help)'")
+
+            let satProvAx = formatProviderAccessibilitySummary(
+                providerName: "nous", usage: satByFlag.providerUsage!["nous"]!, costUsd: 0.5, saturated: true
+            )
+            expect(satProvAx.contains("64-bit") && !satProvAx.contains("not zero"),
+                   "saturated provider AX explains 64-bit limit, got '\(satProvAx)'")
+
+            let satTask = sortedTaskEntries(satByFlag).first!
+            let satWorkTok = workloadTokensDisplay(tokens: satTask.tokens, partialTokens: satTask.partialTokens, saturated: true)
+            expect(satWorkTok.value == "—" && satWorkTok.help.contains("64-bit") && !satWorkTok.help.contains("not zero"),
+                   "saturated workload nil token help explains 64-bit limit, got '\(satWorkTok.help)'")
+            let satWorkAx = formatWorkloadAccessibilitySummary(satTask, saturated: true)
+            expect(satWorkAx.contains("64-bit") && !satWorkAx.contains("Tokens not recorded"),
+                   "saturated workload AX explains 64-bit limit, got '\(satWorkAx)'")
+
+            let satBarHelp = weekBarHelp(satByFlag.recentDays!.first!, saturated: true)
+            expect(satBarHelp.contains("64-bit") && satBarHelp.contains("saturated"),
+                   "saturated WeekBars help explains 64-bit limit, got '\(satBarHelp)'")
+            let normalBarHelp = weekBarHelp(satByFlag.recentDays!.first!, saturated: false)
+            expect(normalBarHelp == "2025-06-15 · Tokens unavailable",
+                   "non-saturated WeekBars help unchanged, got '\(normalBarHelp)'")
+
+            let satModelHelp = modelRowTotalHelp(recordedTotal: nil, mu: satByFlag.modelUsage!["m"], saturated: true)
+            expect(satModelHelp.contains("64-bit") && !satModelHelp.contains("not observed"),
+                   "saturated all-nil model help explains 64-bit limit, got '\(satModelHelp)'")
+            let satModelAx = formatModelAccessibilityLabel(modelName: "m", mu: satByFlag.modelUsage!["m"]!, saturated: true)
+            expect(satModelAx.contains("64-bit") && !satModelAx.contains("not observed"),
+                   "saturated all-nil model AX explains 64-bit limit, got '\(satModelAx)'")
+
+            // Receipt surfaces saturation notice and qualifies nil daily/history counts
+            let satReceipt = formatUsageReceipt(satByFlag, loadState: .success, launchScope: .appDefaultRoot, now: fixedNow)
+            expect(satReceipt.contains("Counter saturated") && satReceipt.contains("64-bit"),
+                   "receipt surfaces saturation warning line, got '\(satReceipt)'")
+            expect(satReceipt.contains("Daily estimate") && satReceipt.contains("counter saturated"),
+                   "receipt qualifies nil daily estimate as counter saturated")
+            expect(satReceipt.contains("Recorded history: unavailable (counter saturated"),
+                   "receipt qualifies nil recorded history as counter saturated")
+
+            // Menubar presentation warns on saturation (symbolName, help, AX)
+            let satPres = menuBarPresentation(
+                record: satByFlag, loadState: .success, isStale: false, isDayStale: false,
+                accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(satPres.symbolName == "exclamationmark.triangle.fill",
+                   "saturated record turns on menubar warning symbol")
+            expect(satPres.help.contains("counter saturated") && satPres.help.contains("64-bit") && !satPres.help.contains("not zero"),
+                   "saturated menubar help surfaces 64-bit saturation without misreporting 'not zero', got '\(satPres.help)'")
+            expect(satPres.accessibilityLabel.contains("counter saturated") && satPres.accessibilityLabel.contains("64-bit") && !satPres.accessibilityLabel.contains("not zero"),
+                   "saturated menubar AX surfaces 64-bit saturation, got '\(satPres.accessibilityLabel)'")
+
+            // Live UsageModel.menuBarWarning flips true on saturated record
+            let mSat = await MainActor.run { () -> UsageModel in
+                let todayStr = dayParser.string(from: Date())
+                let isoNow = ISO8601DateFormatter().string(from: Date())
+                let ex = ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                    "\"updatedAt\":\"\(isoNow)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":null," +
+                    "\"details\":{\"truncated\":true,\"saturated\":true,\"warnings\":[\"counter_saturated\"]}}"
+                )), elapsed: 0.01)])
+                return UsageModel(executor: ex, collectorTimeout: 5)
+            }
+            _ = await drainModel(mSat)
+            expect(mSat.loadState == .success && mSat.menuBarWarning,
+                   "UsageModel.menuBarWarning is true when record is saturated")
+        }
+
+        print("Tier 2 (#5.4, #6.15, Blind Spot #3): typed details.warnings & details.stores classification and optional-only suppression")
+        do {
+            let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
+
+            // 1. Decode warnings & stores cleanly; verify backwards compat when omitted
+            let withWarningsAndStores = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":1000," +
+                "\"details\":{\"truncated\":true,\"warnings\":[\"store_unreadable\",\"sqlite_budget_exceeded\",\"usage_rows_capped\",\"missing_optional_tokens\"]," +
+                "\"stores\":{\"found\":2,\"scanned\":1,\"failed\":1},\"totals\":{\"tokens\":5000,\"calls\":10}}}"
+            ))
+            expect(withWarningsAndStores.details?.stores == StoreCounts(found: 2, scanned: 1, failed: 1),
+                   "details.stores decodes found/scanned/failed")
+            expect(withWarningsAndStores.details?.warnings?.count == 4, "details.warnings decodes all 4 codes")
+
+            let summary = classifyCollectionWarnings(withWarningsAndStores)
+            expect(summary.isPartialCollection && !summary.isOptionalTokensOnly,
+                   "failed store + omission warnings classified as partial collection")
+            expect(summary.omissionWarnings == ["store_unreadable", "sqlite_budget_exceeded", "usage_rows_capped"],
+                   "omissionWarnings strips missing_optional_tokens, got \(summary.omissionWarnings)")
+            expect(summary.bannerText?.contains("some stores or activity may be omitted") == true,
+                   "generalized banner copy used, got '\(summary.bannerText ?? "nil")'")
+            expect(summary.bannerText?.contains("1 of 2 stores unreadable") == true,
+                   "banner enriches with exact failed store count, got '\(summary.bannerText ?? "nil")'")
+            expect(summary.bannerText?.contains("SQLite op budget exceeded") == true && summary.bannerText?.contains("20k row cap reached") == true,
+                   "banner enriches with budget and 20k row cap context, got '\(summary.bannerText ?? "nil")'")
+            expect(!(summary.bannerText?.contains("older activity") ?? false),
+                   "banner no longer claims 'totals may omit older activity'")
+            expect(summary.contextReasons.filter { $0.contains("unreadable") }.count == 1,
+                   "does not duplicate generic 'store unreadable' when exact store count is present, got \(summary.contextReasons)")
+
+            let partialPres = menuBarPresentation(
+                record: withWarningsAndStores, loadState: .success, isStale: false, isDayStale: false,
+                accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(partialPres.help.contains("Partial local collection (1 of 2 stores unreadable"),
+                   "menubar help enriches partial collection with store/warning context, got '\(partialPres.help)'")
+            expect(partialPres.accessibilityLabel.contains("partial local collection (1 of 2 stores unreadable"),
+                   "menubar AX enriches partial collection with context, got '\(partialPres.accessibilityLabel)'")
+
+            let partialReceipt = formatUsageReceipt(withWarningsAndStores, loadState: .success, launchScope: .appDefaultRoot, now: fixedNow)
+            expect(partialReceipt.contains("Status: partial collection (1 of 2 stores unreadable"),
+                   "receipt surfaces enriched partial collection context, got '\(partialReceipt)'")
+
+            // 2. Blind Spot #3: optional-component-only absence MUST NOT alarm with "Partial local collection"!
+            let optionalOnlyTruncTrue = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":1000," +
+                "\"details\":{\"truncated\":true,\"warnings\":[\"missing_optional_tokens\"]," +
+                "\"stores\":{\"found\":2,\"scanned\":2,\"failed\":0},\"totals\":{\"tokens\":5000,\"calls\":10}}}"
+            ))
+            let optSummary = classifyCollectionWarnings(optionalOnlyTruncTrue)
+            expect(!optSummary.isPartialCollection && optSummary.isOptionalTokensOnly,
+                   "Blind Spot #3: missing_optional_tokens-only suppresses partial-collection alarm even if truncated==true")
+            expect(optSummary.bannerText == nil && optSummary.sectionNoticeText == nil && optSummary.menuBarFragment == nil,
+                   "optional-only emits no partial banner, section notice, or menubar partial fragment")
+
+            let optPres = menuBarPresentation(
+                record: optionalOnlyTruncTrue, loadState: .success, isStale: false, isDayStale: false,
+                accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(!optPres.help.contains("Partial local collection") && !optPres.accessibilityLabel.contains("partial local collection"),
+                   "optional-only does NOT alarm menubar help or AX, got '\(optPres.help)'")
+
+            let optReceipt = formatUsageReceipt(optionalOnlyTruncTrue, loadState: .success, launchScope: .appDefaultRoot, now: fixedNow)
+            expect(optReceipt.contains("Status: complete collection") && !optReceipt.contains("partial collection"),
+                   "optional-only receipt reports complete collection, not partial")
+
+            // 3. Legacy collector (truncated: true, warnings: nil, stores: nil) stays partial with generalized copy
+            let legacyTrunc = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"truncated\":true,\"totals\":{\"tokens\":500,\"calls\":5}}}"
+            ))
+            let legSummary = classifyCollectionWarnings(legacyTrunc)
+            expect(legSummary.isPartialCollection && !legSummary.isOptionalTokensOnly,
+                   "legacy truncated==true without warnings remains partial collection")
+            expect(legSummary.bannerText == "Partial local collection — some stores or activity may be omitted.",
+                   "legacy banner uses generalized copy, got '\(legSummary.bannerText ?? "nil")'")
+
+            // 4. Failed store count alone (even with truncated: false, warnings: []) triggers partial collection
+            let failedStoreOnly = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"truncated\":false,\"warnings\":[],\"stores\":{\"found\":3,\"scanned\":2,\"failed\":1}}}"
+            ))
+            let fsSummary = classifyCollectionWarnings(failedStoreOnly)
+            expect(fsSummary.isPartialCollection && fsSummary.bannerText?.contains("1 of 3 stores unreadable") == true,
+                   "stores.failed > 0 triggers partial collection even if warnings empty")
+
+            // 5. UsageModel classifies hasLocalStats=false + missing_optional_tokens-only as .noData (not .unreadable),
+            //    while hasLocalStats=false + store_unreadable stays .unreadable
+            let mOptEmpty = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":false," +
+                    "\"details\":{\"truncated\":false,\"warnings\":[\"missing_optional_tokens\"],\"stores\":{\"found\":1,\"scanned\":1,\"failed\":0}}}"
+                )), elapsed: 0.01)])
+                return UsageModel(executor: ex, collectorTimeout: 5)
+            }
+            _ = await drainModel(mOptEmpty)
+            expect(mOptEmpty.loadState == .noData, "hasLocalStats=false + optional-only warning → .noData, got \(mOptEmpty.loadState)")
+
+            let mStoreFailed = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":false," +
+                    "\"details\":{\"truncated\":true,\"warnings\":[\"store_unreadable\"],\"stores\":{\"found\":1,\"scanned\":0,\"failed\":1}}}"
+                )), elapsed: 0.01)])
+                return UsageModel(executor: ex, collectorTimeout: 5)
+            }
+            _ = await drainModel(mStoreFailed)
+            if case .unreadable = mStoreFailed.loadState { expect(true, "hasLocalStats=false + store_unreadable → .unreadable") }
+            else { expect(false, "expected .unreadable for failed store, got \(mStoreFailed.loadState)") }
+
+            // 6. All 14 stable warning codes produce non-empty human labels
+            let allCodes = [
+                "store_unreadable", "sqlite_error", "sqlite_budget_exceeded", "usage_rows_capped",
+                "session_days_capped", "model_buckets_folded", "provider_buckets_folded",
+                "task_buckets_folded", "payload_truncated", "missing_core_tokens",
+                "missing_optional_tokens", "corrupt_counter", "counter_saturated", "invalid_timestamp",
+            ]
+            for code in allCodes {
+                let lbl = collectionWarningLabel(code)
+                expect(!lbl.isEmpty && !lbl.contains("_"), "warning code '\(code)' maps to readable label '\(lbl)'")
+            }
+        }
+
+        print("Tier 2 (#6.12 + #5.8): per-provider actualUsd decoding, resolution, display, tooltip, and AX")
+        do {
+            // Canonical payload with actual-only, both actual+estimated, estimated-only, and nil-both providers
+            let rec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"providerUsage\":{" +
+                "\"openrouter\":{\"tokens\":50000,\"estimatedCostUsd\":null,\"actualCostUsd\":1.25}," +
+                "\"anthropic\":{\"tokens\":20000,\"estimatedCostUsd\":0.50,\"actualCostUsd\":0.42}," +
+                "\"nous\":{\"tokens\":10000,\"estimatedCostUsd\":0.30}," +
+                "\"local\":{\"tokens\":5000,\"estimatedCostUsd\":null}" +
+                "}," +
+                "\"details\":{\"providerKeySpace\":\"canonical\",\"providers\":{" +
+                "\"openrouter\":{\"tokens\":50000,\"estimatedUsd\":null,\"actualUsd\":1.25}," +
+                "\"anthropic\":{\"tokens\":20000,\"estimatedUsd\":0.50,\"actualUsd\":0.42}," +
+                "\"nous\":{\"tokens\":10000,\"estimatedUsd\":0.30,\"actualUsd\":null}," +
+                "\"local\":{\"tokens\":5000,\"estimatedUsd\":null,\"actualUsd\":null}" +
+                "}}}"
+            ))
+            expect(rec.providerUsage?["openrouter"]?.estimatedCostUsd == nil, "ProviderUsage handles null estimatedCostUsd")
+            expect(rec.providerUsage?["openrouter"]?.actualCostUsd == 1.25, "ProviderUsage decodes additive actualCostUsd")
+            expect(rec.providerUsage?["nous"]?.actualCostUsd == nil, "ProviderUsage tolerates omitted actualCostUsd")
+
+            // Breakdown resolution
+            let orBreak = resolveProviderCostBreakdown(rec: rec, providerName: "openrouter", usage: rec.providerUsage!["openrouter"]!)
+            expect(orBreak == ProviderCostBreakdown(estimatedUsd: nil, actualUsd: 1.25),
+                   "openrouter resolves actualUsd=1.25, estimatedUsd=nil")
+            let anBreak = resolveProviderCostBreakdown(rec: rec, providerName: "anthropic", usage: rec.providerUsage!["anthropic"]!)
+            expect(anBreak == ProviderCostBreakdown(estimatedUsd: 0.50, actualUsd: 0.42),
+                   "anthropic resolves both actualUsd=0.42 and estimatedUsd=0.50 separately")
+
+            // Display + tooltip (never sums actual + estimated!)
+            let orDisp = providerCostDisplay(estimatedUsd: orBreak.estimatedUsd, actualUsd: orBreak.actualUsd)
+            expect(orDisp.value == "$1.25" && orDisp.sublabel == "actual" && orDisp.help.contains("Recorded actual: $1.25"),
+                   "actual-only provider renders $1.25 (actual) with actual tooltip, got '\(orDisp)'")
+
+            let anDisp = providerCostDisplay(estimatedUsd: anBreak.estimatedUsd, actualUsd: anBreak.actualUsd)
+            expect(anDisp.value == "$0.42" && anDisp.sublabel == "actual",
+                   "both-present provider shows actual $0.42 with 'actual' sublabel, got '\(anDisp.value)' / '\(anDisp.sublabel ?? "nil")'")
+            expect(anDisp.help.contains("Recorded actual: $0.42") && anDisp.help.contains("recorded estimate: $0.50") && anDisp.help.contains("do not sum"),
+                   "both-present tooltip discloses both actual & estimated as separate facts, got '\(anDisp.help)'")
+
+            let nousDisp = providerCostDisplay(estimatedUsd: 0.30, actualUsd: nil)
+            expect(nousDisp.value == "$0.30" && nousDisp.sublabel == nil && nousDisp.help.contains("Recorded estimate: $0.30"),
+                   "estimated-only provider stays unchanged, got '\(nousDisp)'")
+
+            let localDisp = providerCostDisplay(estimatedUsd: nil, actualUsd: nil)
+            expect(localDisp.value == "—" && localDisp.sublabel == nil && localDisp.help.contains("not zero"),
+                   "nil-both provider renders em dash with not-zero help")
+
+            // VoiceOver AX summary
+            let orAx = formatProviderAccessibilitySummary(
+                providerName: "openrouter", usage: rec.providerUsage!["openrouter"]!,
+                costUsd: orBreak.estimatedUsd, actualUsd: orBreak.actualUsd
+            )
+            expect(orAx == "OpenRouter, 50,000 tokens, Actual cost $1.25",
+                   "actual-only AX announces Actual cost, got '\(orAx)'")
+
+            let anAx = formatProviderAccessibilitySummary(
+                providerName: "anthropic", usage: rec.providerUsage!["anthropic"]!,
+                costUsd: anBreak.estimatedUsd, actualUsd: anBreak.actualUsd
+            )
+            expect(anAx == "Anthropic, 20,000 tokens, Actual cost $0.42, Estimated cost $0.50",
+                   "both-present AX announces both actual and estimated separately, got '\(anAx)'")
+
+            // Legacy fallback when details.providers is absent uses ProviderUsage.actualCostUsd
+            let legacyOnlyActual = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"providerUsage\":{\"openrouter\":{\"tokens\":100,\"estimatedCostUsd\":null,\"actualCostUsd\":0.75}}}"
+            ))
+            expect(resolveProviderActualCost(rec: legacyOnlyActual, providerName: "openrouter", legacyActualCost: 0.75) == 0.75,
+                   "when details.providers absent, resolveProviderActualCost falls back to ProviderUsage.actualCostUsd")
+
+            // Legacy colliding detail keys sum actualUsd deterministically
+            let longA = String(repeating: "x", count: 40) + "-1"
+            let longB = String(repeating: "x", count: 40) + "-2"
+            let prefix = String(repeating: "x", count: 32)
+            let collidingActual = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"details\":{\"providers\":{\"\(longA)\":{\"actualUsd\":0.10},\"\(longB)\":{\"actualUsd\":0.20}}}}"
+            ))
+            expect(abs((resolveProviderActualCost(rec: collidingActual, providerName: prefix, legacyActualCost: nil) ?? -1) - 0.30) < 1e-9,
+                   "legacy colliding detail keys sum actualUsd")
+        }
+
+        print("Tier 2 (Blind Spot #1): expired-quota retention across empty accounts refresh vs unexpired clear & scope change")
+        do {
+            let now = Date(timeIntervalSince1970: 1_750_000_000)
+            let expiredSnap = AccountSnapshot(
+                schemaVersion: 1, provider: "nous", scope: "account", accountSelection: "auto",
+                fetchedAt: now.timeIntervalSince1970 - 700, expiresAt: now.timeIntervalSince1970 - 10,
+                source: "hermes-account-usage", plan: "Pro", windows: [], available: true,
+                status: "observed", accessStatus: "allowed", remainingUsd: 5.0, currency: "USD"
+            )
+            let freshSnap = AccountSnapshot(
+                schemaVersion: 1, provider: "nous", scope: "account", accountSelection: "auto",
+                fetchedAt: now.timeIntervalSince1970 - 10, expiresAt: now.timeIntervalSince1970 + 590,
+                source: "hermes-account-usage", plan: "Pro", windows: [], available: true,
+                status: "observed", accessStatus: "allowed", remainingUsd: 4.5, currency: "USD"
+            )
+
+            // Pure helper unit matrix
+            let retained = mergeRetainedAccounts(
+                previous: [expiredSnap], previousScope: .appDefaultRoot,
+                incoming: [], incomingScope: .appDefaultRoot, now: now
+            )
+            expect(retained.count == 1 && retained.first?.provider == "nous",
+                   "same scope + all previous expired + incoming [] → retains expired snapshots")
+
+            let clearedScope = mergeRetainedAccounts(
+                previous: [expiredSnap], previousScope: .appDefaultRoot,
+                incoming: [], incomingScope: .inheritedHermesHome, now: now
+            )
+            expect(clearedScope.isEmpty,
+                   "different launchScope + incoming [] → clears even if previous were expired")
+
+            let clearedFresh = mergeRetainedAccounts(
+                previous: [freshSnap], previousScope: .appDefaultRoot,
+                incoming: [], incomingScope: .appDefaultRoot, now: now
+            )
+            expect(clearedFresh.isEmpty,
+                   "same scope + previous fresh + incoming [] → clears (removed on disk)")
+
+            let clearedMixed = mergeRetainedAccounts(
+                previous: [expiredSnap, freshSnap], previousScope: .appDefaultRoot,
+                incoming: [], incomingScope: .appDefaultRoot, now: now
+            )
+            expect(clearedMixed.isEmpty,
+                   "same scope + mixed expired/fresh + incoming [] → clears (not all expired)")
+
+            let replaced = mergeRetainedAccounts(
+                previous: [expiredSnap], previousScope: .appDefaultRoot,
+                incoming: [freshSnap], incomingScope: .appDefaultRoot, now: now
+            )
+            expect(replaced.count == 1 && replaced.first?.remainingUsd == 4.5,
+                   "fresh incoming snapshot replaces retained expired snapshot")
+
+            // Live UsageModel lifecycle: expired survives empty refresh, then replaced by fresh
+            let liveNow = Int(Date().timeIntervalSince1970)
+            let expiredJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":100,\"accounts\":[{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\"," +
+                "\"accountSelection\":\"auto\",\"fetchedAt\":\(liveNow - 700),\"expiresAt\":\(liveNow - 10)," +
+                "\"source\":\"test\",\"plan\":\"Pro\",\"windows\":[],\"available\":true,\"status\":\"observed\"," +
+                "\"accessStatus\":\"allowed\",\"remainingUsd\":5.0,\"currency\":\"USD\"}]}"
+            let emptyAcctsJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":120,\"accounts\":[]}"
+            let freshJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":130,\"accounts\":[{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\"," +
+                "\"accountSelection\":\"auto\",\"fetchedAt\":\(liveNow),\"expiresAt\":\(liveNow + 600)," +
+                "\"source\":\"test\",\"plan\":\"Pro\",\"windows\":[],\"available\":true,\"status\":\"observed\"," +
+                "\"accessStatus\":\"allowed\",\"remainingUsd\":4.25,\"currency\":\"USD\"}]}"
+
+            let mRetain = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([
+                    CollectorOutcome(kind: .success(jsonData(expiredJSON)), elapsed: 0.01),
+                    CollectorOutcome(kind: .success(jsonData(emptyAcctsJSON)), elapsed: 0.01),
+                    CollectorOutcome(kind: .success(jsonData(freshJSON)), elapsed: 0.01),
+                ])
+                return UsageModel(executor: ex, collectorTimeout: 5, launchScope: .appDefaultRoot)
+            }
+            _ = await drainModel(mRetain)
+            expect(mRetain.effectiveAccounts.count == 1 && !isSnapshotFresh(mRetain.effectiveAccounts[0]),
+                   "initial load holds 1 expired account")
+
+            await MainActor.run { mRetain.refresh() }
+            _ = await drainModel(mRetain)
+            expect(mRetain.record?.todayTotalTokens == 120, "local stats updated on empty-accounts refresh")
+            expect(mRetain.effectiveAccounts.count == 1 && !isSnapshotFresh(mRetain.effectiveAccounts[0]),
+                   "Blind Spot #1: expired account survives empty-accounts refresh (keeps 'Quota snapshots expired' UX)")
+
+            // Scope change clears retained expired accounts
+            await MainActor.run {
+                mRetain.applyAccountSnapshotUpdate([], skippedCount: 0, scope: .inheritedHermesHome)
+            }
+            expect(mRetain.effectiveAccounts.isEmpty, "scope change clears retained expired accounts")
+
+            // Fresh refresh restores fresh account
+            await MainActor.run { mRetain.refresh() }
+            _ = await drainModel(mRetain)
+            expect(mRetain.effectiveAccounts.count == 1 && isSnapshotFresh(mRetain.effectiveAccounts[0]) && mRetain.effectiveAccounts[0].remainingUsd == 4.25,
+                   "fresh snapshot replaces expired/cleared accounts cleanly")
+
+            // Live UsageModel lifecycle: unexpired account removed on disk clears cleanly
+            let mFreshDrop = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([
+                    CollectorOutcome(kind: .success(jsonData(freshJSON)), elapsed: 0.01),
+                    CollectorOutcome(kind: .success(jsonData(emptyAcctsJSON)), elapsed: 0.01),
+                ])
+                return UsageModel(executor: ex, collectorTimeout: 5, launchScope: .appDefaultRoot)
+            }
+            _ = await drainModel(mFreshDrop)
+            expect(mFreshDrop.effectiveAccounts.count == 1 && isSnapshotFresh(mFreshDrop.effectiveAccounts[0]),
+                   "initial load holds 1 fresh account")
+            await MainActor.run { mFreshDrop.refresh() }
+            _ = await drainModel(mFreshDrop)
+            expect(mFreshDrop.effectiveAccounts.isEmpty,
+                   "unexpired account removed on disk clears to empty array on refresh")
+        }
+
+        print("Tier 2 (#5.2): lossy per-element AccountSnapshot decoding isolates malformed entries")
+        do {
+            let liveNow = Int(Date().timeIntervalSince1970)
+            let validNous = "{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\"," +
+                "\"accountSelection\":\"auto\",\"fetchedAt\":\(liveNow - 10),\"expiresAt\":\(liveNow + 590)," +
+                "\"source\":\"hermes-account-usage\",\"plan\":\"Pro\",\"windows\":[]," +
+                "\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\"," +
+                "\"remainingUsd\":7.50,\"currency\":\"USD\"}"
+            let malformedAcct = "{\"schemaVersion\":1,\"provider\":\"anthropic\",\"plan\":null,\"windows\":\"bad\"}"
+
+            let mixedJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":12345,\"details\":{\"totals\":{\"tokens\":99999,\"calls\":42,\"estimatedUsd\":1.23}}," +
+                "\"accounts\":[\(malformedAcct),\(validNous)]}"
+
+            let decoded = try? JSONDecoder().decode(UsageRecord.self, from: jsonData(mixedJSON))
+            expect(decoded != nil, "UsageRecord with 1 malformed + 1 valid account decodes cleanly")
+            expect(decoded?.todayTotalTokens == 12345 && decoded?.details?.totals?.tokens == 99999,
+                   "all local token stats stay 100% intact despite malformed account")
+            expect(decoded?.accounts?.count == 1 && decoded?.accounts?.first?.provider == "nous" && decoded?.accounts?.first?.remainingUsd == 7.50,
+                   "valid account preserved cleanly")
+            expect(decoded?.skippedAccountCount == 1, "skippedAccountCount == 1, got \(decoded?.skippedAccountCount ?? -1)")
+
+            // Multiple malformed shapes (primitive, null, missing required fields) + non-array accounts
+            let multiMalformed =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":777,\"accounts\":[\"bad\",null,123,\(validNous),{\"provider\":\"x\"}]}"
+            let decodedMulti = try? JSONDecoder().decode(UsageRecord.self, from: jsonData(multiMalformed))
+            expect(decodedMulti?.todayTotalTokens == 777 && decodedMulti?.accounts?.count == 1 && decodedMulti?.skippedAccountCount == 4,
+                   "skips string/null/number/partial-object entries without losing valid account or local stats (skipped=\(decodedMulti?.skippedAccountCount ?? -1))")
+
+            let nonArrayAccounts =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":888,\"accounts\":{\"unexpected\":true}}"
+            let decodedNonArr = try? JSONDecoder().decode(UsageRecord.self, from: jsonData(nonArrayAccounts))
+            expect(decodedNonArr?.todayTotalTokens == 888 && decodedNonArr?.accounts?.isEmpty == true && decodedNonArr?.skippedAccountCount == 1,
+                   "non-array accounts field preserves local stats and records skippedAccountCount == 1")
+
+            let cleanAccounts = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"accounts\":[\(validNous)]}"
+            ))
+            expect(cleanAccounts.skippedAccountCount == 0, "clean accounts record has skippedAccountCount == 0")
+
+            // QuotaFallbackEnvelope also decodes accounts lossily when local integer overflows Int64
+            let overflowWithMixed =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":9223372036854775808,\"accounts\":[\(malformedAcct),\(validNous)]}"
+            let mFallback = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(overflowWithMixed)), elapsed: 0.01)])
+                return UsageModel(executor: ex, collectorTimeout: 5)
+            }
+            _ = await drainModel(mFallback)
+            expect(mFallback.effectiveAccounts.count == 1 && mFallback.effectiveAccounts.first?.provider == "nous",
+                   "QuotaFallbackEnvelope preserves valid account alongside malformed entry")
+            expect(mFallback.skippedAccountCount == 1,
+                   "QuotaFallbackEnvelope records skippedAccountCount == 1 on UsageModel, got \(mFallback.skippedAccountCount)")
+
+            // Live UsageModel with mixed accounts keeps local stats .success + surfaces skippedAccountCount
+            let mMixed = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(mixedJSON)), elapsed: 0.01)])
+                return UsageModel(executor: ex, collectorTimeout: 5)
+            }
+            _ = await drainModel(mMixed)
+            expect(mMixed.loadState == .success && mMixed.record?.todayTotalTokens == 12345,
+                   "UsageModel reaches .success with intact local stats despite 1 malformed account")
+            expect(mMixed.effectiveAccounts.count == 1 && mMixed.skippedAccountCount == 1,
+                   "UsageModel retains valid account and exposes skippedAccountCount == 1")
+
+            // Diagnostic text, accountsSection routing, and non-blocking menubar note
+            expect(skippedAccountsDiagnosticText(0) == nil, "0 skipped → nil diagnostic")
+            expect(skippedAccountsDiagnosticText(1) == "Skipped 1 unreadable account quota snapshot (schema mismatch).",
+                   "1 skipped singular diagnostic")
+            expect(skippedAccountsDiagnosticText(2) == "Skipped 2 unreadable account quota snapshots (schema mismatch).",
+                   "2 skipped plural diagnostic")
+            expect(shouldShowAccountsSection(loadState: .noData, record: nil, accounts: [], skippedAccountCount: 1),
+                   "shouldShowAccountsSection stays true when skippedAccountCount > 0 so drift isn't silent")
+
+            let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
+            let skipPres = menuBarPresentation(
+                record: decoded, loadState: .success, isStale: false, isDayStale: false,
+                accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot,
+                skippedAccountCount: 1, now: fixedNow
+            )
+            expect(skipPres.symbolName == "chart.bar.fill",
+                   "skipped account diagnostic is non-blocking (keeps chart icon when local stats are healthy)")
+            expect(skipPres.help.contains("Skipped 1 unreadable quota snapshot") && skipPres.accessibilityLabel.contains("skipped 1 unreadable quota snapshot"),
+                   "menubar help and AX surface non-blocking skipped-snapshot note, got '\(skipPres.help)'")
+        }
+
         print("")
         print("\(passes) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)

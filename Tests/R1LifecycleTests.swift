@@ -291,6 +291,79 @@ struct R1Tests {
             } else { expect(false, "clean-store collector run produced no decodable record") }
         }
 
+        print("Tier 2: end-to-end subprocess JSON contract (warnings, stores, saturated, actualUsd, lossy accounts)")
+        do {
+            let script = writeScript("""
+            import json, time
+            now = int(time.time())
+            payload = {
+                "id": "hermes",
+                "name": "Hermes Agent",
+                "schemaVersion": 1,
+                "hasLocalStats": True,
+                "todayTotalTokens": None,
+                "providerUsage": {
+                    "openrouter": {
+                        "tokens": 42000,
+                        "estimatedCostUsd": None,
+                        "actualCostUsd": 0.85,
+                    }
+                },
+                "details": {
+                    "providerKeySpace": "canonical",
+                    "truncated": True,
+                    "saturated": True,
+                    "warnings": ["store_unreadable", "counter_saturated", "missing_optional_tokens"],
+                    "stores": {"found": 2, "scanned": 1, "failed": 1},
+                    "totals": {"tokens": None, "calls": 3, "estimatedUsd": None, "actualUsd": 0.85},
+                    "providers": {
+                        "openrouter": {"tokens": 42000, "estimatedUsd": None, "actualUsd": 0.85}
+                    },
+                },
+                "accounts": [
+                    {"schemaVersion": 1, "provider": "broken", "plan": None},
+                    {
+                        "schemaVersion": 1,
+                        "provider": "nous",
+                        "scope": "account",
+                        "accountSelection": "auto",
+                        "fetchedAt": now - 30,
+                        "expiresAt": now + 570,
+                        "source": "hermes-account-usage",
+                        "plan": "Pro",
+                        "windows": [],
+                        "available": True,
+                        "status": "observed",
+                        "accessStatus": "allowed",
+                        "remainingUsd": 9.25,
+                        "currency": "USD",
+                    },
+                ],
+            }
+            print(json.dumps(payload))
+            """)
+            let out = PythonCollectorExecutor(scriptPath: script)
+                .run(timeout: 10, maxOutputBytes: CollectorRunner.maxOutputBytes,
+                     maxErrorBytes: CollectorRunner.maxErrorBytes)
+            if case .success(let data) = out.kind,
+               let rec = try? JSONDecoder().decode(UsageRecord.self, from: data) {
+                let summary = classifyCollectionWarnings(rec)
+                expect(rec.details?.stores == StoreCounts(found: 2, scanned: 1, failed: 1),
+                       "R1 Tier 2: stores counts decoded over subprocess pipe")
+                expect(summary.isPartialCollection && summary.isSaturated,
+                       "R1 Tier 2: partial collection + saturation classified")
+                expect(summary.bannerText?.contains("1 of 2 stores unreadable") == true,
+                       "R1 Tier 2: banner surfaces failed store count")
+                let orCost = resolveProviderCostBreakdown(rec: rec, providerName: "openrouter", usage: rec.providerUsage!["openrouter"]!)
+                expect(orCost.estimatedUsd == nil && orCost.actualUsd == 0.85,
+                       "R1 Tier 2: actualUsd resolved alongside nil estimatedUsd")
+                expect(rec.accounts?.count == 1 && rec.accounts?.first?.provider == "nous" && rec.skippedAccountCount == 1,
+                       "R1 Tier 2: lossy account decode kept valid Nous and skipped 1 malformed entry")
+            } else {
+                expect(false, "R1 Tier 2: subprocess payload failed to run or decode")
+            }
+        }
+
         print("")
         print("\(passes) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
