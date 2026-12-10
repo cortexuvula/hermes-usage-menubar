@@ -3715,6 +3715,326 @@ struct I2Tests {
                    "comprehensive fixture receipt includes reasoning, cache, subscription, and activity")
         }
 
+        print("AutoUpdater UI: updateBannerPresentation across all states, dismissal, skip, and manual feedback")
+        do {
+            let release140 = UpdateRelease(
+                version: SemVer(1, 4, 0),
+                tagName: "v1.4.0",
+                title: "v1.4.0",
+                releaseNotes: "Daily auto-update",
+                releasePageURL: URL(string: "https://github.com/cortexuvula/hermes-usage-menubar/releases/tag/v1.4.0")!,
+                downloadURL: URL(string: "https://github.com/cortexuvula/hermes-usage-menubar/releases/download/v1.4.0/HermesUsage-notarized-stapled.zip")!
+            )
+            let checkedAt = Date(timeIntervalSince1970: 1_792_530_000)
+
+            // Version tag formatting helper
+            expect(formatUpdateVersionTag("1.3.1") == "v1.3.1", "formatUpdateVersionTag prefixes bare semver")
+            expect(formatUpdateVersionTag("v1.3.1") == "v1.3.1", "formatUpdateVersionTag keeps lowercase v")
+            expect(formatUpdateVersionTag("V1.3.1") == "v1.3.1", "formatUpdateVersionTag normalizes uppercase V")
+            expect(formatUpdateVersionTag("version unavailable") == nil, "formatUpdateVersionTag rejects placeholder")
+            expect(formatUpdateVersionTag("   ") == nil, "formatUpdateVersionTag rejects blank")
+
+            // .idle -> always nil
+            expect(updateBannerPresentation(state: .idle, currentVersionDisplay: "1.3.1") == nil,
+                   ".idle returns nil")
+            expect(updateBannerPresentation(state: .idle, currentVersionDisplay: "1.3.1", showManualCheckFeedback: true) == nil,
+                   ".idle stays nil even with manualCheckFeedback")
+
+            // .checking -> silent on background, visible on manual
+            expect(updateBannerPresentation(state: .checking, currentVersionDisplay: "1.3.1") == nil,
+                   "background .checking hides banner")
+            let manualChecking = updateBannerPresentation(
+                state: .checking, currentVersionDisplay: "1.3.1", showManualCheckFeedback: true
+            )
+            expect(manualChecking?.kind == .checking
+                   && manualChecking?.title == "Checking for updates…"
+                   && manualChecking?.showProgress == true
+                   && manualChecking?.isPrimaryActionDisabled == true,
+                   "manual .checking shows inline progress banner")
+
+            // .upToDate -> silent on background, dismissible feedback on manual
+            expect(updateBannerPresentation(state: .upToDate(checkedAt: checkedAt, latestVersion: SemVer(1, 3, 1)),
+                                            currentVersionDisplay: "1.3.1") == nil,
+                   "background .upToDate hides banner")
+            let manualUpToDate = updateBannerPresentation(
+                state: .upToDate(checkedAt: checkedAt, latestVersion: SemVer(1, 3, 1)),
+                currentVersionDisplay: "1.3.1",
+                showManualCheckFeedback: true
+            )
+            expect(manualUpToDate?.kind == .upToDate
+                   && manualUpToDate?.title == "You're up to date"
+                   && manualUpToDate?.detail == "Hermes Usage v1.3.1 is up to date."
+                   && manualUpToDate?.showDismiss == true
+                   && manualUpToDate?.showProgress == false,
+                   "manual .upToDate shows dismissible confirmation with current version")
+
+            let manualUpToDateUnavail = updateBannerPresentation(
+                state: .upToDate(checkedAt: checkedAt, latestVersion: nil),
+                currentVersionDisplay: "version unavailable",
+                showManualCheckFeedback: true
+            )
+            expect(manualUpToDateUnavail?.detail == "No newer release is available.",
+                   "manual .upToDate avoids fabricating version when unavailable")
+
+            // .available -> visible, dismissed for session, skipped version
+            let avail = updateBannerPresentation(
+                state: .available(release140),
+                currentVersionDisplay: "1.3.1"
+            )
+            expect(avail?.kind == .available
+                   && avail?.title == "Update available: v1.4.0"
+                   && avail?.detail == "v1.3.1 → v1.4.0"
+                   && avail?.primaryActionTitle == "Install & Restart"
+                   && avail?.showReleaseNotes == true
+                   && avail?.showLater == true
+                   && avail?.showSkip == true
+                   && avail?.showProgress == false
+                   && avail?.isPrimaryActionDisabled == false,
+                   ".available exposes version delta and all actions")
+            expect(avail?.accessibilityLabel == "Update available: v1.4.0, v1.3.1 → v1.4.0",
+                   ".available AX label includes version delta")
+
+            expect(updateBannerPresentation(state: .available(release140),
+                                            currentVersionDisplay: "1.3.1",
+                                            dismissedForSessionVersion: SemVer(1, 4, 0)) == nil,
+                   ".available hidden when dismissed for session for matching version")
+            expect(updateBannerPresentation(state: .available(release140),
+                                            currentVersionDisplay: "1.3.1",
+                                            dismissedForSessionVersion: SemVer(1, 3, 9)) != nil,
+                   ".available stays visible when older version was dismissed")
+            expect(updateBannerPresentation(state: .available(release140),
+                                            currentVersionDisplay: "1.3.1",
+                                            skippedVersion: SemVer(1, 4, 0)) == nil,
+                   ".available hidden when matching version is skipped")
+            expect(updateBannerPresentation(state: .available(release140),
+                                            currentVersionDisplay: "1.3.1",
+                                            skippedVersion: SemVer(1, 3, 9)) != nil,
+                   ".available stays visible when an older version was skipped")
+
+            // .downloading / .verifying / .installing
+            let dl = updateBannerPresentation(state: .downloading(release140), currentVersionDisplay: "1.3.1")
+            expect(dl?.kind == .inProgress
+                   && dl?.title == "Downloading v1.4.0…"
+                   && dl?.showProgress == true
+                   && dl?.isPrimaryActionDisabled == true
+                   && dl?.showLater == false && dl?.showSkip == false,
+                   ".downloading shows inline progress and disables duplicate actions")
+
+            let ver = updateBannerPresentation(state: .verifying(release140), currentVersionDisplay: "1.3.1")
+            expect(ver?.kind == .inProgress
+                   && ver?.title == "Verifying signature…"
+                   && ver?.detail == "v1.4.0"
+                   && ver?.showProgress == true
+                   && ver?.isPrimaryActionDisabled == true,
+                   ".verifying shows signature verification status")
+
+            let inst = updateBannerPresentation(state: .installing(release140), currentVersionDisplay: "1.3.1")
+            expect(inst?.kind == .inProgress
+                   && inst?.title == "Installing & restarting…"
+                   && inst?.detail == "v1.4.0"
+                   && inst?.showProgress == true
+                   && inst?.isPrimaryActionDisabled == true,
+                   ".installing shows install & restart status")
+
+            // .failed (with release, without release, dismissed)
+            let failWithRel = updateBannerPresentation(
+                state: .failed(message: "Signature verification failed.", release: release140),
+                currentVersionDisplay: "1.3.1"
+            )
+            expect(failWithRel?.kind == .failed
+                   && failWithRel?.title == "Update v1.4.0 failed"
+                   && failWithRel?.detail == "Signature verification failed."
+                   && failWithRel?.primaryActionTitle == "Retry"
+                   && failWithRel?.showReleaseNotes == true
+                   && failWithRel?.showDismiss == true,
+                   ".failed with release shows error, Retry, Open Release Page, and Dismiss")
+
+            let failCheck = updateBannerPresentation(
+                state: .failed(message: "GitHub API rate limit exceeded.", release: nil),
+                currentVersionDisplay: "1.3.1"
+            )
+            expect(failCheck?.kind == .failed
+                   && failCheck?.title == "Update check failed"
+                   && failCheck?.detail == "GitHub API rate limit exceeded."
+                   && failCheck?.primaryActionTitle == "Retry"
+                   && failCheck?.showReleaseNotes == true
+                   && failCheck?.showDismiss == true,
+                   ".failed without release titles as Update check failed")
+
+            let failBlank = updateBannerPresentation(
+                state: .failed(message: "   ", release: nil),
+                currentVersionDisplay: "1.3.1"
+            )
+            expect(failBlank?.detail == "An unexpected error occurred.",
+                   ".failed falls back to non-empty detail when message is blank")
+
+            expect(updateBannerPresentation(state: .failed(message: "err", release: release140),
+                                            currentVersionDisplay: "1.3.1",
+                                            isFailureDismissed: true) == nil,
+                   ".failed hidden when isFailureDismissed is true")
+            expect(updateBannerPresentation(state: .failed(message: "err", release: release140),
+                                            currentVersionDisplay: "1.3.1",
+                                            dismissedForSessionVersion: SemVer(1, 4, 0)) == nil,
+                   ".failed hidden when release version dismissed for session")
+        }
+
+        print("AutoUpdater UI: updateMenuItemTitle and aboutUpdatePresentation across all states")
+        do {
+            let release140 = UpdateRelease(
+                version: SemVer(1, 4, 0),
+                tagName: "v1.4.0",
+                title: "v1.4.0",
+                releasePageURL: URL(string: "https://github.com/cortexuvula/hermes-usage-menubar/releases/tag/v1.4.0")!,
+                downloadURL: URL(string: "https://github.com/cortexuvula/hermes-usage-menubar/releases/download/v1.4.0/HermesUsage-notarized-stapled.zip")!
+            )
+            let checkedAt = Date(timeIntervalSince1970: 1_792_530_000)
+
+            expect(updateMenuItemTitle(state: .idle) == "Check for Updates…", "menu title for .idle")
+            expect(updateMenuItemTitle(state: .checking) == "Checking for Updates…", "menu title for .checking")
+            expect(updateMenuItemTitle(state: .upToDate(checkedAt: checkedAt, latestVersion: SemVer(1, 3, 1))) == "Check for Updates…",
+                   "menu title for .upToDate")
+            expect(updateMenuItemTitle(state: .available(release140)) == "Install Update v1.4.0…",
+                   "menu title for .available")
+            expect(updateMenuItemTitle(state: .downloading(release140)) == "Downloading v1.4.0…",
+                   "menu title for .downloading")
+            expect(updateMenuItemTitle(state: .verifying(release140)) == "Verifying v1.4.0…",
+                   "menu title for .verifying")
+            expect(updateMenuItemTitle(state: .installing(release140)) == "Installing v1.4.0…",
+                   "menu title for .installing")
+            expect(updateMenuItemTitle(state: .failed(message: "err", release: release140)) == "Check for Updates…",
+                   "menu title for .failed")
+
+            let aboutIdleRelease = aboutUpdatePresentation(state: .idle, currentVersionDisplay: "1.3.1", isAutomaticCheckEnabled: true)
+            expect(aboutIdleRelease.actionTitle == "Check for Updates…"
+                   && !aboutIdleRelease.isActionDisabled
+                   && !aboutIdleRelease.isInstallAction
+                   && aboutIdleRelease.statusText.contains("once a day"),
+                   "About panel .idle for release build mentions daily checks")
+
+            let aboutIdleDev = aboutUpdatePresentation(state: .idle, currentVersionDisplay: "0.0.0", isAutomaticCheckEnabled: false)
+            expect(aboutIdleDev.actionTitle == "Check for Updates…"
+                   && aboutIdleDev.statusText.contains("untagged"),
+                   "About panel .idle for dev build notes automatic checks paused")
+
+            let aboutChecking = aboutUpdatePresentation(state: .checking, currentVersionDisplay: "1.3.1")
+            expect(aboutChecking.isActionDisabled && aboutChecking.statusText == "Checking for updates…",
+                   "About panel .checking disables duplicate click")
+
+            let aboutUpToDate = aboutUpdatePresentation(state: .upToDate(checkedAt: checkedAt, latestVersion: SemVer(1, 3, 1)),
+                                                        currentVersionDisplay: "1.3.1")
+            expect(aboutUpToDate.statusText == "Up to date (v1.3.1)" && aboutUpToDate.actionTitle == "Check for Updates…",
+                   "About panel .upToDate shows current version")
+
+            let aboutAvail = aboutUpdatePresentation(state: .available(release140), currentVersionDisplay: "1.3.1")
+            expect(aboutAvail.actionTitle == "Install v1.4.0 & Restart"
+                   && aboutAvail.isInstallAction
+                   && !aboutAvail.isActionDisabled
+                   && aboutAvail.showOpenReleasePage,
+                   "About panel .available offers Install vX.Y.Z & Restart and Release Notes")
+
+            let aboutDl = aboutUpdatePresentation(state: .downloading(release140), currentVersionDisplay: "1.3.1")
+            let aboutVer = aboutUpdatePresentation(state: .verifying(release140), currentVersionDisplay: "1.3.1")
+            let aboutInst = aboutUpdatePresentation(state: .installing(release140), currentVersionDisplay: "1.3.1")
+            expect(aboutDl.isActionDisabled && aboutVer.isActionDisabled && aboutInst.isActionDisabled,
+                   "About panel disables action button during download/verify/install")
+
+            let aboutFailWithRel = aboutUpdatePresentation(state: .failed(message: "Read-only volume", release: release140),
+                                                           currentVersionDisplay: "1.3.1")
+            expect(aboutFailWithRel.isInstallAction
+                   && aboutFailWithRel.showOpenReleasePage
+                   && aboutFailWithRel.statusText.contains("Read-only volume"),
+                   "About panel .failed with release exposes error and install/release page recovery")
+
+            let aboutFailCheck = aboutUpdatePresentation(state: .failed(message: "Offline", release: nil),
+                                                         currentVersionDisplay: "1.3.1")
+            expect(!aboutFailCheck.isInstallAction
+                   && aboutFailCheck.actionTitle == "Check for Updates…"
+                   && aboutFailCheck.showOpenReleasePage,
+                   "About panel .failed without release offers re-check and release page")
+        }
+
+        print("AutoUpdater UI: menuBarPresentation with availableUpdateVersion never misuses warning icon")
+        do {
+            let now = Date()
+            let healthyRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"todayTotalTokens\":1234}"
+            ))
+            let noUpdate = menuBarPresentation(
+                record: healthyRec, loadState: .success, isStale: false, isDayStale: false,
+                accountingDate: now, updatedAt: now, launchScope: .appDefaultRoot, now: now
+            )
+            expect(noUpdate.symbolName == "chart.bar.fill"
+                   && !noUpdate.help.contains("Update v")
+                   && !noUpdate.accessibilityLabel.contains("Update v"),
+                   "default availableUpdateVersion=nil leaves menuBarPresentation unchanged")
+
+            let withUpdate = menuBarPresentation(
+                record: healthyRec, loadState: .success, isStale: false, isDayStale: false,
+                accountingDate: now, updatedAt: now, launchScope: .appDefaultRoot,
+                availableUpdateVersion: SemVer(1, 4, 0), now: now
+            )
+            expect(withUpdate.symbolName == "chart.bar.fill",
+                   "availableUpdateVersion MUST NOT switch icon to exclamationmark.triangle.fill, got '\(withUpdate.symbolName)'")
+            expect(withUpdate.statusText == "1.2k",
+                   "availableUpdateVersion preserves compact token statusText")
+            expect(withUpdate.help.contains("Update v1.4.0 available"),
+                   "availableUpdateVersion appended to help, got '\(withUpdate.help)'")
+            expect(withUpdate.accessibilityLabel.contains("Update v1.4.0 available"),
+                   "availableUpdateVersion appended to accessibilityLabel, got '\(withUpdate.accessibilityLabel)'")
+
+            let staleWithUpdate = menuBarPresentation(
+                record: healthyRec, loadState: .stale("timeout"), isStale: true, isDayStale: false,
+                accountingDate: now, updatedAt: now, launchScope: .appDefaultRoot,
+                availableUpdateVersion: SemVer(1, 4, 0), now: now
+            )
+            expect(staleWithUpdate.symbolName == "exclamationmark.triangle.fill",
+                   "stale warning still keeps exclamationmark.triangle.fill when update is also available")
+            expect(staleWithUpdate.help.contains("Warning:") && staleWithUpdate.help.contains("Update v1.4.0 available"),
+                   "stale help retains warning and appends update notice")
+            expect(staleWithUpdate.accessibilityLabel.contains("warning:") && staleWithUpdate.accessibilityLabel.contains("Update v1.4.0 available"),
+                   "stale AX retains warning and appends update notice")
+        }
+
+        print("AutoUpdater UI: AppVersion + AutoUpdater compatibility (AboutVersionTests parity)")
+        do {
+            let releaseVer = AppVersion(infoDictionary: [
+                "CFBundleShortVersionString": "1.3.1",
+                "CFBundleVersion": "88",
+                "HermesUsageReleaseChannel": "release",
+            ])
+            let devVer = AppVersion(infoDictionary: [
+                "CFBundleShortVersionString": "0.0.0",
+                "CFBundleVersion": "88",
+            ])
+            let missingVer = AppVersion(infoDictionary: nil)
+
+            expect(releaseVer.shortVersionDisplay == "1.3.1" && releaseVer.buildDisplay == "88" && releaseVer.statusDisplay == "Release",
+                   "AppVersion release fields preserved")
+            expect(devVer.shortVersionDisplay == "0.0.0" && devVer.statusDisplay == "Development build (untagged)",
+                   "AppVersion dev fields preserved")
+            expect(missingVer.shortVersionDisplay == "version unavailable" && missingVer.statusDisplay == "version unavailable",
+                   "AppVersion unavailable fields preserved")
+
+            let (relAutoEnabled, devAutoEnabled, missingAutoEnabled) = await MainActor.run { () -> (Bool, Bool, Bool) in
+                let relUpdater = AutoUpdater(
+                    currentVersionString: releaseVer.shortVersion ?? "",
+                    isReleaseChannel: releaseVer.isPublishedRelease
+                )
+                let devUpdater = AutoUpdater(
+                    currentVersionString: devVer.shortVersion ?? "",
+                    isReleaseChannel: devVer.isPublishedRelease
+                )
+                let missingUpdater = AutoUpdater(
+                    currentVersionString: missingVer.shortVersion ?? "",
+                    isReleaseChannel: missingVer.isPublishedRelease
+                )
+                return (relUpdater.isAutomaticCheckEnabled, devUpdater.isAutomaticCheckEnabled, missingUpdater.isAutomaticCheckEnabled)
+            }
+            expect(relAutoEnabled, "release AppVersion enables daily automatic update checks")
+            expect(!devAutoEnabled, "0.0.0 dev AppVersion disables automatic update checks")
+            expect(!missingAutoEnabled, "unreadable AppVersion disables automatic update checks")
+        }
+
         print("")
         print("\(passes) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)

@@ -123,27 +123,33 @@ fi
 echo "==> Typecheck (library + app)"
 xcrun swiftc -typecheck -parse-as-library -target arm64-apple-macos13.0 \
   -framework SwiftUI -framework AppKit \
-  HermesUsage.swift HermesUsageApp.swift
+  AutoUpdater.swift HermesUsage.swift HermesUsageApp.swift
 
 echo "==> Running Python collector regression tests"
 /usr/bin/python3 -I -B Tests/collector_tests.py
 
+echo "==> Building AutoUpdater tests"
+xcrun swiftc -O -parse-as-library -target arm64-apple-macos13.0 \
+  -framework AppKit \
+  AutoUpdater.swift Tests/AutoUpdaterTests.swift -o "$BUILD_DIR/autoupdatertests"
+"$BUILD_DIR/autoupdatertests"
+
 echo "==> Building R1 lifecycle tests (real subprocess executor)"
 xcrun swiftc -O -parse-as-library -target arm64-apple-macos13.0 \
   -framework SwiftUI -framework AppKit \
-  HermesUsage.swift Tests/R1LifecycleTests.swift -o "$BUILD_DIR/r1tests"
+  AutoUpdater.swift HermesUsage.swift Tests/R1LifecycleTests.swift -o "$BUILD_DIR/r1tests"
 "$BUILD_DIR/r1tests"
 
 echo "==> Building I2 contract/lifecycle tests (scripted executor)"
 xcrun swiftc -O -parse-as-library -target arm64-apple-macos13.0 \
   -framework SwiftUI -framework AppKit \
-  HermesUsage.swift Tests/I2ContractTests.swift -o "$BUILD_DIR/i2tests"
+  AutoUpdater.swift HermesUsage.swift Tests/I2ContractTests.swift -o "$BUILD_DIR/i2tests"
 "$BUILD_DIR/i2tests"
 
 echo "==> Building About version identity tests (t_c9ec490a + #14)"
 xcrun swiftc -O -parse-as-library -target arm64-apple-macos13.0 \
   -framework SwiftUI -framework AppKit \
-  HermesUsage.swift Tests/AboutVersionTests.swift -o "$BUILD_DIR/abouttests"
+  AutoUpdater.swift HermesUsage.swift Tests/AboutVersionTests.swift -o "$BUILD_DIR/abouttests"
 "$BUILD_DIR/abouttests"
 
 echo "==> Bundle validation (repo-owned collector; build + install redirected; repo untouched)"

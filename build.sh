@@ -205,6 +205,7 @@ elif path_helper overlap "$APP" "$INSTALL_APP" \
 fi
 
 # ---- Validate ALL inputs and toolchain BEFORE altering any output --------
+[ -f "$SRC/AutoUpdater.swift" ] || fail "Swift source not found at $SRC/AutoUpdater.swift"
 [ -f "$SRC/HermesUsage.swift" ] || fail "Swift source not found at $SRC/HermesUsage.swift (set HERMES_USAGE_SRC?)"
 [ -f "$SRC/HermesUsageApp.swift" ] || fail "Swift source not found at $SRC/HermesUsageApp.swift"
 [ -f "$SRC/make_icon.py" ] || fail "Icon generator not found at $SRC/make_icon.py"
@@ -230,7 +231,7 @@ echo "==> Compiling Swift (release)..."
 xcrun swiftc -O -parse-as-library \
   -target arm64-apple-macos13.0 \
   -framework SwiftUI -framework AppKit \
-  "$SRC/HermesUsage.swift" "$SRC/HermesUsageApp.swift" -o "$STAGE_BIN/HermesUsage"
+  "$SRC/AutoUpdater.swift" "$SRC/HermesUsage.swift" "$SRC/HermesUsageApp.swift" -o "$STAGE_BIN/HermesUsage"
 
 echo "==> Packaging collector from $COLLECTOR_SRC..."
 cp "$COLLECTOR_SRC/collector/hermes-usage.py" "$STAGE_RES/collector/hermes-usage.py"

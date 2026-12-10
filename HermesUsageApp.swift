@@ -6,14 +6,24 @@ import AppKit
 @main
 struct HermesUsageApp: App {
     @StateObject private var model = UsageModel()
+    @StateObject private var updater = AutoUpdater(
+        currentVersionString: AppVersion.current.shortVersion ?? "",
+        isReleaseChannel: AppVersion.current.isPublishedRelease
+    )
 
     var body: some Scene {
         MenuBarExtra {
             ContentView()
                 .environmentObject(model)
-                .onAppear { model.startIfNeeded(); model.refreshIfStale() }
+                .environmentObject(updater)
+                .onAppear {
+                    model.startIfNeeded()
+                    model.refreshIfStale()
+                    updater.start()
+                    updater.checkIfDue()
+                }
         } label: {
-            MenuBarLabelView(model: model)
+            MenuBarLabelView(model: model, updater: updater)
         }
         .menuBarExtraStyle(.window)
 
@@ -23,7 +33,7 @@ struct HermesUsageApp: App {
         // auto-sizes with the content at large accessibility text sizes,
         // and is user-resizable (.contentMinSize).
         Window("About Hermes Usage", id: "about") {
-            AboutPanel(version: .current)
+            AboutPanel(version: .current, updater: updater)
         }
         .windowResizability(.contentMinSize)
     }
@@ -41,8 +51,14 @@ struct HermesUsageApp: App {
 /// text sizes instead of clipping.
 struct AboutPanel: View {
     let version: AppVersion
+    @ObservedObject var updater: AutoUpdater
 
     var body: some View {
+        let updateInfo = aboutUpdatePresentation(
+            state: updater.state,
+            currentVersionDisplay: updater.currentVersion?.tagString ?? version.shortVersionDisplay,
+            isAutomaticCheckEnabled: updater.isAutomaticCheckEnabled
+        )
         VStack(spacing: 16) {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
@@ -68,6 +84,50 @@ struct AboutPanel: View {
                 aboutRow(label: "Build", value: version.buildDisplay)
                 aboutRow(label: "Status", value: version.statusDisplay)
             }
+
+            Divider()
+                .frame(width: 220)
+
+            VStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    if updater.isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(updateInfo.statusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 8) {
+                    if updateInfo.isInstallAction {
+                        Button(updateInfo.actionTitle) {
+                            updater.installAvailableUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(updateInfo.isActionDisabled)
+                    } else {
+                        Button(updateInfo.actionTitle) {
+                            updater.checkNow(userInitiated: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(updateInfo.isActionDisabled)
+                    }
+
+                    if updateInfo.showOpenReleasePage {
+                        Button(updater.availableRelease != nil ? "Release Notes" : "Open Release Page") {
+                            updater.openReleasePage(updater.availableRelease)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .frame(maxWidth: 380)
         }
         .padding(24)
         .frame(minWidth: 300)
@@ -92,9 +152,13 @@ struct AboutPanel: View {
 
 struct MenuBarLabelView: View {
     @ObservedObject var model: UsageModel
+    @ObservedObject var updater: AutoUpdater
 
     var body: some View {
-        let presentation = menuBarPresentation(model: model)
+        let presentation = menuBarPresentation(
+            model: model,
+            availableUpdateVersion: updater.availableRelease?.version
+        )
         HStack(spacing: 4) {
             Image(systemName: presentation.symbolName)
                 .accessibilityHidden(true)
@@ -105,5 +169,10 @@ struct MenuBarLabelView: View {
         .help(presentation.help)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(presentation.accessibilityLabel)
+        .onAppear {
+            // Start the daily updater as soon as the menu bar status item mounts,
+            // since MenuBarExtra(.window) does not mount ContentView until clicked.
+            updater.start()
+        }
     }
 }

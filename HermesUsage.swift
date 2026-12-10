@@ -2829,6 +2829,7 @@ func menuBarPresentation(record: UsageRecord?,
                          updatedAt: Date?,
                          launchScope: CollectionLaunchScope,
                          skippedAccountCount: Int = 0,
+                         availableUpdateVersion: SemVer? = nil,
                          now: Date = Date()) -> MenuBarPresentation {
     let warningSummary = classifyCollectionWarnings(record)
     let isSaturated = warningSummary.isSaturated
@@ -2925,6 +2926,9 @@ func menuBarPresentation(record: UsageRecord?,
         helpParts.append("Updated \(relativeAgeFormatter.localizedString(for: u, relativeTo: now))")
     }
     helpParts.append("Estimated, not billed")
+    if let updateVersion = availableUpdateVersion {
+        helpParts.append("Update \(updateVersion.tagString) available")
+    }
 
     // Exact-count Accessibility label (A8: never compact rounded values, no raw warning glyphs)
     var axParts: [String] = []
@@ -2955,6 +2959,9 @@ func menuBarPresentation(record: UsageRecord?,
         let plural = skippedAccountCount == 1 ? "snapshot" : "snapshots"
         axParts.append("skipped \(skippedAccountCount) unreadable quota \(plural)")
     }
+    if let updateVersion = availableUpdateVersion {
+        axParts.append("Update \(updateVersion.tagString) available")
+    }
 
     return MenuBarPresentation(
         symbolName: symbolName,
@@ -2965,7 +2972,9 @@ func menuBarPresentation(record: UsageRecord?,
 }
 
 @MainActor
-func menuBarPresentation(model: UsageModel, now: Date = Date()) -> MenuBarPresentation {
+func menuBarPresentation(model: UsageModel,
+                         availableUpdateVersion: SemVer? = nil,
+                         now: Date = Date()) -> MenuBarPresentation {
     _ = model.displayTick
     return menuBarPresentation(
         record: model.record,
@@ -2976,8 +2985,316 @@ func menuBarPresentation(model: UsageModel, now: Date = Date()) -> MenuBarPresen
         updatedAt: model.updatedAt,
         launchScope: model.launchScope,
         skippedAccountCount: model.skippedAccountCount,
+        availableUpdateVersion: availableUpdateVersion,
         now: now
     )
+}
+
+// MARK: - Daily GitHub auto-updater presentation helpers
+
+/// Formats a non-empty version string with a leading lowercase `"v"` (e.g. `"1.3.1"` → `"v1.3.1"`),
+/// returning `nil` for empty or `"version unavailable"` placeholders.
+func formatUpdateVersionTag(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.lowercased() != "version unavailable" else {
+        return nil
+    }
+    if trimmed.hasPrefix("v") {
+        return trimmed
+    }
+    if trimmed.hasPrefix("V") {
+        return "v" + trimmed.dropFirst()
+    }
+    return "v\(trimmed)"
+}
+
+/// Pure presentation model for the popover update banner so ContentView stays thin
+/// and every AutoUpdater state transition is directly unit-testable.
+struct UpdateBannerPresentation: Equatable {
+    enum Kind: Equatable {
+        case available
+        case inProgress
+        case failed
+        case checking
+        case upToDate
+    }
+
+    let kind: Kind
+    let title: String
+    let detail: String?
+    let primaryActionTitle: String?
+    let showProgress: Bool
+    let showReleaseNotes: Bool
+    let showLater: Bool
+    let showSkip: Bool
+    let showDismiss: Bool
+    let isPrimaryActionDisabled: Bool
+    let accessibilityLabel: String
+}
+
+/// Derives the popover update banner presentation from `AutoUpdater` state.
+/// Returns `nil` when no banner should be shown (e.g. `.idle`, silent background
+/// `.checking`/`.upToDate`, or a dismissed/skipped release).
+func updateBannerPresentation(
+    state: UpdateState,
+    currentVersionDisplay: String,
+    dismissedForSessionVersion: SemVer? = nil,
+    skippedVersion: SemVer? = nil,
+    isFailureDismissed: Bool = false,
+    showManualCheckFeedback: Bool = false
+) -> UpdateBannerPresentation? {
+    switch state {
+    case .idle:
+        return nil
+
+    case .checking:
+        guard showManualCheckFeedback else { return nil }
+        return UpdateBannerPresentation(
+            kind: .checking,
+            title: "Checking for updates…",
+            detail: nil,
+            primaryActionTitle: nil,
+            showProgress: true,
+            showReleaseNotes: false,
+            showLater: false,
+            showSkip: false,
+            showDismiss: false,
+            isPrimaryActionDisabled: true,
+            accessibilityLabel: "Checking for updates"
+        )
+
+    case .upToDate:
+        guard showManualCheckFeedback else { return nil }
+        let detail: String
+        if let curTag = formatUpdateVersionTag(currentVersionDisplay) {
+            detail = "Hermes Usage \(curTag) is up to date."
+        } else {
+            detail = "No newer release is available."
+        }
+        return UpdateBannerPresentation(
+            kind: .upToDate,
+            title: "You're up to date",
+            detail: detail,
+            primaryActionTitle: nil,
+            showProgress: false,
+            showReleaseNotes: false,
+            showLater: false,
+            showSkip: false,
+            showDismiss: true,
+            isPrimaryActionDisabled: false,
+            accessibilityLabel: "You're up to date. \(detail)"
+        )
+
+    case .available(let release):
+        if dismissedForSessionVersion == release.version || skippedVersion == release.version {
+            return nil
+        }
+        let newTag = release.version.tagString
+        let curTag = formatUpdateVersionTag(currentVersionDisplay)
+        let detail: String? = (curTag != nil && curTag != newTag) ? "\(curTag!) → \(newTag)" : nil
+        let ax = detail.map { "Update available: \(newTag), \($0)" } ?? "Update available: \(newTag)"
+        return UpdateBannerPresentation(
+            kind: .available,
+            title: "Update available: \(newTag)",
+            detail: detail,
+            primaryActionTitle: "Install & Restart",
+            showProgress: false,
+            showReleaseNotes: true,
+            showLater: true,
+            showSkip: true,
+            showDismiss: false,
+            isPrimaryActionDisabled: false,
+            accessibilityLabel: ax
+        )
+
+    case .downloading(let release):
+        let tag = release.version.tagString
+        return UpdateBannerPresentation(
+            kind: .inProgress,
+            title: "Downloading \(tag)…",
+            detail: nil,
+            primaryActionTitle: nil,
+            showProgress: true,
+            showReleaseNotes: false,
+            showLater: false,
+            showSkip: false,
+            showDismiss: false,
+            isPrimaryActionDisabled: true,
+            accessibilityLabel: "Downloading update \(tag)"
+        )
+
+    case .verifying(let release):
+        let tag = release.version.tagString
+        return UpdateBannerPresentation(
+            kind: .inProgress,
+            title: "Verifying signature…",
+            detail: tag,
+            primaryActionTitle: nil,
+            showProgress: true,
+            showReleaseNotes: false,
+            showLater: false,
+            showSkip: false,
+            showDismiss: false,
+            isPrimaryActionDisabled: true,
+            accessibilityLabel: "Verifying signature for update \(tag)"
+        )
+
+    case .installing(let release):
+        let tag = release.version.tagString
+        return UpdateBannerPresentation(
+            kind: .inProgress,
+            title: "Installing & restarting…",
+            detail: tag,
+            primaryActionTitle: nil,
+            showProgress: true,
+            showReleaseNotes: false,
+            showLater: false,
+            showSkip: false,
+            showDismiss: false,
+            isPrimaryActionDisabled: true,
+            accessibilityLabel: "Installing update \(tag) and restarting"
+        )
+
+    case .failed(let message, let release):
+        if isFailureDismissed {
+            return nil
+        }
+        if let release, dismissedForSessionVersion == release.version {
+            return nil
+        }
+        let title = release.map { "Update \($0.version.tagString) failed" } ?? "Update check failed"
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = trimmed.isEmpty ? "An unexpected error occurred." : trimmed
+        return UpdateBannerPresentation(
+            kind: .failed,
+            title: title,
+            detail: detail,
+            primaryActionTitle: "Retry",
+            showProgress: false,
+            showReleaseNotes: true,
+            showLater: false,
+            showSkip: false,
+            showDismiss: true,
+            isPrimaryActionDisabled: false,
+            accessibilityLabel: "\(title). \(detail)"
+        )
+    }
+}
+
+/// Menu item title for the footer More (`...`) menu update action.
+func updateMenuItemTitle(state: UpdateState) -> String {
+    switch state {
+    case .idle, .upToDate, .failed:
+        return "Check for Updates…"
+    case .checking:
+        return "Checking for Updates…"
+    case .available(let release):
+        return "Install Update \(release.version.tagString)…"
+    case .downloading(let release):
+        return "Downloading \(release.version.tagString)…"
+    case .verifying(let release):
+        return "Verifying \(release.version.tagString)…"
+    case .installing(let release):
+        return "Installing \(release.version.tagString)…"
+    }
+}
+
+/// Pure presentation model for the About panel's update status and action row.
+struct AboutUpdatePresentation: Equatable {
+    let statusText: String
+    let actionTitle: String
+    let isActionDisabled: Bool
+    let isInstallAction: Bool
+    let showOpenReleasePage: Bool
+}
+
+func aboutUpdatePresentation(
+    state: UpdateState,
+    currentVersionDisplay: String,
+    isAutomaticCheckEnabled: Bool = true
+) -> AboutUpdatePresentation {
+    switch state {
+    case .idle:
+        return AboutUpdatePresentation(
+            statusText: isAutomaticCheckEnabled
+                ? "Checks GitHub releases automatically once a day."
+                : "Automatic checks paused for untagged builds.",
+            actionTitle: "Check for Updates…",
+            isActionDisabled: false,
+            isInstallAction: false,
+            showOpenReleasePage: false
+        )
+    case .checking:
+        return AboutUpdatePresentation(
+            statusText: "Checking for updates…",
+            actionTitle: "Checking…",
+            isActionDisabled: true,
+            isInstallAction: false,
+            showOpenReleasePage: false
+        )
+    case .upToDate:
+        let versionSuffix = formatUpdateVersionTag(currentVersionDisplay).map { " (\($0))" } ?? ""
+        return AboutUpdatePresentation(
+            statusText: "Up to date\(versionSuffix)",
+            actionTitle: "Check for Updates…",
+            isActionDisabled: false,
+            isInstallAction: false,
+            showOpenReleasePage: false
+        )
+    case .available(let release):
+        let tag = release.version.tagString
+        return AboutUpdatePresentation(
+            statusText: "Update available: \(tag)",
+            actionTitle: "Install \(tag) & Restart",
+            isActionDisabled: false,
+            isInstallAction: true,
+            showOpenReleasePage: true
+        )
+    case .downloading(let release):
+        return AboutUpdatePresentation(
+            statusText: "Downloading \(release.version.tagString)…",
+            actionTitle: "Downloading…",
+            isActionDisabled: true,
+            isInstallAction: false,
+            showOpenReleasePage: false
+        )
+    case .verifying(let release):
+        return AboutUpdatePresentation(
+            statusText: "Verifying signature for \(release.version.tagString)…",
+            actionTitle: "Verifying…",
+            isActionDisabled: true,
+            isInstallAction: false,
+            showOpenReleasePage: false
+        )
+    case .installing(let release):
+        return AboutUpdatePresentation(
+            statusText: "Installing \(release.version.tagString) & restarting…",
+            actionTitle: "Installing…",
+            isActionDisabled: true,
+            isInstallAction: false,
+            showOpenReleasePage: false
+        )
+    case .failed(let message, let release):
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = trimmed.isEmpty ? "An unexpected error occurred." : trimmed
+        if let release {
+            let tag = release.version.tagString
+            return AboutUpdatePresentation(
+                statusText: "Update \(tag) failed: \(summary)",
+                actionTitle: "Install \(tag) & Restart",
+                isActionDisabled: false,
+                isInstallAction: true,
+                showOpenReleasePage: true
+            )
+        }
+        return AboutUpdatePresentation(
+            statusText: "Update check failed: \(summary)",
+            actionTitle: "Check for Updates…",
+            isActionDisabled: false,
+            isInstallAction: false,
+            showOpenReleasePage: true
+        )
+    }
 }
 
 /// Production routing predicate for full-panel loading placeholder (#5.12).
@@ -3350,6 +3667,7 @@ struct WeekBars: View {
 
 struct ContentView: View {
     @EnvironmentObject var model: UsageModel
+    @EnvironmentObject var updater: AutoUpdater
     @Environment(\.colorScheme) private var colorScheme
     // t_c9ec490a: opens the About window scene declared in HermesUsageApp.
     @Environment(\.openWindow) private var openWindow
@@ -3357,6 +3675,7 @@ struct ContentView: View {
     @State private var clipboardCopied = false
     @State private var clipboardError: String?
     @State private var feedbackTimer: DispatchWorkItem?
+    @State private var manualUpdateCheckRequested = false
 
     // MARK: - Opaque appearance-specific palette (from AppPalette single source of truth)
     private var panelBackground: Color {
@@ -3391,6 +3710,9 @@ struct ContentView: View {
             // F1: .failed now renders its own full diagnostic in failedSection.
             if case .stale = model.loadState {
                 staleBanner(model.errorText ?? "Update failed")
+            }
+            if let banner = currentUpdateBannerPresentation {
+                updateBannerCard(banner)
             }
             Divider()
                 .padding(.horizontal, 14)
@@ -3542,6 +3864,215 @@ struct ContentView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
+        .padding(.bottom, 8)
+    }
+
+    private var currentUpdateBannerPresentation: UpdateBannerPresentation? {
+        let isFailureDismissed: Bool = {
+            if case .failed = updater.state {
+                return !updater.isUpdateBannerVisible
+            }
+            return false
+        }()
+        let versionDisplay = updater.currentVersion?.tagString ?? AppVersion.current.shortVersionDisplay
+        return updateBannerPresentation(
+            state: updater.state,
+            currentVersionDisplay: versionDisplay,
+            dismissedForSessionVersion: updater.dismissedForSessionVersion,
+            skippedVersion: updater.skippedVersion,
+            isFailureDismissed: isFailureDismissed,
+            showManualCheckFeedback: manualUpdateCheckRequested
+        )
+    }
+
+    @ViewBuilder
+    private func updateBannerCard(_ banner: UpdateBannerPresentation) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch banner.kind {
+            case .available:
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+                    Text(banner.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palettePrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
+                    if let detail = banner.detail {
+                        Text(detail)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(paletteSecondary)
+                            .lineLimit(1)
+                    }
+                }
+                HStack(spacing: 8) {
+                    if let primaryTitle = banner.primaryActionTitle {
+                        Button(primaryTitle) {
+                            manualUpdateCheckRequested = false
+                            updater.installAvailableUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(banner.isPrimaryActionDisabled || updater.isBusy)
+                    }
+                    if banner.showReleaseNotes {
+                        Button("Release Notes") {
+                            updater.openReleasePage(updater.availableRelease)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Open release notes on GitHub")
+                    }
+                    Spacer()
+                }
+                if banner.showLater || banner.showSkip {
+                    HStack(spacing: 12) {
+                        if banner.showLater {
+                            Button("Later") {
+                                manualUpdateCheckRequested = false
+                                updater.dismissForSession()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(paletteSecondary)
+                            .help("Dismiss update notice until next launch")
+                        }
+                        if banner.showSkip, let release = updater.availableRelease {
+                            Button("Skip") {
+                                manualUpdateCheckRequested = false
+                                updater.skipVersion(release.version)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(paletteSecondary)
+                            .help("Skip \(release.version.tagString) until a newer release is published")
+                        }
+                        Spacer()
+                    }
+                }
+
+            case .inProgress, .checking:
+                HStack(spacing: 8) {
+                    if banner.showProgress {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(banner.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palettePrimary)
+                        if let detail = banner.detail {
+                            Text(detail)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(paletteSecondary)
+                        }
+                    }
+                    Spacer()
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(banner.accessibilityLabel)
+
+            case .upToDate:
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(scopedCopySuccessText)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(banner.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palettePrimary)
+                        if let detail = banner.detail {
+                            Text(detail)
+                                .font(.caption2)
+                                .foregroundStyle(paletteSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if banner.showDismiss {
+                        Button("Dismiss") {
+                            manualUpdateCheckRequested = false
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
+                    }
+                }
+
+            case .failed:
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(scopedWarningText)
+                        .accessibilityHidden(true)
+                    Text(banner.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palettePrimary)
+                    Spacer()
+                }
+                if let detail = banner.detail {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    if let primaryTitle = banner.primaryActionTitle {
+                        Button(primaryTitle) {
+                            if case .failed(_, let release) = updater.state, release != nil {
+                                manualUpdateCheckRequested = false
+                                updater.installAvailableUpdate()
+                            } else {
+                                manualUpdateCheckRequested = true
+                                updater.checkNow(userInitiated: true)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(banner.isPrimaryActionDisabled || updater.isBusy)
+                    }
+                    if banner.showReleaseNotes {
+                        Button("Open Release Page") {
+                            if case .failed(_, let release) = updater.state {
+                                updater.openReleasePage(release)
+                            } else {
+                                updater.openReleasePage(nil)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Spacer(minLength: 4)
+                    if banner.showDismiss {
+                        Button("Dismiss") {
+                            manualUpdateCheckRequested = false
+                            updater.dismissForSession()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(banner.kind == .available
+                    ? Color.accentColor.opacity(0.08)
+                    : Color.secondary.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
+        )
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
         .padding(.bottom, 8)
     }
 
@@ -4700,6 +5231,16 @@ struct ContentView: View {
                     Button("About Hermes Usage") {
                         openWindow(id: "about")
                     }
+                    Button(updateMenuItemTitle(state: updater.state)) {
+                        if case .available = updater.state {
+                            manualUpdateCheckRequested = false
+                            updater.installAvailableUpdate()
+                        } else {
+                            manualUpdateCheckRequested = true
+                            updater.checkNow(userInitiated: true)
+                        }
+                    }
+                    .disabled(updater.isBusy)
                     Button("Copy usage summary") {
                         // Cancel any pending feedback timer
                         feedbackTimer?.cancel()
@@ -4749,7 +5290,7 @@ struct ContentView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("More (about, copy summary or quit)")
+                .help("More (about, updates, copy summary or quit)")
             }
         }
         .padding(14)
@@ -4774,7 +5315,12 @@ struct ContentView: View {
 
 extension ContentView {
     var startOnAppear: some View {
-        onAppear { model.startIfNeeded(); model.refreshIfStale() }
+        onAppear {
+            model.startIfNeeded()
+            model.refreshIfStale()
+            updater.start()
+            updater.checkIfDue()
+        }
     }
 }
 
