@@ -648,7 +648,7 @@ public final class URLSessionUpdateTransport: UpdateTransport, Sendable {
     public func fetchLatestRelease(userAgentVersion: String) async throws -> UpdateRelease? {
         let validatedEndpoint = try UpdateSecurity.validateDownloadURL(
             endpointURL,
-            requireRepoScopedPath: false
+            requireRepoScopedPath: true
         )
 
         var request = URLRequest(url: validatedEndpoint, timeoutInterval: metadataTimeout)
@@ -688,7 +688,7 @@ public final class URLSessionUpdateTransport: UpdateTransport, Sendable {
         userAgentVersion: String,
         destinationDirectory: URL
     ) async throws -> URL {
-        let validatedURL = try UpdateSecurity.validateDownloadURL(url, requireRepoScopedPath: false)
+        let validatedURL = try UpdateSecurity.validateDownloadURL(url, requireRepoScopedPath: true)
         let normalizedExpectedSHA256: String?
         if let expectedSHA256 {
             normalizedExpectedSHA256 = try UpdateSecurity.normalizeHex64(expectedSHA256)
@@ -743,6 +743,7 @@ private final class SafeMetadataSessionDelegate: NSObject, URLSessionDataDelegat
     private weak var activeTask: URLSessionDataTask?
     private var activeSession: URLSession?
     private var finished = false
+    private var cancelled = false
 
     init(maxBytes: Int) {
         self.maxBytes = maxBytes
@@ -752,6 +753,13 @@ private final class SafeMetadataSessionDelegate: NSObject, URLSessionDataDelegat
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 lock.lock()
+                if cancelled || Task.isCancelled {
+                    finished = true
+                    lock.unlock()
+                    session.invalidateAndCancel()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
                 self.continuation = cont
                 self.activeSession = session
                 let task = session.dataTask(with: request)
@@ -761,6 +769,7 @@ private final class SafeMetadataSessionDelegate: NSObject, URLSessionDataDelegat
             }
         } onCancel: {
             lock.lock()
+            cancelled = true
             let task = activeTask
             lock.unlock()
             task?.cancel()
@@ -790,7 +799,7 @@ private final class SafeMetadataSessionDelegate: NSObject, URLSessionDataDelegat
             return
         }
         do {
-            _ = try UpdateSecurity.validateDownloadURL(nextURL, requireRepoScopedPath: false)
+            _ = try UpdateSecurity.validateDownloadURL(nextURL, requireRepoScopedPath: true)
             completionHandler(request)
         } catch {
             fail(error, task: task)
@@ -841,6 +850,7 @@ private final class SafeMetadataSessionDelegate: NSObject, URLSessionDataDelegat
         let cont = continuation
         continuation = nil
         let customError = storedError
+        let wasCancelled = cancelled
         let response = httpResponse
         let data = buffer
         let sess = activeSession
@@ -851,6 +861,8 @@ private final class SafeMetadataSessionDelegate: NSObject, URLSessionDataDelegat
 
         if let customError {
             cont?.resume(throwing: customError)
+        } else if wasCancelled {
+            cont?.resume(throwing: CancellationError())
         } else if let error {
             cont?.resume(throwing: error)
         } else if let response {
@@ -888,6 +900,7 @@ private final class StreamingDownloadSessionDelegate: NSObject, URLSessionDataDe
     private weak var activeTask: URLSessionDataTask?
     private var activeSession: URLSession?
     private var finished = false
+    private var cancelled = false
 
     init(destinationURL: URL, maxBytes: Int64, expectedSHA256: String?) {
         self.destinationURL = destinationURL
@@ -899,6 +912,13 @@ private final class StreamingDownloadSessionDelegate: NSObject, URLSessionDataDe
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 lock.lock()
+                if cancelled || Task.isCancelled {
+                    finished = true
+                    lock.unlock()
+                    session.invalidateAndCancel()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
                 self.continuation = cont
                 self.activeSession = session
                 let task = session.dataTask(with: request)
@@ -908,6 +928,7 @@ private final class StreamingDownloadSessionDelegate: NSObject, URLSessionDataDe
             }
         } onCancel: {
             lock.lock()
+            cancelled = true
             let task = activeTask
             lock.unlock()
             task?.cancel()
@@ -937,7 +958,7 @@ private final class StreamingDownloadSessionDelegate: NSObject, URLSessionDataDe
             return
         }
         do {
-            _ = try UpdateSecurity.validateDownloadURL(nextURL, requireRepoScopedPath: false)
+            _ = try UpdateSecurity.validateDownloadURL(nextURL, requireRepoScopedPath: true)
             completionHandler(request)
         } catch {
             fail(error, task: task)
@@ -1033,8 +1054,10 @@ private final class StreamingDownloadSessionDelegate: NSObject, URLSessionDataDe
         let cont = continuation
         continuation = nil
         let customError = storedError
+        let wasCancelled = cancelled
         let handle = fileHandle
         fileHandle = nil
+        let totalBytes = bytesWritten
         let digest = hasher.finalize()
         let response = httpResponse
         let sess = activeSession
@@ -1049,6 +1072,11 @@ private final class StreamingDownloadSessionDelegate: NSObject, URLSessionDataDe
             cont?.resume(throwing: customError)
             return
         }
+        if wasCancelled {
+            try? FileManager.default.removeItem(at: destinationURL)
+            cont?.resume(throwing: CancellationError())
+            return
+        }
         if let error {
             try? FileManager.default.removeItem(at: destinationURL)
             cont?.resume(throwing: error)
@@ -1059,7 +1087,7 @@ private final class StreamingDownloadSessionDelegate: NSObject, URLSessionDataDe
             cont?.resume(throwing: AutoUpdaterError.invalidResponse("missing HTTP response"))
             return
         }
-        guard bytesWritten > 0 else {
+        guard totalBytes > 0 else {
             try? FileManager.default.removeItem(at: destinationURL)
             cont?.resume(throwing: AutoUpdaterError.invalidResponse("downloaded update archive is empty"))
             return
@@ -1554,7 +1582,7 @@ STAGING_ROOT="$4"
 
 cleanup() {
   if [ -n "$STAGING_ROOT" ] && [ -d "$STAGING_ROOT" ]; then
-    /bin/rm -rf "$STAGING_ROOT" >/dev/null 2>&1 || true
+    /bin/rm -rf -- "$STAGING_ROOT" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -1575,29 +1603,29 @@ while [ "$WAITED" -lt 75 ]; do
   WAITED=$((WAITED + 1))
 done
 
-PARENT_DIR="$(/usr/bin/dirname "$TARGET")"
-APP_NAME="$(/usr/bin/basename "$TARGET")"
+PARENT_DIR="$(/usr/bin/dirname -- "$TARGET")"
+APP_NAME="$(/usr/bin/basename -- "$TARGET")"
 BACKUP="${PARENT_DIR}/.${APP_NAME}.update-backup.$$"
 if [ -e "$BACKUP" ]; then
   BACKUP="${PARENT_DIR}/.${APP_NAME}.update-backup.$$.1"
 fi
 
 INSTALLED=0
-if /bin/mv "$TARGET" "$BACKUP" 2>/dev/null; then
+if /bin/mv -- "$TARGET" "$BACKUP" 2>/dev/null; then
   if /usr/bin/ditto "$STAGED" "$TARGET" 2>/dev/null; then
-    /bin/rm -rf "$BACKUP" 2>/dev/null || true
+    /bin/rm -rf -- "$BACKUP" 2>/dev/null || true
     INSTALLED=1
   else
-    /bin/rm -rf "$TARGET" 2>/dev/null || true
-    /bin/mv "$BACKUP" "$TARGET" 2>/dev/null || true
+    /bin/rm -rf -- "$TARGET" 2>/dev/null || true
+    /bin/mv -- "$BACKUP" "$TARGET" 2>/dev/null || true
     exit 4
   fi
 else
   FINDER_SRC="$STAGED"
-  STAGED_NAME="$(/usr/bin/basename "$STAGED")"
+  STAGED_NAME="$(/usr/bin/basename -- "$STAGED")"
   if [ "$APP_NAME" != "$STAGED_NAME" ]; then
     ALT_STAGED="${STAGING_ROOT}/${APP_NAME}"
-    if /bin/mv "$STAGED" "$ALT_STAGED" 2>/dev/null; then
+    if /bin/mv -- "$STAGED" "$ALT_STAGED" 2>/dev/null; then
       FINDER_SRC="$ALT_STAGED"
     fi
   fi
@@ -1618,7 +1646,7 @@ if [ "$INSTALLED" -ne 1 ]; then
   exit 6
 fi
 
-/usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+/usr/bin/xattr -dr com.apple.quarantine -- "$TARGET" 2>/dev/null || true
 /usr/bin/open "$TARGET" >/dev/null 2>&1 || true
 exit 0
 """#

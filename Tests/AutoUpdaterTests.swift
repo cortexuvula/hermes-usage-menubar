@@ -508,7 +508,7 @@ private func testGitHubParsingAndSecurity(workspace: TempWorkspace) async {
         }
     }
 
-    // URLSessionUpdateTransport rejects untrusted URL & malformed digest immediately offline
+    // URLSessionUpdateTransport rejects untrusted URL, cross-repo GitHub URL, and pre-cancelled Task offline
     let liveTransport = URLSessionUpdateTransport()
     do {
         _ = try await liveTransport.downloadAsset(
@@ -527,6 +527,72 @@ private func testGitHubParsingAndSecurity(workspace: TempWorkspace) async {
     } catch {
         expect(false, "unexpected error: \(error)")
     }
+
+    do {
+        _ = try await liveTransport.downloadAsset(
+            from: URL(string: "https://github.com/evil/other-repo/releases/download/v1.4.0/HermesUsage-notarized-stapled.zip")!,
+            expectedSHA256: nil,
+            userAgentVersion: "1.3.1",
+            destinationDirectory: workspace.root
+        )
+        expect(false, "URLSessionUpdateTransport should reject cross-repo github.com download URL")
+    } catch let err as AutoUpdaterError {
+        if case .untrustedURL = err {
+            expect(true, "URLSessionUpdateTransport blocks cross-repo github.com download URL")
+        } else {
+            expect(false, "expected untrustedURL, got \(err)")
+        }
+    } catch {
+        expect(false, "unexpected error: \(error)")
+    }
+
+    let crossRepoTransport = URLSessionUpdateTransport(
+        endpointURL: URL(string: "https://api.github.com/repos/evil/other-repo/releases/latest")!
+    )
+    do {
+        _ = try await crossRepoTransport.fetchLatestRelease(userAgentVersion: "1.3.1")
+        expect(false, "URLSessionUpdateTransport should reject cross-repo api.github.com endpoint")
+    } catch let err as AutoUpdaterError {
+        if case .untrustedURL = err {
+            expect(true, "URLSessionUpdateTransport blocks cross-repo api.github.com endpoint")
+        } else {
+            expect(false, "expected untrustedURL, got \(err)")
+        }
+    } catch {
+        expect(false, "unexpected error: \(error)")
+    }
+
+    // Pre-cancelled Task throws CancellationError immediately in both metadata & download delegates
+    let preCancelledMeta = Task<Bool, Never> {
+        withUnsafeCurrentTask { $0?.cancel() }
+        do {
+            _ = try await liveTransport.fetchLatestRelease(userAgentVersion: "1.3.1")
+            return false
+        } catch is CancellationError {
+            return true
+        } catch {
+            return false
+        }
+    }
+    expect(await preCancelledMeta.value, "pre-cancelled fetchLatestRelease resumes with CancellationError")
+
+    let preCancelledDownload = Task<Bool, Never> {
+        withUnsafeCurrentTask { $0?.cancel() }
+        do {
+            _ = try await liveTransport.downloadAsset(
+                from: URL(string: "https://github.com/cortexuvula/hermes-usage-menubar/releases/download/v1.4.0/HermesUsage-notarized-stapled.zip")!,
+                expectedSHA256: nil,
+                userAgentVersion: "1.3.1",
+                destinationDirectory: workspace.root
+            )
+            return false
+        } catch is CancellationError {
+            return true
+        } catch {
+            return false
+        }
+    }
+    expect(await preCancelledDownload.value, "pre-cancelled downloadAsset resumes with CancellationError")
 
     // File SHA-256 verification (match + mismatch)
     let sampleFile = workspace.root.appendingPathComponent("payload.bin")
@@ -1114,12 +1180,14 @@ private func testInstallerPreflightAndHelperArgs(workspace: TempWorkspace) {
     expect(!script.contains("4242"), "static script never interpolates PID")
     expect(script.contains("PID=\"$1\"") && script.contains("TARGET=\"$2\"") && script.contains("STAGED=\"$3\"") && script.contains("STAGING_ROOT=\"$4\""),
            "script binds strictly from positional $1..$4")
-    expect(script.contains("/bin/mv \"$TARGET\" \"$BACKUP\"") && script.contains("/usr/bin/ditto \"$STAGED\" \"$TARGET\""),
-           "script performs atomic backup + ditto swap")
-    expect(script.contains("/bin/mv \"$BACKUP\" \"$TARGET\""), "script rolls back backup if ditto fails")
+    expect(script.contains("/bin/mv -- \"$TARGET\" \"$BACKUP\"") && script.contains("/usr/bin/ditto \"$STAGED\" \"$TARGET\""),
+           "script performs atomic backup + ditto swap with -- terminator")
+    expect(script.contains("/bin/mv -- \"$BACKUP\" \"$TARGET\""), "script rolls back backup if ditto fails")
+    expect(script.contains("/bin/rm -rf -- \"$STAGING_ROOT\"") && script.contains("/usr/bin/dirname -- \"$TARGET\"") && script.contains("/usr/bin/basename -- \"$TARGET\""),
+           "script uses -- terminators for rm, dirname, and basename")
     expect(script.contains("on run argv") && script.contains("item 1 of argv") && script.contains("item 2 of argv"),
            "Finder osascript fallback passes paths strictly via argv with zero interpolation")
-    expect(script.contains("/usr/bin/xattr -dr com.apple.quarantine \"$TARGET\""), "script clears quarantine xattr")
+    expect(script.contains("/usr/bin/xattr -dr com.apple.quarantine -- \"$TARGET\""), "script clears quarantine xattr with -- terminator")
     expect(script.contains("/usr/bin/open \"$TARGET\""), "script relaunches updated app")
     expect(script.contains("trap cleanup EXIT"), "script cleans up staging root on exit")
 
