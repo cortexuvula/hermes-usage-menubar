@@ -81,15 +81,27 @@ MAX_DAY_GROUPS = 20000
 MAX_USAGE_ROWS = 20000               # session_model_usage rows scanned per store
 MAX_SESSION_IDS = 20000              # session ids held for prompt/message attribution
 MAX_MODELS = 64                      # distinct models/providers kept
+MAX_TASKS = 32                       # distinct task buckets kept
+MAX_TRACKED_BUCKETS = 4096           # DoS cap before deterministic top-N folding
+MAX_WARNINGS = 32                    # max typed warning codes emitted in details.warnings
 MAX_MODEL_NAME_LEN = 128             # model label characters kept
 MAX_TOKEN_VALUE = 2**53              # per-row counter ceiling (exact in float64/JSON)
 MAX_AGGREGATE_VALUE = (1 << 63) - 1  # shared aggregate ceiling (Swift 64-bit Int.max)
 SHARE_SCALE = 1_000_000              # bounded fixed-point precision (10^-6 token) for daily shares
+FUTURE_SKEW_TOLERANCE_SECONDS = 300.0  # clamp slight positive clock skew (<= 5 min) to anchor_now
 MAX_ACTIVE_DATES = 365               # dates kept in activeDates
 MAX_RECORD_BYTES = 262144            # 256 KiB serialized payload ceiling
 SQLITE_OP_BUDGET = 5_000_000         # SQLite VM ops per connection before abort
 SQLITE_BUSY_TIMEOUT_MS = 2000        # don't wedge the shell on a locked live store
 MAX_STDERR_BYTES = 8192              # max UTF-8 bytes a single run may send to stderr
+
+TOKEN_COMPONENT_KEYS = (
+    "inputTokens",
+    "outputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+)
+CORE_TOKEN_KEYS = ("inputTokens", "outputTokens")
 
 
 class CappedStderr(io.TextIOBase):
@@ -157,6 +169,7 @@ def store_paths(acc: Accumulator | None = None) -> list[Path]:
                     if i >= MAX_PROFILE_ENTRIES:
                         if acc is not None:
                             acc.truncated = True
+                            acc.add_warning("store_unreadable")
                         break
                     try:
                         if entry.is_dir(follow_symlinks=False):
@@ -164,11 +177,13 @@ def store_paths(acc: Accumulator | None = None) -> list[Path]:
                     except OSError:
                         if acc is not None:
                             acc.truncated = True
+                            acc.add_warning("store_unreadable")
             for _, entry_path in sorted(inspected, key=lambda item: item[0]):
                 candidates.append(Path(entry_path) / "state.db")
         except OSError:
             if acc is not None:
                 acc.truncated = True
+                acc.add_warning("store_unreadable")
 
     found: list[Path] = []
     seen_inodes: set[tuple[int, int]] = set()
@@ -185,6 +200,7 @@ def store_paths(acc: Accumulator | None = None) -> list[Path]:
         if len(found) >= MAX_STORES:
             if acc is not None:
                 acc.truncated = True
+                acc.add_warning("store_unreadable")
             break
         seen_inodes.add(inode_key)
         found.append(Path(os.path.realpath(path)))
@@ -213,16 +229,20 @@ def connect(path: Path) -> sqlite3.Connection:
             timeout=5,
             isolation_level=None,
         )
-    conn.execute("PRAGMA query_only = ON")
-    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
-    ops = {"n": 0}
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+        ops = {"n": 0}
 
-    def _budget() -> int:
-        ops["n"] += 10000
-        return 1 if ops["n"] > SQLITE_OP_BUDGET else 0
+        def _budget() -> int:
+            ops["n"] += 10000
+            return 1 if ops["n"] > SQLITE_OP_BUDGET else 0
 
-    conn.set_progress_handler(_budget, 10000)
-    conn.row_factory = sqlite3.Row
+        conn.set_progress_handler(_budget, 10000)
+        conn.row_factory = sqlite3.Row
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
@@ -252,7 +272,7 @@ def parse_iso_day(value: Any) -> dt.date | None:
 
 
 def is_valid_calendar_day(day: dt.date, max_valid_day: dt.date) -> bool:
-    """Consistent with clean_epoch: reject pre-1970 and beyond-now+24h future dates."""
+    """Consistent with clean_epoch: reject pre-1970 and future calendar dates beyond max_valid_day."""
     return MIN_VALID_DAY <= day <= max_valid_day
 
 
@@ -274,18 +294,92 @@ def empty_bucket() -> dict[str, int | None]:
     }
 
 
-def clamp_token(value: Any) -> int:
-    try:
-        number = int(value or 0)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return max(0, min(number, MAX_TOKEN_VALUE))
+def _record_sqlite_error(
+    acc: Accumulator | None, error: sqlite3.Error, context: str
+) -> None:
+    """Log an internal SQLite failure cleanly and record the typed warning code."""
+    code = "sqlite_budget_exceeded" if "interrupted" in str(error).lower() else "sqlite_error"
+    if acc is not None:
+        acc.truncated = True
+        acc.add_warning(code)
+    print(f"hermes-usage: {context}: {error}", file=sys.stderr)
 
 
-def optional_token(row: sqlite3.Row, col: str, present_cols: set[str]) -> int | None:
+def clamp_token(value: Any, acc: Accumulator | None = None) -> int | None:
+    """Validate a single-row non-negative integer counter up to MAX_TOKEN_VALUE (2^53).
+
+    Rejects booleans, negatives, NaN/Inf, fractional floats, and malformed strings as
+    None (unobserved) with truncated + 'corrupt_counter'. Rejects values > MAX_TOKEN_VALUE
+    as None with truncated + saturated + 'counter_saturated'.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        if acc is not None:
+            acc.truncated = True
+            acc.add_warning("corrupt_counter")
+        return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or value < 0 or not value.is_integer():
+            if acc is not None:
+                acc.truncated = True
+                acc.add_warning("corrupt_counter")
+            return None
+        number = int(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s or len(s) > 64 or "_" in s:
+            if acc is not None:
+                acc.truncated = True
+                acc.add_warning("corrupt_counter")
+            return None
+        try:
+            number = int(s, 10)
+        except ValueError:
+            try:
+                f = float(s)
+            except ValueError:
+                if acc is not None:
+                    acc.truncated = True
+                    acc.add_warning("corrupt_counter")
+                return None
+            if not math.isfinite(f) or f < 0 or not f.is_integer():
+                if acc is not None:
+                    acc.truncated = True
+                    acc.add_warning("corrupt_counter")
+                return None
+            number = int(f)
+    else:
+        if acc is not None:
+            acc.truncated = True
+            acc.add_warning("corrupt_counter")
+        return None
+
+    if number < 0:
+        if acc is not None:
+            acc.truncated = True
+            acc.add_warning("corrupt_counter")
+        return None
+    if number > MAX_TOKEN_VALUE:
+        if acc is not None:
+            acc.truncated = True
+            acc.saturated = True
+            acc.add_warning("counter_saturated")
+        return None
+    return number
+
+
+def optional_token(
+    row: sqlite3.Row,
+    col: str,
+    present_cols: set[str],
+    acc: Accumulator | None = None,
+) -> int | None:
     if col not in present_cols or row[col] is None:
         return None
-    return clamp_token(row[col])
+    return clamp_token(row[col], acc)
 
 
 def bound_aggregate(value: int | None, acc: Accumulator) -> int | None:
@@ -295,6 +389,7 @@ def bound_aggregate(value: int | None, acc: Accumulator) -> int | None:
     if value < 0 or value > MAX_AGGREGATE_VALUE:
         acc.truncated = True
         acc.saturated = True
+        acc.add_warning("counter_saturated")
         return None
     return value
 
@@ -317,30 +412,92 @@ def clean_provider(value: Any) -> str:
 
 
 def clean_epoch(value: Any, now_epoch: float | None = None) -> float | None:
-    """Seconds-since-epoch or None. Accepts seconds or millis; rejects NaN, negatives, far-future."""
+    """Seconds-since-epoch or None. Accepts seconds or millis; rejects booleans, NaN,
+    negatives, and timestamps more than FUTURE_SKEW_TOLERANCE_SECONDS (5 min) in the
+    future. Slight positive skew in (now, now + 300s] clamps to anchor now."""
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    if number != number or number < 0:
+    if not math.isfinite(number) or number < 0:
         return None
     if number > 4102444800000:  # past year 2100 even in millis: garbage
         return None
     if number > 4102444800:  # past 2100-01-01 in seconds: must be millis
         number /= 1000.0
     reference = now_epoch if now_epoch is not None else dt.datetime.now().timestamp()
-    if number > reference + 86400:
+    if number > reference + FUTURE_SKEW_TOLERANCE_SECONDS:
         return None
+    if number > reference:
+        return reference
     return number
 
 
-def finite_cost(value: Any) -> float | None:
-    if type(value) not in (int, float):
+def finite_cost(value: Any, acc: Accumulator | None = None) -> float | None:
+    """Validate a finite non-negative USD cost (int, float, or numeric TEXT) <= 1e12."""
+    if value is None:
         return None
-    try:
-        return float(value) if math.isfinite(value) and 0 <= value <= 1e12 else None
-    except OverflowError:
+    if isinstance(value, bool):
+        if acc is not None:
+            acc.truncated = True
+            acc.add_warning("corrupt_counter")
         return None
+    if isinstance(value, (int, float)):
+        try:
+            num = float(value)
+        except OverflowError:
+            if acc is not None:
+                acc.truncated = True
+                acc.saturated = True
+                acc.add_warning("counter_saturated")
+            return None
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s or len(s) > 64 or "_" in s:
+            if acc is not None:
+                acc.truncated = True
+                acc.add_warning("corrupt_counter")
+            return None
+        try:
+            num = float(s)
+        except ValueError:
+            if acc is not None:
+                acc.truncated = True
+                acc.add_warning("corrupt_counter")
+            return None
+    else:
+        if acc is not None:
+            acc.truncated = True
+            acc.add_warning("corrupt_counter")
+        return None
+
+    if not math.isfinite(num) or num < 0:
+        if acc is not None:
+            acc.truncated = True
+            acc.add_warning("corrupt_counter")
+        return None
+    if num > 1e12:
+        if acc is not None:
+            acc.truncated = True
+            acc.saturated = True
+            acc.add_warning("counter_saturated")
+        return None
+    return num
+
+
+def _add_bounded_cost(
+    current: float | None, delta: float, acc: Accumulator | None = None
+) -> float:
+    total = (current or 0.0) + delta
+    if not math.isfinite(total) or total > 1e12:
+        if acc is not None:
+            acc.truncated = True
+            acc.saturated = True
+            acc.add_warning("counter_saturated")
+        return 1e12
+    return total
 
 
 def new_detail_bucket() -> dict[str, Any]:
@@ -366,36 +523,122 @@ def add_detail(
     row_has_missing_component: bool,
     has_reasoning_col: bool,
     has_cache_read_col: bool,
+    *,
+    acc: Accumulator | None = None,
+    parsed_calls: int | None = None,
+    calls_parsed: bool = False,
+    parsed_reasoning: int | None = None,
+    reasoning_parsed: bool = False,
+    parsed_cache_read: int | None = None,
+    cache_read_parsed: bool = False,
+    parsed_est_cost: float | None = None,
+    parsed_act_cost: float | None = None,
+    costs_parsed: bool = False,
 ) -> None:
     bucket["rows"] += 1
-    calls = row["api_call_count"]
-    if type(calls) is int and calls >= 0:
-        bucket["calls"] = (bucket["calls"] or 0) + min(calls, MAX_TOKEN_VALUE)
+    if calls_parsed:
+        calls = parsed_calls
+    else:
+        raw_calls = row["api_call_count"]
+        calls = None if raw_calls is None else clamp_token(raw_calls, acc)
+    if calls is not None:
+        bucket["calls"] = (bucket["calls"] or 0) + calls
     else:
         bucket["unknownCallRows"] += 1
     if row_has_tokens:
         bucket["tokens"] = (bucket["tokens"] or 0) + total
     if row_has_missing_component:
         bucket["partialTokens"] = True
-    if has_reasoning_col and row["reasoning_tokens"] is not None:
-        bucket["reasoning"] = (bucket["reasoning"] or 0) + clamp_token(row["reasoning_tokens"])
-    if has_cache_read_col and row["cache_read_tokens"] is not None:
-        bucket["cacheRead"] = (bucket["cacheRead"] or 0) + clamp_token(row["cache_read_tokens"])
+
+    if has_reasoning_col:
+        r_val = (
+            parsed_reasoning
+            if reasoning_parsed
+            else (None if row["reasoning_tokens"] is None else clamp_token(row["reasoning_tokens"], acc))
+        )
+        if r_val is not None:
+            bucket["reasoning"] = (bucket["reasoning"] or 0) + r_val
+    if has_cache_read_col:
+        c_val = (
+            parsed_cache_read
+            if cache_read_parsed
+            else (None if row["cache_read_tokens"] is None else clamp_token(row["cache_read_tokens"], acc))
+        )
+        if c_val is not None:
+            bucket["cacheRead"] = (bucket["cacheRead"] or 0) + c_val
+
     # Hermes UPSERT sums these independently; status only describes latest update.
-    for key, column in (("estimatedUsd", "estimated_cost_usd"), ("actualUsd", "actual_cost_usd")):
-        value = finite_cost(row[column])
-        if value is not None and (
-            value > 0 or row["cost_status"] == ("estimated" if key == "estimatedUsd" else "actual")
-        ):
-            bucket[key] = min(1e12, (bucket[key] or 0.0) + value)
+    if costs_parsed:
+        est_value = parsed_est_cost
+        act_value = parsed_act_cost
+    else:
+        est_value = finite_cost(row["estimated_cost_usd"], acc)
+        act_value = finite_cost(row["actual_cost_usd"], acc)
+
     status = row["cost_status"]
-    bucket["latestStatusRows"][
-        status if status in ("estimated", "actual", "included") else "unknown"
-    ] += 1
+    if est_value is not None and (est_value > 0 or status == "estimated"):
+        bucket["estimatedUsd"] = _add_bounded_cost(bucket["estimatedUsd"], est_value, acc)
+    if act_value is not None and (act_value > 0 or status == "actual"):
+        bucket["actualUsd"] = _add_bounded_cost(bucket["actualUsd"], act_value, acc)
+
+    # Only classify a row under "estimated"/"actual" when its corresponding USD value is finite;
+    # missing/corrupt USD rows fall into "unknown" so downstream unknown-cost gates fire accurately.
+    if status == "estimated":
+        status_key = "estimated" if est_value is not None else "unknown"
+    elif status == "actual":
+        status_key = "actual" if act_value is not None else "unknown"
+    elif status == "included":
+        status_key = "included"
+    else:
+        status_key = "unknown"
+    bucket["latestStatusRows"][status_key] += 1
+
+
+def _merge_detail_bucket(
+    dst: dict[str, Any], src: dict[str, Any], acc: Accumulator | None = None
+) -> None:
+    dst_had_missing_only = dst["rows"] > 0 and dst["tokens"] is None
+    src_had_missing_only = src["rows"] > 0 and src["tokens"] is None
+    dst["rows"] += src["rows"]
+    dst["unknownCallRows"] += src["unknownCallRows"]
+    for key in ("calls", "reasoning", "cacheRead"):
+        if src[key] is not None:
+            dst[key] = (dst[key] or 0) + src[key]
+    if src["tokens"] is not None:
+        if src["rows"] > 0 or dst["rows"] == 0:
+            dst["tokens"] = (dst["tokens"] or 0) + src["tokens"]
+    if (
+        src["partialTokens"]
+        or (dst_had_missing_only and src["tokens"] is not None and src["rows"] > 0)
+        or (src_had_missing_only and dst["tokens"] is not None)
+    ):
+        dst["partialTokens"] = True
+    for key in ("estimatedUsd", "actualUsd"):
+        if src[key] is not None:
+            dst[key] = _add_bounded_cost(dst[key], src[key], acc)
+    for k in ("estimated", "actual", "included", "unknown"):
+        dst["latestStatusRows"][k] += src["latestStatusRows"][k]
+
+
+def _merge_model_bucket(
+    dst_bucket: dict[str, int | None],
+    dst_missing: set[str],
+    src_bucket: dict[str, int | None],
+    src_missing: set[str],
+) -> None:
+    for key in TOKEN_COMPONENT_KEYS:
+        val = src_bucket.get(key)
+        if val is None:
+            dst_missing.add(key)
+        else:
+            dst_bucket[key] = (dst_bucket[key] or 0) + val
+            if key in src_missing:
+                dst_missing.add(key)
 
 
 def finalize_detail_bucket(bucket: dict[str, Any], acc: Accumulator) -> dict[str, Any]:
     out = dict(bucket)
+    out["latestStatusRows"] = dict(bucket["latestStatusRows"])
     is_partial_tokens = bool(out.pop("partialTokens", False))
     for key in ("calls", "tokens", "reasoning", "cacheRead"):
         out[key] = bound_aggregate(out[key], acc)
@@ -413,11 +656,25 @@ def add_task_group(
     row_has_missing_component: bool,
     has_reasoning_col: bool,
     has_cache_read_col: bool,
-    cap: int = 32,
+    cap: int = MAX_TRACKED_BUCKETS,
+    *,
+    acc: Accumulator | None = None,
+    parsed_calls: int | None = None,
+    calls_parsed: bool = False,
+    parsed_reasoning: int | None = None,
+    reasoning_parsed: bool = False,
+    parsed_cache_read: int | None = None,
+    cache_read_parsed: bool = False,
+    parsed_est_cost: float | None = None,
+    parsed_act_cost: float | None = None,
+    costs_parsed: bool = False,
 ) -> None:
     key = clean_model_name(name)[:64].strip() or "unknown"
-    if key not in groups and len(groups) >= cap - 1:
+    if key not in groups and len(groups) >= cap:
         key = "other"
+        if acc is not None:
+            acc.truncated = True
+            acc.add_warning("task_buckets_folded")
     add_detail(
         groups.setdefault(key, new_detail_bucket()),
         row,
@@ -426,6 +683,16 @@ def add_task_group(
         row_has_missing_component=row_has_missing_component,
         has_reasoning_col=has_reasoning_col,
         has_cache_read_col=has_cache_read_col,
+        acc=acc,
+        parsed_calls=parsed_calls,
+        calls_parsed=calls_parsed,
+        parsed_reasoning=parsed_reasoning,
+        reasoning_parsed=reasoning_parsed,
+        parsed_cache_read=parsed_cache_read,
+        cache_read_parsed=cache_read_parsed,
+        parsed_est_cost=parsed_est_cost,
+        parsed_act_cost=parsed_act_cost,
+        costs_parsed=costs_parsed,
     )
 
 
@@ -526,7 +793,6 @@ class Accumulator:
         self.provider_has_tokens: set[str] = set()
         self.provider_missing_tokens: set[str] = set()
         self.provider_sub_tokens: dict[str, int] = {}
-        self.provider_cost: dict[str, float] = {}
         self.session_days: set[dt.date] = set()
         self.total_sessions = 0
         self.total_prompts = 0
@@ -541,15 +807,22 @@ class Accumulator:
         self.provider_details: dict[str, dict[str, Any]] = {}
         self.truncated = False
         self.saturated = False
+        self.warnings: set[str] = set()
         self.has_sessions_section = False
         self.has_messages_section = False
         self.has_usage_section = False
         self.has_observed_tokens = False
         self.has_today_sessions = False
 
+    def add_warning(self, code: str) -> None:
+        if len(self.warnings) < MAX_WARNINGS or code in self.warnings:
+            self.warnings.add(code)
+
     def add_tokens(self, model: str, bucket: dict[str, int | None]) -> None:
-        if model not in self.tokens_by_model and len(self.tokens_by_model) >= MAX_MODELS - 1:
+        if model not in self.tokens_by_model and len(self.tokens_by_model) >= MAX_TRACKED_BUCKETS:
             model = "other"
+            self.truncated = True
+            self.add_warning("model_buckets_folded")
         target = self.tokens_by_model.setdefault(model, empty_bucket())
         missing = self.model_missing_components.setdefault(model, set())
         for key, value in bucket.items():
@@ -559,11 +832,13 @@ class Accumulator:
                 target[key] = (target[key] or 0) + value
 
     def resolve_provider_key(self, raw_provider: Any) -> str:
-        """Derive the canonical provider key and overflow bucket ONCE for both
-        providerUsage and details.providers."""
+        """Derive the canonical provider key ONCE for both providerUsage and
+        details.providers; deterministic top-N folding happens in build_record()."""
         provider = clean_provider(raw_provider)
-        if provider not in self.provider_tokens and len(self.provider_tokens) >= MAX_MODELS - 1:
+        if provider not in self.provider_tokens and len(self.provider_tokens) >= MAX_TRACKED_BUCKETS:
             provider = "other"
+            self.truncated = True
+            self.add_warning("provider_buckets_folded")
         return provider
 
     def add_active_interval(self, first: dt.date, last: dt.date) -> None:
@@ -612,12 +887,116 @@ class Accumulator:
             self.today_tokens_by_model_floor[model] = self.today_tokens_by_model_floor.get(model, 0) + fl
             self.today_total_tokens_floor_scaled += fl
 
+    def merge(self, other: Accumulator) -> None:
+        """Atomically merge a staged per-store Accumulator into this shared Accumulator."""
+        for day, val in other.tokens_by_day.items():
+            self.tokens_by_day[day] = self.tokens_by_day.get(day, 0) + val
+        for day, val in other.tokens_by_day_floor.items():
+            self.tokens_by_day_floor[day] = self.tokens_by_day_floor.get(day, 0) + val
+        self.days_with_observed_tokens |= other.days_with_observed_tokens
+        self.days_with_missing_tokens |= other.days_with_missing_tokens
+        for first, last in other.active_intervals:
+            self.add_active_interval(first, last)
 
-def fold_scaled_today_models(shares: dict[str, int], cap: int = MAX_MODELS) -> dict[str, int]:
+        for model, bucket in other.tokens_by_model.items():
+            target_model = model
+            if target_model not in self.tokens_by_model and len(self.tokens_by_model) >= MAX_TRACKED_BUCKETS:
+                target_model = "other"
+                self.truncated = True
+                self.add_warning("model_buckets_folded")
+            dst_bucket = self.tokens_by_model.setdefault(target_model, empty_bucket())
+            dst_missing = self.model_missing_components.setdefault(target_model, set())
+            _merge_model_bucket(
+                dst_bucket,
+                dst_missing,
+                bucket,
+                other.model_missing_components.get(model, set()),
+            )
+
+        for model, val in other.today_tokens_by_model.items():
+            self.today_tokens_by_model[model] = self.today_tokens_by_model.get(model, 0) + val
+        for model, val in other.today_tokens_by_model_floor.items():
+            self.today_tokens_by_model_floor[model] = self.today_tokens_by_model_floor.get(model, 0) + val
+        self.today_total_tokens_scaled += other.today_total_tokens_scaled
+        self.today_total_tokens_floor_scaled += other.today_total_tokens_floor_scaled
+
+        for provider, p_tokens in other.provider_tokens.items():
+            target_provider = self.resolve_provider_key(provider)
+            existed = target_provider in self.provider_tokens
+            target_had_tokens = target_provider in self.provider_has_tokens
+            src_has_tokens = provider in other.provider_has_tokens
+            if existed and (target_had_tokens != src_has_tokens):
+                self.provider_missing_tokens.add(target_provider)
+            if src_has_tokens:
+                self.provider_has_tokens.add(target_provider)
+                self.provider_tokens[target_provider] = self.provider_tokens.get(target_provider, 0) + p_tokens
+            else:
+                self.provider_tokens.setdefault(target_provider, 0)
+            if provider in other.provider_missing_tokens:
+                self.provider_missing_tokens.add(target_provider)
+            sub = other.provider_sub_tokens.get(provider, 0)
+            if sub:
+                self.provider_sub_tokens[target_provider] = self.provider_sub_tokens.get(target_provider, 0) + sub
+            if provider in other.provider_details:
+                _merge_detail_bucket(
+                    self.provider_details.setdefault(target_provider, new_detail_bucket()),
+                    other.provider_details[provider],
+                    self,
+                )
+
+        if other.session_days:
+            self.session_days |= other.session_days
+            if len(self.session_days) > 730:
+                self.session_days = set(sorted(self.session_days, reverse=True)[:730])
+                self.truncated = True
+                self.add_warning("session_days_capped")
+
+        self.total_sessions += other.total_sessions
+        self.total_prompts += other.total_prompts
+        self.today_sessions += other.today_sessions
+        self.today_prompts += other.today_prompts
+        self.usage_rows += other.usage_rows
+        self.days_scanned += other.days_scanned
+
+        if other.has_usage_section:
+            _merge_detail_bucket(self.details, other.details, self)
+            if other.details["rows"] == 0 and other.details["tokens"] == 0:
+                if self.details["rows"] == 0 and self.details["tokens"] is None:
+                    self.details["tokens"] = 0
+
+        for task, t_bucket in other.task_details.items():
+            target_task = task
+            if target_task not in self.task_details and len(self.task_details) >= MAX_TRACKED_BUCKETS:
+                target_task = "other"
+                self.truncated = True
+                self.add_warning("task_buckets_folded")
+            _merge_detail_bucket(
+                self.task_details.setdefault(target_task, new_detail_bucket()),
+                t_bucket,
+                self,
+            )
+
+        self.truncated = self.truncated or other.truncated
+        self.saturated = self.saturated or other.saturated
+        for code in other.warnings:
+            self.add_warning(code)
+        self.has_sessions_section = self.has_sessions_section or other.has_sessions_section
+        self.has_messages_section = self.has_messages_section or other.has_messages_section
+        self.has_usage_section = self.has_usage_section or other.has_usage_section
+        self.has_observed_tokens = self.has_observed_tokens or other.has_observed_tokens
+        self.has_today_sessions = self.has_today_sessions or other.has_today_sessions
+
+
+def fold_scaled_today_models(
+    shares: dict[str, int], cap: int = MAX_MODELS, acc: Accumulator | None = None
+) -> dict[str, int]:
     """Deterministically rank models by (-share, name) before folding overflow
     into 'other' so output never depends on hash seed or scan order (R4 #2)."""
     if len(shares) <= cap:
         return dict(shares)
+    if acc is not None:
+        acc.truncated = True
+        acc.add_warning("model_buckets_folded")
     non_other = [
         (k, v)
         for k, v in sorted(shares.items(), key=lambda item: (-item[1], item[0]))
@@ -632,16 +1011,174 @@ def fold_scaled_today_models(shares: dict[str, int], cap: int = MAX_MODELS) -> d
     return folded
 
 
+def fold_model_buckets(
+    models: dict[str, dict[str, int | None]],
+    missing_map: dict[str, set[str]],
+    cap: int = MAX_MODELS,
+    acc: Accumulator | None = None,
+) -> tuple[dict[str, dict[str, int | None]], dict[str, set[str]]]:
+    """Deterministically rank models by (-total_tokens, name) and fold overflow
+    into 'other', preserving exact token sums and missing-component metadata."""
+    if len(models) <= cap:
+        return (
+            {k: dict(v) for k, v in models.items()},
+            {k: set(missing_map.get(k, set())) for k in models},
+        )
+    if acc is not None:
+        acc.truncated = True
+        acc.add_warning("model_buckets_folded")
+    non_other = [
+        (k, v)
+        for k, v in sorted(models.items(), key=_model_bucket_sort_key)
+        if k != "other"
+    ]
+    keep_limit = max(0, cap - 1)
+    kept = non_other[:keep_limit]
+    overflow = non_other[keep_limit:]
+
+    out_models = {k: dict(v) for k, v in kept}
+    out_missing = {k: set(missing_map.get(k, set())) for k, _ in kept}
+
+    other_bucket = empty_bucket()
+    other_missing: set[str] = set()
+    if "other" in models:
+        _merge_model_bucket(
+            other_bucket, other_missing, models["other"], missing_map.get("other", set())
+        )
+    for k, v in overflow:
+        _merge_model_bucket(other_bucket, other_missing, v, missing_map.get(k, set()))
+    out_models["other"] = other_bucket
+    out_missing["other"] = other_missing
+    return out_models, out_missing
+
+
+def fold_provider_buckets(
+    acc: Accumulator, cap: int = MAX_MODELS
+) -> tuple[
+    dict[str, int],
+    set[str],
+    set[str],
+    dict[str, int],
+    dict[str, dict[str, Any]],
+]:
+    """Deterministically rank providers by (-tokens, name) and fold overflow into
+    'other' across BOTH providerUsage and details.providers in lockstep."""
+    if len(acc.provider_tokens) <= cap:
+        return (
+            dict(acc.provider_tokens),
+            set(acc.provider_has_tokens),
+            set(acc.provider_missing_tokens),
+            dict(acc.provider_sub_tokens),
+            {k: dict(v, latestStatusRows=dict(v["latestStatusRows"])) for k, v in acc.provider_details.items()},
+        )
+    acc.truncated = True
+    acc.add_warning("provider_buckets_folded")
+    ranked_non_other = [
+        p
+        for p, _ in sorted(acc.provider_tokens.items(), key=lambda item: (-item[1], item[0]))
+        if p != "other"
+    ]
+    keep_limit = max(0, cap - 1)
+    kept = ranked_non_other[:keep_limit]
+    overflow = ranked_non_other[keep_limit:]
+
+    out_tokens: dict[str, int] = {}
+    out_has: set[str] = set()
+    out_missing: set[str] = set()
+    out_sub: dict[str, int] = {}
+    out_details: dict[str, dict[str, Any]] = {}
+
+    for p in kept:
+        out_tokens[p] = acc.provider_tokens[p]
+        if p in acc.provider_has_tokens:
+            out_has.add(p)
+        if p in acc.provider_missing_tokens:
+            out_missing.add(p)
+        if p in acc.provider_sub_tokens:
+            out_sub[p] = acc.provider_sub_tokens[p]
+        if p in acc.provider_details:
+            d = acc.provider_details[p]
+            out_details[p] = dict(d, latestStatusRows=dict(d["latestStatusRows"]))
+
+    fold_sources = (["other"] if "other" in acc.provider_tokens else []) + overflow
+    other_tokens = 0
+    other_sub = 0
+    other_has_any = False
+    other_missing_any = False
+    other_unobserved_any = False
+    other_detail = new_detail_bucket()
+    for p in fold_sources:
+        if p in acc.provider_has_tokens:
+            other_has_any = True
+            other_tokens += acc.provider_tokens.get(p, 0)
+        else:
+            other_unobserved_any = True
+        if p in acc.provider_missing_tokens:
+            other_missing_any = True
+        other_sub += acc.provider_sub_tokens.get(p, 0)
+        if p in acc.provider_details:
+            _merge_detail_bucket(other_detail, acc.provider_details[p], acc)
+
+    out_tokens["other"] = other_tokens
+    if other_has_any:
+        out_has.add("other")
+    if other_missing_any or (other_has_any and other_unobserved_any):
+        out_missing.add("other")
+    if other_sub:
+        out_sub["other"] = other_sub
+    out_details["other"] = other_detail
+    return out_tokens, out_has, out_missing, out_sub, out_details
+
+
+def fold_task_buckets(
+    task_details: dict[str, dict[str, Any]],
+    cap: int = MAX_TASKS,
+    acc: Accumulator | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Deterministically rank tasks by (-tokens, -rows, name) and fold overflow into 'other'."""
+    if len(task_details) <= cap:
+        return {
+            k: dict(v, latestStatusRows=dict(v["latestStatusRows"]))
+            for k, v in task_details.items()
+        }
+    if acc is not None:
+        acc.truncated = True
+        acc.add_warning("task_buckets_folded")
+    ranked_non_other = [
+        (k, v)
+        for k, v in sorted(
+            task_details.items(),
+            key=lambda item: (-(item[1]["tokens"] or 0), -item[1]["rows"], item[0]),
+        )
+        if k != "other"
+    ]
+    keep_limit = max(0, cap - 1)
+    kept = ranked_non_other[:keep_limit]
+    overflow = ranked_non_other[keep_limit:]
+
+    out = {
+        k: dict(v, latestStatusRows=dict(v["latestStatusRows"]))
+        for k, v in kept
+    }
+    other_bucket = new_detail_bucket()
+    if "other" in task_details:
+        _merge_detail_bucket(other_bucket, task_details["other"], acc)
+    for _, v in overflow:
+        _merge_detail_bucket(other_bucket, v, acc)
+    out["other"] = other_bucket
+    return out
+
+
 def _sql_valid_day(value: Any, now_epoch: float) -> str | None:
     """SQLite UDF validating integer, float, or numeric-text timestamps with the
     exact same rules as clean_epoch() (R5 #3). Rejects malformed text, negatives,
-    NaN/Inf, and timestamps past now_epoch + 86400."""
+    NaN/Inf, and timestamps past now_epoch + FUTURE_SKEW_TOLERANCE_SECONDS."""
     ts = clean_epoch(value, now_epoch)
     if ts is None:
         return None
     try:
         day = dt.date.fromtimestamp(ts)
-        max_valid_day = dt.date.fromtimestamp(now_epoch + 86400.0)
+        max_valid_day = dt.date.fromtimestamp(now_epoch)
     except (OSError, OverflowError, ValueError):
         return None
     if not is_valid_calendar_day(day, max_valid_day):
@@ -998,19 +1535,32 @@ def message_day_weights(
     to place a session's token counters on the calendar.
 
     Validates source timestamps (integer, real, or numeric text) via
-    hu_valid_day/clean_epoch against [0, now_epoch + 86400] BEFORE counting
-    weights (R4 #4, R5 #3), while charging excluded groups to MAX_DAY_GROUPS (R2 #7).
+    hu_valid_day/clean_epoch against [0, now_epoch + FUTURE_SKEW_TOLERANCE_SECONDS]
+    BEFORE counting weights (R4 #4, R5 #3), excludes _compressed_summary rows when
+    present, and charges excluded groups to MAX_DAY_GROUPS (R2 #7).
     """
     ids = list(dict.fromkeys(s for value in session_ids if value is not None and (s := str(value))))
-    if not ids or not has_table(conn, "messages"):
+    if not ids:
         return {}
-    msg_cols = columns(conn, "messages")
+    try:
+        if not has_table(conn, "messages"):
+            return {}
+        msg_cols = columns(conn, "messages")
+    except sqlite3.Error as error:
+        _record_sqlite_error(acc, error, "messages schema")
+        return {}
     if not {"session_id", "role", "timestamp"}.issubset(msg_cols):
         return {}
 
+    compressed = (
+        " AND COALESCE(_compressed_summary, 0) = 0"
+        if "_compressed_summary" in msg_cols
+        else ""
+    )
+
     _register_sql_helpers(conn)
     reference_now = now_epoch if now_epoch is not None else dt.datetime.now().timestamp()
-    max_valid_day = dt.date.fromtimestamp(reference_now + 86400.0)
+    max_valid_day = dt.date.fromtimestamp(reference_now)
 
     weights: dict[str, dict[dt.date, int]] = {}
     groups = 0
@@ -1019,39 +1569,45 @@ def message_day_weights(
         if remaining <= 0:
             if acc is not None:
                 acc.truncated = True
+                acc.add_warning("usage_rows_capped")
             return weights
         chunk = ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
+        last_session: str | None = None
         try:
             rows = conn.execute(
                 "SELECT session_id AS session_id,"
                 " hu_valid_day(timestamp, ?) AS day,"
                 " COUNT(*) AS messages"
-                f" FROM messages WHERE role = 'assistant' AND session_id IN ({placeholders})"
+                f" FROM messages WHERE role = 'assistant'{compressed} AND session_id IN ({placeholders})"
                 " GROUP BY session_id, day"
                 f" ORDER BY session_id, day LIMIT {remaining + 1}",
                 [reference_now, *chunk],
             )
-        except sqlite3.Error:
-            if acc is not None:
-                acc.truncated = True
+            for row in rows:
+                session = str(row["session_id"])
+                last_session = session
+                if groups >= MAX_DAY_GROUPS:
+                    if acc is not None:
+                        acc.truncated = True
+                        acc.add_warning("usage_rows_capped")
+                    # Discard partial weight set for the session cut short by the cap.
+                    weights.pop(session, None)
+                    return weights
+                groups += 1
+                day = parse_iso_day(row["day"])
+                if day is None or not is_valid_calendar_day(day, max_valid_day):
+                    if acc is not None:
+                        acc.truncated = True
+                        acc.add_warning("invalid_timestamp")
+                    continue
+                bucket = weights.setdefault(session, {})
+                bucket[day] = bucket.get(day, 0) + int(row["messages"] or 0)
+        except sqlite3.Error as error:
+            if last_session is not None:
+                weights.pop(last_session, None)
+            _record_sqlite_error(acc, error, "messages day weights")
             return weights
-        for row in rows:
-            session = str(row["session_id"])
-            if groups >= MAX_DAY_GROUPS:
-                if acc is not None:
-                    acc.truncated = True
-                # Discard partial weight set for the session cut short by the cap.
-                weights.pop(session, None)
-                return weights
-            groups += 1
-            day = parse_iso_day(row["day"])
-            if day is None or not is_valid_calendar_day(day, max_valid_day):
-                if acc is not None:
-                    acc.truncated = True
-                continue
-            bucket = weights.setdefault(session, {})
-            bucket[day] = bucket.get(day, 0) + int(row["messages"] or 0)
     return weights
 
 
@@ -1186,31 +1742,48 @@ def scan_store(
 ) -> bool:
     """Scan one SQLite store inside a single read-only transaction snapshot.
 
-    Returns True only if at least one recognized Hermes table/section was
-    successfully queried.
+    Stages all per-store mutations into an isolated Accumulator before merging
+    into `acc`, queries `session_model_usage` BEFORE expensive `messages` prompt
+    counts so large message tables cannot starve token/cost collection under the
+    shared 5M VM-op budget, and returns True only if at least one recognized
+    Hermes section completed cleanly.
     """
     anchor_today = today if today is not None else dt.date.today()
     anchor_now = now_epoch if now_epoch is not None else dt.datetime.now().timestamp()
-    max_valid_day = dt.date.fromtimestamp(anchor_now + 86400)
+    max_valid_day = dt.date.fromtimestamp(anchor_now)
     today_start = day_start_epoch(anchor_today)
     tomorrow_start = day_start_epoch(anchor_today + dt.timedelta(days=1))
     recent_start = anchor_today - dt.timedelta(days=WEEK_DAYS - 1)
     recent_bounds_info = _precompute_recent_bounds(recent_start, anchor_today)
     horizon_start = day_start_epoch(anchor_today - dt.timedelta(days=DAY_MAP_HORIZON_DAYS))
 
+    stage = Accumulator()
     recognized_any = False
 
     _register_sql_helpers(conn)
     _register_day_window(conn, anchor_now, today_start, tomorrow_start)
-    conn.execute("BEGIN")
     try:
-        has_sessions = has_table(conn, "sessions")
-        has_messages = has_table(conn, "messages")
-        has_usage = has_table(conn, "session_model_usage")
+        conn.execute("BEGIN")
+    except sqlite3.Error as error:
+        _record_sqlite_error(acc, error, "begin transaction")
+        if "interrupted" not in str(error).lower():
+            acc.add_warning("store_unreadable")
+        return False
 
-        session_columns = columns(conn, "sessions") if has_sessions else set()
-        message_columns = columns(conn, "messages") if has_messages else set()
-        usage_columns = columns(conn, "session_model_usage") if has_usage else set()
+    try:
+        try:
+            has_sessions = has_table(conn, "sessions")
+            has_messages = has_table(conn, "messages")
+            has_usage = has_table(conn, "session_model_usage")
+
+            session_columns = columns(conn, "sessions") if has_sessions else set()
+            message_columns = columns(conn, "messages") if has_messages else set()
+            usage_columns = columns(conn, "session_model_usage") if has_usage else set()
+        except sqlite3.Error as error:
+            _record_sqlite_error(acc, error, "store schema")
+            if "interrupted" not in str(error).lower():
+                acc.add_warning("store_unreadable")
+            return False
 
         sessions_recognized = has_sessions and bool(
             session_columns & {"id", "started_at", "ended_at", "last_activity_at"}
@@ -1230,43 +1803,413 @@ def scan_store(
             }
         )
 
+        # 1. Scan `session_model_usage` FIRST so huge `messages` tables cannot starve
+        # token/cost collection under the shared 5M VM-op budget. If this primary usage
+        # query or its cursor iteration fails, abort this store cleanly without merging
+        # partial sessions/prompts into shared multi-store totals.
+        if usage_recognized:
+            fields = (
+                "session_id",
+                "model",
+                "billing_provider",
+                "billing_mode",
+                "input_tokens",
+                "output_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "reasoning_tokens",
+                "estimated_cost_usd",
+                "actual_cost_usd",
+                "cost_status",
+                "first_seen",
+                "last_seen",
+                "api_call_count",
+                "task",
+            )
+            selection = ", ".join(k if k in usage_columns else "NULL AS " + k for k in fields)
+            order_col = "last_seen" if "last_seen" in usage_columns else "rowid"
+            rows: list[sqlite3.Row] = []
+            seen = 0
+            usage_capped = False
+            try:
+                cursor = conn.execute(
+                    f"SELECT {selection} FROM session_model_usage"
+                    f" ORDER BY {order_col} DESC LIMIT {MAX_USAGE_ROWS + 1}"
+                )
+                for row in cursor:
+                    seen += 1
+                    if seen > MAX_USAGE_ROWS:
+                        usage_capped = True
+                        break
+                    rows.append(row)
+            except sqlite3.Error as error:
+                _record_sqlite_error(acc, error, "session_model_usage")
+                return False
+
+            if usage_capped:
+                stage.truncated = True
+                stage.add_warning("usage_rows_capped")
+            stage.has_usage_section = True
+            recognized_any = True
+            stage.usage_rows += len(rows)
+            stage.days_scanned += 1
+
+            has_token_cols = bool(
+                usage_columns
+                & {"input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"}
+            )
+            has_reasoning_col = "reasoning_tokens" in usage_columns
+            has_cache_read_col = "cache_read_tokens" in usage_columns
+            if has_token_cols and len(rows) == 0:
+                # Genuine observed empty usage table with token schema columns.
+                stage.has_observed_tokens = True
+                if stage.details["tokens"] is None:
+                    stage.details["tokens"] = 0
+
+            # Include both recent rows AND undated rows (missing first_seen & last_seen)
+            # in the bounded message-day lookup so undated rows can still use valid
+            # message-day evidence from `messages` (R2 #15).
+            recent_sessions_unique = list(
+                dict.fromkeys(
+                    str(row["session_id"])
+                    for row in rows
+                    if row["session_id"] is not None
+                    and str(row["session_id"]) != ""
+                    and (
+                        (clean_epoch(row["last_seen"], anchor_now) or 0.0) >= horizon_start
+                        or (
+                            clean_epoch(row["first_seen"], anchor_now) is None
+                            and clean_epoch(row["last_seen"], anchor_now) is None
+                        )
+                    )
+                )
+            )
+            if len(recent_sessions_unique) > MAX_SESSION_IDS:
+                stage.truncated = True
+                stage.add_warning("usage_rows_capped")
+                recent_sessions_unique = recent_sessions_unique[:MAX_SESSION_IDS]
+            weights_by_session = message_day_weights(
+                conn, recent_sessions_unique, stage, now_epoch=anchor_now
+            )
+
+            # Build per-session cached index ONCE so per-row attribution is O(log G)
+            # for dated rows and O(1) aggregated for undated rows (R3 #2).
+            session_weight_index: dict[
+                str, tuple[list[dt.date], list[int], list[tuple[dt.date, int]]]
+            ] = {}
+            for sid, day_map in weights_by_session.items():
+                items = sorted((d, c) for d, c in day_map.items() if c > 0)
+                if not items:
+                    continue
+                s_days = [d for d, _ in items]
+                prefix = [0]
+                for _, c in items:
+                    prefix.append(prefix[-1] + c)
+                recent_items = [(d, c) for d, c in items if recent_start <= d <= anchor_today]
+                session_weight_index[sid] = (s_days, prefix, recent_items)
+
+            session_active_spans: dict[str, list[tuple[int, int]]] = {}
+            undated_tokens_by_session: dict[str, dict[str, int]] = {}
+            undated_observed_sessions: set[str] = set()
+            undated_missing_sessions: set[str] = set()
+
+            for row in rows:
+                model = clean_model_name(row["model"])
+                input_tokens = optional_token(row, "input_tokens", usage_columns, stage)
+                output_tokens = optional_token(row, "output_tokens", usage_columns, stage)
+                cache_read = optional_token(row, "cache_read_tokens", usage_columns, stage)
+                cache_write = optional_token(row, "cache_write_tokens", usage_columns, stage)
+                reasoning_tokens = (
+                    optional_token(row, "reasoning_tokens", usage_columns, stage)
+                    if has_reasoning_col
+                    else None
+                )
+                raw_calls = row["api_call_count"]
+                parsed_calls = None if raw_calls is None else clamp_token(raw_calls, stage)
+                parsed_est_cost = finite_cost(row["estimated_cost_usd"], stage)
+                parsed_act_cost = finite_cost(row["actual_cost_usd"], stage)
+
+                bucket: dict[str, int | None] = {
+                    "inputTokens": input_tokens,
+                    "outputTokens": output_tokens,
+                    "cacheReadInputTokens": cache_read,
+                    "cacheCreationInputTokens": cache_write,
+                }
+                row_has_tokens = any(v is not None for v in bucket.values())
+                row_has_missing_component = any(v is None for v in bucket.values())
+                total_int = sum(v for v in bucket.values() if v is not None)
+                if row_has_tokens:
+                    stage.has_observed_tokens = True
+
+                raw_in_missing = ("input_tokens" not in usage_columns) or (row["input_tokens"] is None)
+                raw_out_missing = ("output_tokens" not in usage_columns) or (row["output_tokens"] is None)
+                raw_cr_missing = ("cache_read_tokens" not in usage_columns) or (row["cache_read_tokens"] is None)
+                raw_cw_missing = ("cache_write_tokens" not in usage_columns) or (row["cache_write_tokens"] is None)
+                raw_reas_missing = (not has_reasoning_col) or (row["reasoning_tokens"] is None)
+                if raw_in_missing or raw_out_missing:
+                    stage.truncated = True
+                    stage.add_warning("missing_core_tokens")
+                if raw_cr_missing or raw_cw_missing or raw_reas_missing:
+                    stage.add_warning("missing_optional_tokens")
+
+                stage.add_tokens(model, bucket)
+                detail_kwargs = dict(
+                    row_has_tokens=row_has_tokens,
+                    row_has_missing_component=row_has_missing_component,
+                    has_reasoning_col=has_reasoning_col,
+                    has_cache_read_col=has_cache_read_col,
+                    acc=stage,
+                    parsed_calls=parsed_calls,
+                    calls_parsed=True,
+                    parsed_reasoning=reasoning_tokens,
+                    reasoning_parsed=True,
+                    parsed_cache_read=cache_read,
+                    cache_read_parsed=True,
+                    parsed_est_cost=parsed_est_cost,
+                    parsed_act_cost=parsed_act_cost,
+                    costs_parsed=True,
+                )
+                add_detail(stage.details, row, total_int, **detail_kwargs)
+                add_task_group(
+                    stage.task_details,
+                    "unknown" if row["task"] is None else (row["task"] or "ordinary"),
+                    row,
+                    total_int,
+                    **detail_kwargs,
+                )
+
+                # Unified canonical provider key for BOTH providerUsage and details.providers.
+                provider = stage.resolve_provider_key(row["billing_provider"])
+                add_detail(
+                    stage.provider_details.setdefault(provider, new_detail_bucket()),
+                    row,
+                    total_int,
+                    **detail_kwargs,
+                )
+                if row_has_tokens:
+                    stage.provider_has_tokens.add(provider)
+                    stage.provider_tokens[provider] = stage.provider_tokens.get(provider, 0) + total_int
+                else:
+                    stage.provider_tokens.setdefault(provider, 0)
+                if row_has_missing_component:
+                    stage.provider_missing_tokens.add(provider)
+                mode = str(row["billing_mode"] or "")
+                if mode == "subscription_included" and row_has_tokens:
+                    stage.provider_sub_tokens[provider] = stage.provider_sub_tokens.get(provider, 0) + total_int
+
+                # Daily attribution: intersect session message-day weights with this
+                # row's observed lifetime span; fall back to bounded span overlap;
+                # aggregate undated rows per session before apportionment (R3 #2).
+                raw_first = row["first_seen"]
+                raw_last = row["last_seen"]
+                first_seen = clean_epoch(raw_first, anchor_now)
+                last_seen = clean_epoch(raw_last, anchor_now)
+                if (raw_first is not None and first_seen is None) or (
+                    raw_last is not None and last_seen is None
+                ):
+                    stage.truncated = True
+                    stage.add_warning("invalid_timestamp")
+                span_start: float | None = None
+                span_end: float | None = None
+                row_first_day: dt.date | None = None
+                row_last_day: dt.date | None = None
+                if first_seen is not None and last_seen is not None:
+                    span_start = first_seen
+                    span_end = last_seen if last_seen >= first_seen else first_seen
+                    row_first_day = dt.date.fromtimestamp(span_start)
+                    row_last_day = dt.date.fromtimestamp(span_end)
+                elif first_seen is not None:
+                    span_start = span_end = first_seen
+                    row_first_day = row_last_day = dt.date.fromtimestamp(first_seen)
+                elif last_seen is not None:
+                    span_start = span_end = last_seen
+                    row_first_day = row_last_day = dt.date.fromtimestamp(last_seen)
+
+                session = str(row["session_id"] or "")
+                idx = session_weight_index.get(session)
+
+                if not row_has_tokens:
+                    # Cost-only / missing-token row: track per-day missing token coverage
+                    # without fabricating zero tokens for those days (R3 #3).
+                    if row_first_day is not None and row_last_day is not None:
+                        stage.add_active_interval(row_first_day, row_last_day)
+                        for d in _recent_days_in_span(row_first_day, row_last_day, recent_start, anchor_today):
+                            stage.days_with_missing_tokens.add(d)
+                    elif idx is not None:
+                        undated_missing_sessions.add(session)
+                    continue
+
+                if row_first_day is not None and row_last_day is not None:
+                    if idx is not None:
+                        s_days, prefix, recent_items = idx
+                        lo = bisect.bisect_left(s_days, row_first_day)
+                        hi = bisect.bisect_right(s_days, row_last_day)
+                        weight_total = prefix[hi] - prefix[lo]
+                        # For multi-day rows (row_first_day < row_last_day), require
+                        # assistant-message evidence on BOTH boundary days; otherwise
+                        # fall back to span attribution so Day 2 (last_seen) is never
+                        # zeroed out when messages only exist on Day 1.
+                        boundary_covered = (
+                            row_first_day == row_last_day
+                            or (
+                                lo < hi
+                                and s_days[lo] == row_first_day
+                                and s_days[hi - 1] == row_last_day
+                            )
+                        )
+                        if weight_total > 0 and boundary_covered:
+                            if total_int > 0:
+                                session_active_spans.setdefault(session, []).append((lo, hi))
+                            single_day = (hi - lo == 1)
+                            for d, count in recent_items:
+                                if row_first_day <= d <= row_last_day:
+                                    stage.days_with_observed_tokens.add(d)
+                                    if row_has_missing_component:
+                                        stage.days_with_missing_tokens.add(d)
+                                    if total_int > 0:
+                                        if single_day:
+                                            scaled_share = total_int * SHARE_SCALE
+                                            floor_share = scaled_share
+                                        else:
+                                            num = total_int * count * SHARE_SCALE
+                                            scaled_share = (num + weight_total // 2) // weight_total
+                                            floor_share = num // weight_total
+                                        stage.add_day(
+                                            d,
+                                            scaled_share,
+                                            keep_daily_total=True,
+                                            floor_scaled_tokens=floor_share,
+                                        )
+                                        if d == anchor_today:
+                                            stage.add_today_model(model, scaled_share, floor_scaled_tokens=floor_share)
+                            continue
+                    # Fallback to bounded span overlap (O(1) over recent 7-day window).
+                    assert span_start is not None and span_end is not None
+                    stage.add_active_interval(row_first_day, row_last_day)
+                    for day, scaled_share, floor_share in _attribute_row_span_recent(
+                        span_start,
+                        span_end,
+                        row_first_day,
+                        row_last_day,
+                        total_int,
+                        recent_start,
+                        anchor_today,
+                        recent_bounds_info=recent_bounds_info,
+                    ):
+                        stage.days_with_observed_tokens.add(day)
+                        if row_has_missing_component:
+                            stage.days_with_missing_tokens.add(day)
+                        if scaled_share > 0 or floor_share > 0:
+                            stage.add_day(day, scaled_share, floor_scaled_tokens=floor_share)
+                            if day == anchor_today:
+                                stage.add_today_model(model, scaled_share, floor_scaled_tokens=floor_share)
+                elif idx is not None:
+                    # Undated row with valid session message weights: aggregate by
+                    # (session, model) and apportion ONCE after the row loop (R3 #2).
+                    undated_observed_sessions.add(session)
+                    if row_has_missing_component:
+                        undated_missing_sessions.add(session)
+                    if total_int > 0:
+                        model_map = undated_tokens_by_session.setdefault(session, {})
+                        model_map[model] = model_map.get(model, 0) + total_int
+                else:
+                    # Undated usage row with no message-day evidence: retain in
+                    # historical totals only and mark daily coverage incomplete.
+                    stage.truncated = True
+                    stage.add_warning("invalid_timestamp")
+
+            # Post-loop deterministic O(G) apportionment for aggregated undated rows (R3 #2, R4 #2).
+            for session in sorted(undated_observed_sessions):
+                s_days, prefix, recent_items = session_weight_index[session]
+                weight_total = prefix[-1]
+                single_day = (len(s_days) == 1)
+                for d, _ in recent_items:
+                    stage.days_with_observed_tokens.add(d)
+                model_totals = undated_tokens_by_session.get(session)
+                if model_totals:
+                    session_active_spans.setdefault(session, []).append((0, len(s_days)))
+                    for model_name, summed_total in sorted(model_totals.items()):
+                        if summed_total <= 0:
+                            continue
+                        for d, count in recent_items:
+                            if single_day:
+                                scaled_share = summed_total * SHARE_SCALE
+                                floor_share = scaled_share
+                            else:
+                                num = summed_total * count * SHARE_SCALE
+                                scaled_share = (num + weight_total // 2) // weight_total
+                                floor_share = num // weight_total
+                            stage.add_day(
+                                d,
+                                scaled_share,
+                                keep_daily_total=True,
+                                floor_scaled_tokens=floor_share,
+                            )
+                            if d == anchor_today:
+                                stage.add_today_model(model_name, scaled_share, floor_scaled_tokens=floor_share)
+
+            for session in undated_missing_sessions:
+                _, _, recent_items = session_weight_index[session]
+                for d, _ in recent_items:
+                    stage.days_with_missing_tokens.add(d)
+
+            # Emit deduplicated active dates per session in O(G) total time via batched compaction (R7 #1).
+            for session, spans in session_active_spans.items():
+                s_days = session_weight_index[session][0]
+                for lo, hi in _merge_index_ranges(spans):
+                    for i in range(lo, hi):
+                        stage.add_active_interval(s_days[i], s_days[i])
+
+        # 2. Scan `sessions` (total sessions + newest 730 active days).
         times = [k for k in ("last_activity_at", "ended_at", "started_at") if k in session_columns]
         times_sql = ", ".join(times) if times else None
 
         if sessions_recognized:
             started = "started_at" if "started_at" in session_columns else None
             if times_sql is None:
-                acc.truncated = True
+                stage.truncated = True
+                stage.add_warning("invalid_timestamp")
             try:
-                acc.total_sessions += int(
+                store_total_sessions = int(
                     conn.execute("SELECT COUNT(*) AS n FROM sessions").fetchone()["n"] or 0
                 )
-                acc.has_sessions_section = True
-                recognized_any = True
+                store_session_days: set[dt.date] = set()
+                store_days_capped = False
+                store_invalid_ts = False
                 if started is not None:
-                    rows = conn.execute(
+                    s_rows = conn.execute(
                         f"SELECT hu_valid_day({started}, ?) AS day,"
                         f" COUNT(*) AS n FROM sessions WHERE {started} IS NOT NULL"
                         " GROUP BY day ORDER BY day DESC LIMIT 732",
                         (anchor_now,),
                     )
-                    for row in rows:
+                    for row in s_rows:
                         day = parse_iso_day(row["day"])
                         if day is None or not is_valid_calendar_day(day, max_valid_day):
                             # WHERE started IS NOT NULL already excluded genuine NULLs, so
                             # any NULL/invalid date conversion means invalid timestamp (R4 #5, R5 #3).
-                            acc.truncated = True
+                            store_invalid_ts = True
                             continue
-                        if day in acc.session_days:
+                        if day in store_session_days:
                             continue
-                        if len(acc.session_days) >= 730:
-                            acc.truncated = True
+                        if len(store_session_days) >= 730:
+                            store_days_capped = True
                             break
-                        acc.session_days.add(day)
-            except sqlite3.Error:
-                acc.truncated = True
+                        store_session_days.add(day)
+                stage.total_sessions += store_total_sessions
+                stage.session_days |= store_session_days
+                if store_invalid_ts:
+                    stage.truncated = True
+                    stage.add_warning("invalid_timestamp")
+                if store_days_capped:
+                    stage.truncated = True
+                    stage.add_warning("session_days_capped")
+                stage.has_sessions_section = True
+                recognized_any = True
+            except sqlite3.Error as error:
+                _record_sqlite_error(stage, error, "sessions")
 
-        # Count today's active sessions and prompts across BOTH sessions metadata and in-day
+        # 3. Count today's active sessions and prompts across BOTH sessions metadata and in-day
         # messages (R6 #1-R14 #3). In-window rows come from _window_rows(); sessions and prompts
         # share one scan per table, and the all-time prompt count is free to use the role index.
         sess_is_text = (
@@ -1329,12 +2272,12 @@ def scan_store(
                 ).fetchone()
                 store_today_sessions = int(row["n"] or 0)
                 store_today_prompts = int(row["n_p"] or 0)
-                acc.today_sessions += store_today_sessions
-                acc.has_today_sessions = True
+                stage.today_sessions += store_today_sessions
+                stage.has_today_sessions = True
                 if store_today_sessions > 0:
-                    acc.session_days.add(anchor_today)
-            except sqlite3.Error:
-                acc.truncated = True
+                    stage.session_days.add(anchor_today)
+            except sqlite3.Error as error:
+                _record_sqlite_error(stage, error, "today sessions/messages")
         elif can_session_today:
             try:
                 sess_from, sess_params = _window_rows(
@@ -1348,12 +2291,12 @@ def scan_store(
                         f"SELECT 1 {clause}" for clause in sess_from
                     ) + ")"
                 store_today_sessions = int(conn.execute(sql, sess_params).fetchone()["n"] or 0)
-                acc.today_sessions += store_today_sessions
-                acc.has_today_sessions = True
+                stage.today_sessions += store_today_sessions
+                stage.has_today_sessions = True
                 if store_today_sessions > 0:
-                    acc.session_days.add(anchor_today)
-            except sqlite3.Error:
-                acc.truncated = True
+                    stage.session_days.add(anchor_today)
+            except sqlite3.Error as error:
+                _record_sqlite_error(stage, error, "today sessions")
         elif can_message_today:
             try:
                 msg_from, msg_params = _window_rows(
@@ -1378,19 +2321,19 @@ def scan_store(
                     ).fetchone()
                 store_today_sessions = int(row["n"] or 0)
                 store_today_prompts = int(row["n_p"] or 0)
-                acc.today_sessions += store_today_sessions
-                acc.has_today_sessions = True
+                stage.today_sessions += store_today_sessions
+                stage.has_today_sessions = True
                 if store_today_sessions > 0:
-                    acc.session_days.add(anchor_today)
-            except sqlite3.Error:
-                acc.truncated = True
+                    stage.session_days.add(anchor_today)
+            except sqlite3.Error as error:
+                _record_sqlite_error(stage, error, "today messages")
 
         if messages_recognized:
             try:
                 if store_today_prompts is not None:
                     # Today's prompts came from the shared in-window scan, so the all-time count
                     # is a lone query free to use any role index (R8 #2, R12 #1).
-                    acc.total_prompts += int(
+                    store_total_prompts = int(
                         conn.execute(
                             f"SELECT COUNT(*) AS n FROM messages WHERE role = 'user'{compressed}"
                         ).fetchone()["n"]
@@ -1400,7 +2343,7 @@ def scan_store(
                     # Messages were not scanned for today's sessions (no session_id column):
                     # leave the all-time count free to use any role index and force the verified
                     # timestamp / (role, timestamp) index for the daily prompt branches (R8 #2).
-                    acc.total_prompts += int(
+                    store_total_prompts = int(
                         conn.execute(
                             f"SELECT COUNT(*) AS n FROM messages WHERE role = 'user'{compressed}"
                         ).fetchone()["n"]
@@ -1427,328 +2370,28 @@ def scan_store(
                         f" FROM messages WHERE role = 'user'{compressed}",
                         (anchor_now, today_start, tomorrow_start),
                     ).fetchone()
-                    acc.total_prompts += int(row_prompts["total_n"] or 0)
+                    store_total_prompts = int(row_prompts["total_n"] or 0)
                     store_today_prompts = int(row_prompts["today_n"] or 0)
-                acc.today_prompts += store_today_prompts
-                acc.has_messages_section = True
+                stage.total_prompts += store_total_prompts
+                stage.today_prompts += store_today_prompts
+                stage.has_messages_section = True
                 recognized_any = True
                 if store_today_prompts > 0:
-                    acc.session_days.add(anchor_today)
-            except sqlite3.Error:
-                acc.truncated = True
+                    stage.session_days.add(anchor_today)
+            except sqlite3.Error as error:
+                _record_sqlite_error(stage, error, "messages prompts")
 
-        if not usage_recognized:
-            return recognized_any
+        if recognized_any:
+            acc.merge(stage)
+            return True
 
-        fields = (
-            "session_id",
-            "model",
-            "billing_provider",
-            "billing_mode",
-            "input_tokens",
-            "output_tokens",
-            "cache_read_tokens",
-            "cache_write_tokens",
-            "reasoning_tokens",
-            "estimated_cost_usd",
-            "actual_cost_usd",
-            "cost_status",
-            "first_seen",
-            "last_seen",
-            "api_call_count",
-            "task",
-        )
-        selection = ", ".join(k if k in usage_columns else "NULL AS " + k for k in fields)
-        order_col = "last_seen" if "last_seen" in usage_columns else "rowid"
-        try:
-            cursor = conn.execute(
-                f"SELECT {selection} FROM session_model_usage"
-                f" ORDER BY {order_col} DESC LIMIT {MAX_USAGE_ROWS + 1}"
-            )
-        except sqlite3.Error:
+        acc.truncated = acc.truncated or stage.truncated
+        for code in stage.warnings:
+            acc.add_warning(code)
+        if not (stage.warnings & {"sqlite_budget_exceeded", "sqlite_error"}):
             acc.truncated = True
-            return recognized_any
-
-        rows = []
-        seen = 0
-        for row in cursor:
-            seen += 1
-            if seen > MAX_USAGE_ROWS:
-                acc.truncated = True
-                break
-            rows.append(row)
-        acc.has_usage_section = True
-        recognized_any = True
-        acc.usage_rows += len(rows)
-        acc.days_scanned += 1
-
-        has_token_cols = bool(
-            usage_columns
-            & {"input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"}
-        )
-        has_reasoning_col = "reasoning_tokens" in usage_columns
-        has_cache_read_col = "cache_read_tokens" in usage_columns
-        if has_token_cols and len(rows) == 0:
-            # Genuine observed empty usage table with token schema columns.
-            acc.has_observed_tokens = True
-            if acc.details["tokens"] is None:
-                acc.details["tokens"] = 0
-
-        # Include both recent rows AND undated rows (missing first_seen & last_seen)
-        # in the bounded message-day lookup so undated rows can still use valid
-        # message-day evidence from `messages` (R2 #15).
-        recent_sessions_unique = list(
-            dict.fromkeys(
-                str(row["session_id"])
-                for row in rows
-                if row["session_id"] is not None
-                and str(row["session_id"]) != ""
-                and (
-                    (clean_epoch(row["last_seen"], anchor_now) or 0.0) >= horizon_start
-                    or (
-                        clean_epoch(row["first_seen"], anchor_now) is None
-                        and clean_epoch(row["last_seen"], anchor_now) is None
-                    )
-                )
-            )
-        )
-        if len(recent_sessions_unique) > MAX_SESSION_IDS:
-            acc.truncated = True
-            recent_sessions_unique = recent_sessions_unique[:MAX_SESSION_IDS]
-        weights_by_session = message_day_weights(
-            conn, recent_sessions_unique, acc, now_epoch=anchor_now
-        )
-
-        # Build per-session cached index ONCE so per-row attribution is O(log G)
-        # for dated rows and O(1) aggregated for undated rows (R3 #2).
-        session_weight_index: dict[
-            str, tuple[list[dt.date], list[int], list[tuple[dt.date, int]]]
-        ] = {}
-        for sid, day_map in weights_by_session.items():
-            items = sorted((d, c) for d, c in day_map.items() if c > 0)
-            if not items:
-                continue
-            s_days = [d for d, _ in items]
-            prefix = [0]
-            for _, c in items:
-                prefix.append(prefix[-1] + c)
-            recent_items = [(d, c) for d, c in items if recent_start <= d <= anchor_today]
-            session_weight_index[sid] = (s_days, prefix, recent_items)
-
-        session_active_spans: dict[str, list[tuple[int, int]]] = {}
-        undated_tokens_by_session: dict[str, dict[str, int]] = {}
-        undated_observed_sessions: set[str] = set()
-        undated_missing_sessions: set[str] = set()
-
-        for row in rows:
-            model = clean_model_name(row["model"])
-            input_tokens = optional_token(row, "input_tokens", usage_columns)
-            output_tokens = optional_token(row, "output_tokens", usage_columns)
-            cache_read = optional_token(row, "cache_read_tokens", usage_columns)
-            cache_write = optional_token(row, "cache_write_tokens", usage_columns)
-            bucket: dict[str, int | None] = {
-                "inputTokens": input_tokens,
-                "outputTokens": output_tokens,
-                "cacheReadInputTokens": cache_read,
-                "cacheCreationInputTokens": cache_write,
-            }
-            row_has_tokens = any(v is not None for v in bucket.values())
-            row_has_missing_component = any(v is None for v in bucket.values())
-            total_int = sum(v for v in bucket.values() if v is not None)
-            if row_has_tokens:
-                acc.has_observed_tokens = True
-            if row_has_missing_component:
-                acc.truncated = True
-
-            acc.add_tokens(model, bucket)
-            add_detail(
-                acc.details,
-                row,
-                total_int,
-                row_has_tokens=row_has_tokens,
-                row_has_missing_component=row_has_missing_component,
-                has_reasoning_col=has_reasoning_col,
-                has_cache_read_col=has_cache_read_col,
-            )
-            add_task_group(
-                acc.task_details,
-                "unknown" if row["task"] is None else (row["task"] or "ordinary"),
-                row,
-                total_int,
-                row_has_tokens=row_has_tokens,
-                row_has_missing_component=row_has_missing_component,
-                has_reasoning_col=has_reasoning_col,
-                has_cache_read_col=has_cache_read_col,
-            )
-
-            # Unified canonical provider key and overflow bucket for BOTH maps.
-            provider = acc.resolve_provider_key(row["billing_provider"])
-            add_detail(
-                acc.provider_details.setdefault(provider, new_detail_bucket()),
-                row,
-                total_int,
-                row_has_tokens=row_has_tokens,
-                row_has_missing_component=row_has_missing_component,
-                has_reasoning_col=has_reasoning_col,
-                has_cache_read_col=has_cache_read_col,
-            )
-            if row_has_tokens:
-                acc.provider_has_tokens.add(provider)
-                acc.provider_tokens[provider] = acc.provider_tokens.get(provider, 0) + total_int
-            else:
-                acc.provider_tokens.setdefault(provider, 0)
-            if row_has_missing_component:
-                acc.provider_missing_tokens.add(provider)
-            mode = str(row["billing_mode"] or "")
-            if mode == "subscription_included" and row_has_tokens:
-                acc.provider_sub_tokens[provider] = acc.provider_sub_tokens.get(provider, 0) + total_int
-            cost = finite_cost(row["estimated_cost_usd"]) or 0.0
-            acc.provider_cost[provider] = min(1e12, acc.provider_cost.get(provider, 0.0) + cost)
-
-            # Daily attribution: intersect session message-day weights with this
-            # row's observed lifetime span; fall back to bounded span overlap;
-            # aggregate undated rows per session before apportionment (R3 #2).
-            first_seen = clean_epoch(row["first_seen"], anchor_now)
-            last_seen = clean_epoch(row["last_seen"], anchor_now)
-            span_start: float | None = None
-            span_end: float | None = None
-            row_first_day: dt.date | None = None
-            row_last_day: dt.date | None = None
-            if first_seen is not None and last_seen is not None:
-                span_start = first_seen
-                span_end = last_seen if last_seen >= first_seen else first_seen
-                row_first_day = dt.date.fromtimestamp(span_start)
-                row_last_day = dt.date.fromtimestamp(span_end)
-            elif first_seen is not None:
-                span_start = span_end = first_seen
-                row_first_day = row_last_day = dt.date.fromtimestamp(first_seen)
-            elif last_seen is not None:
-                span_start = span_end = last_seen
-                row_first_day = row_last_day = dt.date.fromtimestamp(last_seen)
-
-            session = str(row["session_id"] or "")
-            idx = session_weight_index.get(session)
-
-            if not row_has_tokens:
-                # Cost-only / missing-token row: track per-day missing token coverage
-                # without fabricating zero tokens for those days (R3 #3).
-                if row_first_day is not None and row_last_day is not None:
-                    acc.add_active_interval(row_first_day, row_last_day)
-                    for d in _recent_days_in_span(row_first_day, row_last_day, recent_start, anchor_today):
-                        acc.days_with_missing_tokens.add(d)
-                elif idx is not None:
-                    undated_missing_sessions.add(session)
-                continue
-
-            if row_first_day is not None and row_last_day is not None:
-                if idx is not None:
-                    s_days, prefix, recent_items = idx
-                    lo = bisect.bisect_left(s_days, row_first_day)
-                    hi = bisect.bisect_right(s_days, row_last_day)
-                    weight_total = prefix[hi] - prefix[lo]
-                    if weight_total > 0:
-                        if total_int > 0:
-                            session_active_spans.setdefault(session, []).append((lo, hi))
-                        single_day = (hi - lo == 1)
-                        for d, count in recent_items:
-                            if row_first_day <= d <= row_last_day:
-                                acc.days_with_observed_tokens.add(d)
-                                if row_has_missing_component:
-                                    acc.days_with_missing_tokens.add(d)
-                                if total_int > 0:
-                                    if single_day:
-                                        scaled_share = total_int * SHARE_SCALE
-                                        floor_share = scaled_share
-                                    else:
-                                        num = total_int * count * SHARE_SCALE
-                                        scaled_share = (num + weight_total // 2) // weight_total
-                                        floor_share = num // weight_total
-                                    acc.add_day(
-                                        d,
-                                        scaled_share,
-                                        keep_daily_total=True,
-                                        floor_scaled_tokens=floor_share,
-                                    )
-                                    if d == anchor_today:
-                                        acc.add_today_model(model, scaled_share, floor_scaled_tokens=floor_share)
-                        continue
-                # Fallback to bounded span overlap (O(1) over recent 7-day window).
-                assert span_start is not None and span_end is not None
-                acc.add_active_interval(row_first_day, row_last_day)
-                for day, scaled_share, floor_share in _attribute_row_span_recent(
-                    span_start,
-                    span_end,
-                    row_first_day,
-                    row_last_day,
-                    total_int,
-                    recent_start,
-                    anchor_today,
-                    recent_bounds_info=recent_bounds_info,
-                ):
-                    acc.days_with_observed_tokens.add(day)
-                    if row_has_missing_component:
-                        acc.days_with_missing_tokens.add(day)
-                    if scaled_share > 0 or floor_share > 0:
-                        acc.add_day(day, scaled_share, floor_scaled_tokens=floor_share)
-                        if day == anchor_today:
-                            acc.add_today_model(model, scaled_share, floor_scaled_tokens=floor_share)
-            elif idx is not None:
-                # Undated row with valid session message weights: aggregate by
-                # (session, model) and apportion ONCE after the row loop (R3 #2).
-                undated_observed_sessions.add(session)
-                if row_has_missing_component:
-                    undated_missing_sessions.add(session)
-                if total_int > 0:
-                    model_map = undated_tokens_by_session.setdefault(session, {})
-                    model_map[model] = model_map.get(model, 0) + total_int
-            else:
-                # Undated usage row with no message-day evidence: retain in
-                # historical totals only and mark daily coverage incomplete.
-                acc.truncated = True
-
-        # Post-loop deterministic O(G) apportionment for aggregated undated rows (R3 #2, R4 #2).
-        for session in sorted(undated_observed_sessions):
-            s_days, prefix, recent_items = session_weight_index[session]
-            weight_total = prefix[-1]
-            single_day = (len(s_days) == 1)
-            for d, _ in recent_items:
-                acc.days_with_observed_tokens.add(d)
-            model_totals = undated_tokens_by_session.get(session)
-            if model_totals:
-                session_active_spans.setdefault(session, []).append((0, len(s_days)))
-                for model_name, summed_total in sorted(model_totals.items()):
-                    if summed_total <= 0:
-                        continue
-                    for d, count in recent_items:
-                        if single_day:
-                            scaled_share = summed_total * SHARE_SCALE
-                            floor_share = scaled_share
-                        else:
-                            num = summed_total * count * SHARE_SCALE
-                            scaled_share = (num + weight_total // 2) // weight_total
-                            floor_share = num // weight_total
-                        acc.add_day(
-                            d,
-                            scaled_share,
-                            keep_daily_total=True,
-                            floor_scaled_tokens=floor_share,
-                        )
-                        if d == anchor_today:
-                            acc.add_today_model(model_name, scaled_share, floor_scaled_tokens=floor_share)
-
-        for session in undated_missing_sessions:
-            _, _, recent_items = session_weight_index[session]
-            for d, _ in recent_items:
-                acc.days_with_missing_tokens.add(d)
-
-        # Emit deduplicated active dates per session in O(G) total time via batched compaction (R7 #1).
-        for session, spans in session_active_spans.items():
-            s_days = session_weight_index[session][0]
-            for lo, hi in _merge_index_ranges(spans):
-                for i in range(lo, hi):
-                    acc.add_active_interval(s_days[i], s_days[i])
-
-        return recognized_any
+            acc.add_warning("store_unreadable")
+        return False
     finally:
         try:
             if conn.in_transaction:
@@ -1782,21 +2425,31 @@ def build_record(now: dt.datetime | None = None) -> dict[str, Any] | None:
     if not stores and not accounts and not acc.truncated:
         return None
 
+    found = len(stores)
     scanned = 0
+    failed = 0
     for path in stores:
         try:
             conn = connect(path)
         except (sqlite3.Error, OSError, ValueError) as error:
+            failed += 1
             acc.truncated = True
+            acc.add_warning("store_unreadable")
             print(f"hermes-usage: cannot read {path}: {error}", file=sys.stderr)
             continue
         try:
             if scan_store(conn, acc, today=accounting_day, now_epoch=run_now_epoch):
                 scanned += 1
             else:
+                failed += 1
                 acc.truncated = True
-        except (sqlite3.Error, OSError, ValueError) as error:
+        except sqlite3.Error as error:
+            failed += 1
+            _record_sqlite_error(acc, error, f"skipping {path}")
+        except (OSError, ValueError) as error:
+            failed += 1
             acc.truncated = True
+            acc.add_warning("store_unreadable")
             print(f"hermes-usage: skipping {path}: {error}", file=sys.stderr)
         finally:
             conn.close()
@@ -1856,7 +2509,9 @@ def build_record(now: dt.datetime | None = None) -> dict[str, Any] | None:
         if today_total_bounded is not None:
             today_tokens_partial = today_miss
             # Deterministic top-N ranking before overflow folding (R4 #2).
-            folded_today_shares = fold_scaled_today_models(today_shares_source, cap=MAX_MODELS)
+            folded_today_shares = fold_scaled_today_models(
+                today_shares_source, cap=MAX_MODELS, acc=acc
+            )
             allocated_today_models = allocate_integer_breakdown(
                 folded_today_shares, today_total_bounded
             )
@@ -1866,38 +2521,55 @@ def build_record(now: dt.datetime | None = None) -> dict[str, Any] | None:
                 if bounded is not None:
                     today_models_bounded[model_name] = bounded
 
+    folded_models, folded_model_missing = fold_model_buckets(
+        acc.tokens_by_model, acc.model_missing_components, cap=MAX_MODELS, acc=acc
+    )
     model_usage_bounded: dict[str, dict[str, Any]] = {}
-    for model_name, bucket in acc.tokens_by_model.items():
+    for model_name, bucket in folded_models.items():
         entry: dict[str, Any] = {k: bound_aggregate(v, acc) for k, v in bucket.items()}
-        missing_keys = acc.model_missing_components.get(model_name, set())
+        missing_keys = folded_model_missing.get(model_name, set())
         partial_keys = sorted(k for k in missing_keys if entry.get(k) is not None)
         if partial_keys:
             entry["partialComponents"] = partial_keys
-            acc.truncated = True
+            if any(k in CORE_TOKEN_KEYS for k in partial_keys):
+                acc.truncated = True
         model_usage_bounded[model_name] = entry
+
+    (
+        folded_p_tokens,
+        folded_p_has,
+        folded_p_missing,
+        folded_p_sub,
+        folded_p_details,
+    ) = fold_provider_buckets(acc, cap=MAX_MODELS)
+    folded_tasks = fold_task_buckets(acc.task_details, cap=MAX_TASKS, acc=acc)
+
+    details_totals = finalize_detail_bucket(acc.details, acc) if acc.has_usage_section else {}
+    details_tasks = {k: finalize_detail_bucket(v, acc) for k, v in folded_tasks.items()}
+    details_providers = {k: finalize_detail_bucket(v, acc) for k, v in folded_p_details.items()}
 
     provider_usage: dict[str, dict[str, Any]] = {}
     for provider, tokens in sorted(
-        acc.provider_tokens.items(), key=lambda item: (-item[1], item[0])
-    )[:MAX_MODELS]:
-        p_tokens = bound_aggregate(tokens, acc) if provider in acc.provider_has_tokens else None
+        folded_p_tokens.items(), key=lambda item: (-item[1], item[0])
+    ):
+        p_tokens = bound_aggregate(tokens, acc) if provider in folded_p_has else None
         p_sub = (
-            bound_aggregate(acc.provider_sub_tokens.get(provider, 0), acc)
-            if provider in acc.provider_has_tokens
+            bound_aggregate(folded_p_sub.get(provider, 0), acc)
+            if provider in folded_p_has
             else None
         )
+        p_detail = details_providers.get(provider, {})
+        raw_est = p_detail.get("estimatedUsd")
+        raw_act = p_detail.get("actualUsd")
         p_entry: dict[str, Any] = {
             "tokens": p_tokens,
             "subscriptionTokens": p_sub,
-            "estimatedCostUsd": round(acc.provider_cost.get(provider, 0.0), 4),
+            "estimatedCostUsd": round(raw_est, 6) if raw_est is not None else None,
+            "actualCostUsd": round(raw_act, 6) if raw_act is not None else None,
         }
-        if p_tokens is not None and provider in acc.provider_missing_tokens:
+        if p_tokens is not None and provider in folded_p_missing:
             p_entry["tokensPartial"] = True
         provider_usage[provider] = p_entry
-
-    details_totals = finalize_detail_bucket(acc.details, acc) if acc.has_usage_section else {}
-    details_tasks = {k: finalize_detail_bucket(v, acc) for k, v in acc.task_details.items()}
-    details_providers = {k: finalize_detail_bucket(v, acc) for k, v in acc.provider_details.items()}
 
     record: dict[str, Any] = {
         "schemaVersion": 1,
@@ -1921,6 +2593,8 @@ def build_record(now: dt.datetime | None = None) -> dict[str, Any] | None:
             "providerKeySpace": "canonical",
             "truncated": acc.truncated,
             "saturated": acc.saturated,
+            "warnings": [],
+            "stores": {"found": found, "scanned": scanned, "failed": failed},
             "totals": details_totals,
             "tasks": details_tasks,
             "providers": details_providers,
@@ -1953,16 +2627,88 @@ def build_record(now: dt.datetime | None = None) -> dict[str, Any] | None:
         record["details"]["tasks"] = {}
         record["details"]["providers"] = {}
 
-    # Sync flags after all bound_aggregate() calls so late saturation is never dropped.
+    # Sync flags and warnings after all bound_aggregate() calls so late saturation is never dropped.
     record["details"]["truncated"] = acc.truncated
     record["details"]["saturated"] = acc.saturated
+    record["details"]["warnings"] = sorted(acc.warnings)[:MAX_WARNINGS]
 
     return record
 
 
 def _model_bucket_sort_key(item: tuple[str, dict[str, Any]]) -> tuple[int, str]:
     name, bucket = item
-    return (-sum(v for v in bucket.values() if isinstance(v, int)), name)
+    return (
+        -sum(v for v in bucket.values() if isinstance(v, int) and not isinstance(v, bool)),
+        name,
+    )
+
+
+def _add_record_warning(record: dict[str, Any], code: str) -> None:
+    details = record.get("details")
+    if not isinstance(details, dict):
+        return
+    details["truncated"] = True
+    existing = details.get("warnings")
+    warnings = set(existing) if isinstance(existing, list) else set()
+    if len(warnings) < MAX_WARNINGS or code in warnings:
+        warnings.add(code)
+    details["warnings"] = sorted(warnings)[:MAX_WARNINGS]
+
+
+def _fold_model_usage(
+    models: dict[str, dict[str, Any]],
+    max_entries: int = 32,
+    record: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Keep top models and fold overflow into 'other' while preserving exact token
+    component sums and partialComponents metadata."""
+    if len(models) <= max_entries:
+        return dict(models)
+    non_other = [
+        (k, v)
+        for k, v in sorted(models.items(), key=_model_bucket_sort_key)
+        if k != "other"
+    ]
+    keep_limit = max(0, max_entries - 1)
+    kept = non_other[:keep_limit]
+    overflow = non_other[keep_limit:]
+
+    merged = empty_bucket()
+    missing: set[str] = set()
+    sources = ([models["other"]] if "other" in models and isinstance(models["other"], dict) else []) + [
+        b for _, b in overflow if isinstance(b, dict)
+    ]
+    saturated_keys: set[str] = set()
+    for b in sources:
+        b_partial = set(b.get("partialComponents") or ())
+        for k in TOKEN_COMPONENT_KEYS:
+            if k in saturated_keys:
+                continue
+            val = b.get(k)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                new_val = (merged[k] or 0) + val
+                if new_val > MAX_AGGREGATE_VALUE:
+                    merged[k] = None
+                    saturated_keys.add(k)
+                else:
+                    merged[k] = new_val
+                if k in b_partial:
+                    missing.add(k)
+            else:
+                missing.add(k)
+
+    other_entry: dict[str, Any] = dict(merged)
+    partial_keys = sorted(k for k in missing if other_entry.get(k) is not None)
+    if partial_keys:
+        other_entry["partialComponents"] = partial_keys
+
+    if saturated_keys and record is not None and isinstance(record.get("details"), dict):
+        record["details"]["saturated"] = True
+        _add_record_warning(record, "counter_saturated")
+
+    folded = dict(kept)
+    folded["other"] = other_entry
+    return folded
 
 
 def _fold_today_models(tbm: dict[str, int], max_entries: int = 32) -> dict[str, int]:
@@ -1984,28 +2730,31 @@ def _fold_today_models(tbm: dict[str, int], max_entries: int = 32) -> dict[str, 
 
 def serialize_record(record: dict[str, Any]) -> str:
     """Serialize under MAX_RECORD_BYTES, degrading gracefully without breaking
-    todayTokensByModel reconciliation or hiding truncation (R2 #6)."""
+    modelUsage/todayTokensByModel reconciliation or hiding truncation (R2 #6)."""
     payload = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
     if len(payload.encode("utf-8")) <= MAX_RECORD_BYTES:
         return payload
 
-    if isinstance(record.get("details"), dict):
-        record["details"]["truncated"] = True
+    _add_record_warning(record, "payload_truncated")
 
-    models = record.get("modelUsage") or {}
-    ranked = sorted(models.items(), key=_model_bucket_sort_key)
-    record["modelUsage"] = dict(ranked[:32])
+    models = record.get("modelUsage")
+    if isinstance(models, dict) and len(models) > 32:
+        record["modelUsage"] = _fold_model_usage(models, max_entries=32, record=record)
+        _add_record_warning(record, "model_buckets_folded")
     record["activeDates"] = (record.get("activeDates") or [])[-90:]
-    if isinstance(record.get("todayTokensByModel"), dict):
-        record["todayTokensByModel"] = _fold_today_models(record["todayTokensByModel"], max_entries=32)
+    tbm = record.get("todayTokensByModel")
+    if isinstance(tbm, dict) and len(tbm) > 32:
+        record["todayTokensByModel"] = _fold_today_models(tbm, max_entries=32)
+        _add_record_warning(record, "model_buckets_folded")
 
     payload = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
     if len(payload.encode("utf-8")) <= MAX_RECORD_BYTES:
         return payload
 
-    record["modelUsage"] = {}
+    record.pop("modelUsage", None)
     record.pop("todayTokensByModel", None)
     record["activeDates"] = []
+    _add_record_warning(record, "payload_truncated")
     payload = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
     if len(payload.encode("utf-8")) > MAX_RECORD_BYTES:
         raise ValueError("record exceeds payload ceiling")

@@ -199,7 +199,9 @@ def run_all() -> int:
     now_dt = dt.datetime.now(dt.timezone.utc)
     today = now_dt.astimezone().date()
     yesterday = today - dt.timedelta(days=1)
-    t_today = dt.datetime.combine(today, dt.time(12, 0)).timestamp()
+    # Keep t_today <= now_dt even when the test suite runs before local noon,
+    # since clean_epoch() enforces a 5-minute future clock-skew ceiling.
+    t_today = max(hu.day_start_epoch(today) + 1.0, min(dt.datetime.combine(today, dt.time(12, 0)).timestamp(), now_dt.timestamp() - 60.0))
     t_yest = dt.datetime.combine(yesterday, dt.time(12, 0)).timestamp()
 
     print("#2: model row intersects message-day weights with row lifetime span")
@@ -644,6 +646,7 @@ def run_all() -> int:
         conn = make_memory_conn()
         # Create 2,000 distinct valid assistant message days (within 1970..today)
         base_day = today - dt.timedelta(days=1999)
+        r3_2_now = dt.datetime.combine(today, dt.time(18, 0)).timestamp()
         conn.executemany(
             "INSERT INTO messages VALUES ('s-huge', 'assistant', ?)",
             [(dt.datetime.combine(base_day + dt.timedelta(days=i), dt.time(12, 0)).timestamp(),) for i in range(2000)],
@@ -654,7 +657,7 @@ def run_all() -> int:
         )
         t0 = time.monotonic()
         acc = hu.Accumulator()
-        hu.scan_store(conn, acc, today=today, now_epoch=now_dt.timestamp())
+        hu.scan_store(conn, acc, today=today, now_epoch=r3_2_now)
         elapsed = time.monotonic() - t0
         expect(elapsed < 1.5, f"R3 #2: 20,000 undated rows x 2,000 groups finished in {elapsed:.3f}s (< 1.5s)")
         expect(hu.round_scaled_tokens(acc.today_total_tokens_scaled) == 100, f"R3 #2: 200,000 / 2,000 == 100 today tokens, got {hu.round_scaled_tokens(acc.today_total_tokens_scaled)}")
@@ -1370,6 +1373,9 @@ def run_all() -> int:
         print("R12/R13/R14: sessions and prompts share one in-window scan; indexed TEXT timestamps are read through lexicographic index ranges")
         day_start = hu.day_start_epoch(ref_day)
         day_end = hu.day_start_epoch(ref_day + dt.timedelta(days=1))  # the collector's own calendar bounds
+        # Anchor R12-R16 end-of-day so full-day text_today() spans stay <= anchor_now in every host timezone.
+        r12_now_utc = dt.datetime.fromtimestamp(day_end - 1.0, tz=dt.timezone.utc)
+        r12_now_ts = r12_now_utc.timestamp()
         txt_ddl = "CREATE TABLE messages (session_id TEXT, role TEXT, timestamp TEXT)"
         comp_ddl = (
             "CREATE TABLE messages (a INTEGER, b TEXT, session_id TEXT, role TEXT, timestamp TEXT,"
@@ -1486,7 +1492,7 @@ def run_all() -> int:
             with tempfile.TemporaryDirectory() as td:
                 db_tc = seed_text_store(td, ddl, idxs, rows, r12_sessions if with_sessions else None, insert, encoding)
                 os.environ["HERMES_HOME"] = td
-                rec_tc = hu.build_record(now=ref_utc)
+                rec_tc = hu.build_record(now=r12_now_utc)
                 got = (
                     None if rec_tc is None else (
                         rec_tc.get("todaySessions"), rec_tc.get("todayPrompts"), rec_tc.get("totalPrompts"),
@@ -1498,7 +1504,7 @@ def run_all() -> int:
                 # Few rows fall inside today's ranges, so the in-window query must answer without
                 # scanning the table: a table scan is aborted by the per-statement VM-op cap.
                 shape, scan, n_clauses, _ = window_scan(
-                    conn_tc, "messages", ref_ts, day_start, day_end, NO_SCAN_CAP if few_in_range else None
+                    conn_tc, "messages", r12_now_ts, day_start, day_end, NO_SCAN_CAP if few_in_range else None
                 )
                 conn_tc.close()
                 expect(shape == want_shape, f"{label}: {shape} scan built from {n_clauses} clauses (want {want_shape})")
@@ -1568,7 +1574,7 @@ def run_all() -> int:
             forms_ok = forms_bad = 0
             bad: list[tuple[str, int]] = []
             for form in candidates:
-                ts = hu.clean_epoch(form, lo + 43200.0)
+                ts = hu.clean_epoch(form, hi)
                 if ts is None or not (lo <= ts < hi):
                     continue  # outside this window: hu_in_day() rejects it, so the ranges need not hold it
                 hits = hits_of(sql, params, form)
@@ -1605,7 +1611,7 @@ def run_all() -> int:
         for name, (lo, hi) in (("fine", fine), ("coarse", coarse)):
 
             def in_this_window(value: str) -> bool:
-                ts = hu.clean_epoch(value, lo + 43200.0)
+                ts = hu.clean_epoch(value, hi)
                 return ts is not None and lo <= ts < hi
 
             # Both lists are checked against clean_epoch() first, so a typo cannot turn a coverage
@@ -1635,7 +1641,7 @@ def run_all() -> int:
                    ("s_today", "assistant", "1.800082e9")],
             )
             conn_c = hu.connect(db_c)
-            shape_c, scan_c, n_cl, _ = window_scan(conn_c, "messages", coarse_lo + 3600.0, coarse[0], coarse[1], NO_SCAN_CAP)
+            shape_c, scan_c, n_cl, _ = window_scan(conn_c, "messages", coarse[1], coarse[0], coarse[1], NO_SCAN_CAP)
             conn_c.close()
             expect(shape_c == "ranged" and scan_c is not None and (scan_c["n"], scan_c["p"]) == (3, 2),
                    f"R16 #2: coarse-boundary day, 1.1M future and historical scientific rows: in-window query answered "
@@ -1671,7 +1677,7 @@ def run_all() -> int:
             os.environ["HERMES_HOME"] = td
             conn_d = hu.connect(db_days)
             acc_d = hu.Accumulator()
-            hu.scan_store(conn_d, acc_d, today=ref_day, now_epoch=ref_ts)
+            hu.scan_store(conn_d, acc_d, today=ref_day, now_epoch=r12_now_ts)
             conn_d.close()
             want_oldest = ref_day - dt.timedelta(days=729)
             expect(
@@ -1682,7 +1688,7 @@ def run_all() -> int:
                 f"Tier 1 #4a: scan_store kept newest 730 days [{min(acc_d.session_days)}..{max(acc_d.session_days)}] "
                 f"(want [{want_oldest}..{ref_day}]), truncated={acc_d.truncated}",
             )
-            rec_d = hu.build_record(now=ref_utc)
+            rec_d = hu.build_record(now=r12_now_utc)
             want_tail_first = hu.day_string(ref_day - dt.timedelta(days=hu.MAX_ACTIVE_DATES - 1))
             expect(
                 rec_d is not None
@@ -1690,7 +1696,8 @@ def run_all() -> int:
                 and len(rec_d.get("activeDates") or []) == hu.MAX_ACTIVE_DATES
                 and rec_d["activeDates"][0] == want_tail_first
                 and rec_d["activeDates"][-1] == hu.day_string(ref_day)
-                and rec_d["details"]["truncated"] is True,
+                and rec_d["details"]["truncated"] is True
+                and "session_days_capped" in rec_d["details"]["warnings"],
                 f"Tier 1 #4b: build_record activeDays={rec_d.get('activeDays') if rec_d else None}, "
                 f"tail=[{rec_d['activeDates'][0] if rec_d else None}..{rec_d['activeDates'][-1] if rec_d else None}], "
                 f"truncated={rec_d['details']['truncated'] if rec_d else None}",
@@ -1711,7 +1718,7 @@ def run_all() -> int:
             c.commit()
             c.close()
             os.environ["HERMES_HOME"] = td
-            rec_inv = hu.build_record(now=ref_utc)
+            rec_inv = hu.build_record(now=r12_now_utc)
             expect(
                 rec_inv is not None
                 and rec_inv.get("activeDays") == 730
@@ -1784,7 +1791,8 @@ def run_all() -> int:
                     and rec_sat_ad.get("todayPrompts") == 1
                     and rec_sat_ad.get("activeDays") is None
                     and rec_sat_ad["details"]["truncated"] is True
-                    and rec_sat_ad["details"]["saturated"] is True,
+                    and rec_sat_ad["details"]["saturated"] is True
+                    and "counter_saturated" in rec_sat_ad["details"]["warnings"],
                     f"Tier 1 BS#2b: late activeDays-only saturation sets truncated+saturated "
                     f"(activeDays={rec_sat_ad.get('activeDays') if rec_sat_ad else None}, "
                     f"trunc={rec_sat_ad['details']['truncated'] if rec_sat_ad else None}, "
@@ -1792,6 +1800,564 @@ def run_all() -> int:
                 )
             finally:
                 hu.MAX_AGGREGATE_VALUE = orig_max_agg
+
+        # ------------------------------------------------------------------
+        # Tier 2 Regression Tests
+        # ------------------------------------------------------------------
+        full_usage_ddl = (
+            "CREATE TABLE session_model_usage ("
+            "session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,"
+            "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+            "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,"
+            "actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,"
+            "api_call_count INTEGER, task TEXT)"
+        )
+
+        print("Tier 2 #1: messages budget starvation preserves tokens, mid-cursor sqlite error stages atomically")
+        # 1a: huge messages table exhausts budget AFTER session_model_usage already succeeded.
+        with tempfile.TemporaryDirectory() as td:
+            db_starve = Path(td) / "state.db"
+            c = sqlite3.connect(db_starve)
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.execute("INSERT INTO sessions VALUES ('s1', ?)", (ref_ts,))
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c.executemany(
+                "INSERT INTO messages VALUES ('s1', 'user', ?)",
+                [(ref_ts - 86400 - i,) for i in range(6000)],
+            )
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m1','nous','',800,200,0,0,0,0.05,NULL,'estimated',?,?,2,'coding')",
+                (ref_ts, ref_ts),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            orig_budget = hu.SQLITE_OP_BUDGET
+            try:
+                hu.SQLITE_OP_BUDGET = 20_000
+                rec_st = hu.build_record(now=ref_utc)
+            finally:
+                hu.SQLITE_OP_BUDGET = orig_budget
+            expect(
+                rec_st is not None
+                and rec_st["hasLocalStats"] is True
+                and rec_st["hasPromptStats"] is False
+                and rec_st.get("todayTotalTokens") == 1000
+                and rec_st["details"]["totals"]["tokens"] == 1000
+                and "todayPrompts" not in rec_st
+                and rec_st["details"]["truncated"] is True
+                and "sqlite_budget_exceeded" in rec_st["details"]["warnings"]
+                and rec_st["details"]["stores"] == {"found": 1, "scanned": 1, "failed": 0},
+                f"Tier 2 #1a: messages budget starvation kept 1000 tokens and emitted sqlite_budget_exceeded "
+                f"(tok={rec_st.get('todayTotalTokens') if rec_st else None}, hasPrompt={rec_st.get('hasPromptStats') if rec_st else None}, "
+                f"warns={rec_st['details']['warnings'] if rec_st else None}, stores={rec_st['details']['stores'] if rec_st else None})",
+            )
+
+        # 1b: multi-store atomic staging — Store 2 aborts mid-cursor on indexed session_model_usage;
+        # Store 1 totals stay uncorrupted and Store 2 sessions/prompts are NOT leaked.
+        with tempfile.TemporaryDirectory() as td:
+            db1 = Path(td) / "state.db"
+            c1 = sqlite3.connect(db1)
+            c1.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c1.execute("INSERT INTO sessions VALUES ('s1', ?)", (ref_ts,))
+            c1.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c1.execute("INSERT INTO messages VALUES ('s1', 'user', ?)", (ref_ts,))
+            c1.execute(full_usage_ddl)
+            c1.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m1','nous','',500,0,0,0,0,0.02,NULL,'estimated',?,?,1,'ordinary')",
+                (ref_ts, ref_ts),
+            )
+            c1.commit()
+            c1.close()
+
+            p2 = Path(td) / "profiles" / "p2"
+            p2.mkdir(parents=True)
+            db2 = p2 / "state.db"
+            c2 = sqlite3.connect(db2)
+            c2.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c2.executemany("INSERT INTO sessions VALUES (?, ?)", [(f"s2_{i}", ref_ts) for i in range(10)])
+            c2.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c2.executemany("INSERT INTO messages VALUES (?, 'user', ?)", [(f"s2_{i}", ref_ts) for i in range(10)])
+            c2.execute(full_usage_ddl)
+            c2.execute("CREATE INDEX idx_u_last ON session_model_usage(last_seen)")
+            c2.executemany(
+                "INSERT INTO session_model_usage VALUES (?,'m2','nous','',100,0,0,0,0,0.01,NULL,'estimated',?,?,1,'ordinary')",
+                [(f"s2_{i}", ref_ts - i, ref_ts - i) for i in range(5000)],
+            )
+            c2.commit()
+            c2.close()
+
+            os.environ["HERMES_HOME"] = td
+            orig_budget = hu.SQLITE_OP_BUDGET
+            try:
+                hu.SQLITE_OP_BUDGET = 20_000
+                rec_ms = hu.build_record(now=ref_utc)
+            finally:
+                hu.SQLITE_OP_BUDGET = orig_budget
+            expect(
+                rec_ms is not None
+                and rec_ms["hasLocalStats"] is True
+                and rec_ms.get("totalSessions") == 1
+                and rec_ms.get("totalPrompts") == 1
+                and rec_ms["details"]["totals"]["tokens"] == 500
+                and rec_ms["details"]["truncated"] is True
+                and "sqlite_budget_exceeded" in rec_ms["details"]["warnings"]
+                and rec_ms["details"]["stores"] == {"found": 2, "scanned": 1, "failed": 1},
+                f"Tier 2 #1b: aborted Store 2 never leaked sessions/prompts into Store 1 totals "
+                f"(sess={rec_ms.get('totalSessions') if rec_ms else None}, prompts={rec_ms.get('totalPrompts') if rec_ms else None}, "
+                f"tok={rec_ms['details']['totals'].get('tokens') if rec_ms else None}, "
+                f"stores={rec_ms['details']['stores'] if rec_ms else None}, warns={rec_ms['details']['warnings'] if rec_ms else None})",
+            )
+
+        # 1c: mid-cursor sqlite3.Error in message_day_weights is caught cleanly without raising.
+        conn_mw = make_memory_conn()
+        conn_mw.executemany(
+            "INSERT INTO messages VALUES (?, 'assistant', ?)",
+            [(f"s{i}", ref_ts - (i % 5) * 86400) for i in range(400)],
+        )
+        step_counter = {"n": 0}
+
+        def _trip_mid_weights() -> int:
+            step_counter["n"] += 1
+            return 1 if step_counter["n"] >= 3 else 0
+
+        conn_mw.set_progress_handler(_trip_mid_weights, 50)
+        acc_mw = hu.Accumulator()
+        w_err = hu.message_day_weights(conn_mw, [f"s{i}" for i in range(400)], acc_mw, now_epoch=ref_ts)
+        conn_mw.set_progress_handler(None, 0)
+        conn_mw.close()
+        expect(
+            isinstance(w_err, dict)
+            and acc_mw.truncated is True
+            and "sqlite_budget_exceeded" in acc_mw.warnings,
+            f"Tier 2 #1c: message_day_weights caught mid-cursor interrupted cleanly (trunc={acc_mw.truncated}, warns={acc_mw.warnings})",
+        )
+
+        # 1d: unreadable corrupt DB file closes handle and reports store_unreadable + failed=1.
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "state.db").write_bytes(b"not a valid sqlite database file at all")
+            os.environ["HERMES_HOME"] = td
+            rec_bad = hu.build_record(now=ref_utc)
+            expect(
+                rec_bad is not None
+                and rec_bad["hasLocalStats"] is False
+                and rec_bad["details"]["truncated"] is True
+                and "store_unreadable" in rec_bad["details"]["warnings"]
+                and rec_bad["details"]["stores"] == {"found": 1, "scanned": 0, "failed": 1},
+                f"Tier 2 #1d: corrupt state.db reported store_unreadable + stores.failed=1 "
+                f"(stores={rec_bad['details']['stores'] if rec_bad else None}, warns={rec_bad['details']['warnings'] if rec_bad else None})",
+            )
+
+        print("Tier 2 #2: clamp_token rejects corrupt values as None and flags >2^53 saturation")
+        for bad_val in (-500, float("nan"), float("inf"), float("-inf"), 12.5, "bad", "12.5", "", True, False, b"12"):
+            acc_ct = hu.Accumulator()
+            res = hu.clamp_token(bad_val, acc_ct)
+            expect(
+                res is None and acc_ct.truncated is True and acc_ct.saturated is False and "corrupt_counter" in acc_ct.warnings,
+                f"Tier 2 #2a: clamp_token({bad_val!r}) -> None + corrupt_counter (got res={res}, sat={acc_ct.saturated}, w={acc_ct.warnings})",
+            )
+        acc_ok = hu.Accumulator()
+        expect(
+            hu.clamp_token(10.0, acc_ok) == 10
+            and hu.clamp_token("42", acc_ok) == 42
+            and hu.clamp_token(hu.MAX_TOKEN_VALUE, acc_ok) == hu.MAX_TOKEN_VALUE
+            and acc_ok.truncated is False
+            and acc_ok.saturated is False
+            and not acc_ok.warnings,
+            "Tier 2 #2b: clamp_token accepts valid exact int/float/string up to 2^53 cleanly",
+        )
+        acc_ov = hu.Accumulator()
+        expect(
+            hu.clamp_token(hu.MAX_TOKEN_VALUE + 1, acc_ov) is None
+            and acc_ov.saturated is True
+            and acc_ov.truncated is True
+            and "counter_saturated" in acc_ov.warnings,
+            f"Tier 2 #2c: clamp_token(2^53 + 1) -> None + saturated + counter_saturated (w={acc_ov.warnings})",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m_bad','nous','',-500,'bad',NULL,NULL,NULL,0.01,NULL,'estimated',?,?,-1,'ordinary')",
+                (ref_ts, ref_ts),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_corrupt = hu.build_record(now=ref_utc)
+            expect(
+                rec_corrupt["details"]["totals"]["tokens"] is None
+                and "todayTotalTokens" not in rec_corrupt
+                and rec_corrupt["details"]["totals"]["unknownCallRows"] == 1
+                and rec_corrupt["details"]["truncated"] is True
+                and "corrupt_counter" in rec_corrupt["details"]["warnings"],
+                f"Tier 2 #2d: corrupt token/call row stays None (not 0) with corrupt_counter ({rec_corrupt['details']})",
+            )
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m_sat','nous','',?,10,0,0,?,0.01,NULL,'estimated',?,?,?,'ordinary')",
+                (hu.MAX_TOKEN_VALUE + 1, hu.MAX_TOKEN_VALUE + 5, ref_ts, ref_ts, hu.MAX_TOKEN_VALUE + 1),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_ov = hu.build_record(now=ref_utc)
+            expect(
+                rec_ov["modelUsage"]["m_sat"]["inputTokens"] is None
+                and rec_ov["modelUsage"]["m_sat"]["outputTokens"] == 10
+                and rec_ov["details"]["totals"]["reasoning"] is None
+                and rec_ov["details"]["totals"]["unknownCallRows"] == 1
+                and rec_ov["details"]["saturated"] is True
+                and rec_ov["details"]["truncated"] is True
+                and "counter_saturated" in rec_ov["details"]["warnings"],
+                f"Tier 2 #2e: single-row >2^53 counters reject as None + saturated + counter_saturated ({rec_ov['details']})",
+            )
+
+        print("Tier 2 #3: latestStatusRows null-cost bucketing, numeric-TEXT finite_cost, >1e12 cost saturation, providerUsage null+actualCostUsd")
+        acc_fc = hu.Accumulator()
+        expect(
+            hu.finite_cost("0.125", acc_fc) == 0.125
+            and hu.finite_cost(0, acc_fc) == 0.0
+            and acc_fc.truncated is False,
+            "Tier 2 #3a: finite_cost accepts numeric TEXT and zero without warnings",
+        )
+        for bad_cost in (True, False, -0.01, float("nan"), float("inf"), "not-a-cost"):
+            acc_fc_bad = hu.Accumulator()
+            expect(
+                hu.finite_cost(bad_cost, acc_fc_bad) is None
+                and acc_fc_bad.truncated is True
+                and "corrupt_counter" in acc_fc_bad.warnings,
+                f"Tier 2 #3b: finite_cost({bad_cost!r}) rejected with corrupt_counter",
+            )
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.execute("INSERT INTO session_model_usage VALUES ('s1','m1','p_null_est','',100,50,0,0,0,NULL,NULL,'estimated',?,?,1,'ordinary')", (ref_ts, ref_ts))
+            c.execute("INSERT INTO session_model_usage VALUES ('s2','m1','p_null_act','',100,50,0,0,0,NULL,NULL,'actual',?,?,1,'ordinary')", (ref_ts, ref_ts))
+            c.execute("INSERT INTO session_model_usage VALUES ('s3','m1','p_actual_txt','',100,50,0,0,0,NULL,'0.125','actual',?,?,1,'ordinary')", (ref_ts, ref_ts))
+            c.execute("INSERT INTO session_model_usage VALUES ('s4','m1','p_included','subscription_included',100,50,0,0,0,NULL,NULL,'included',?,?,1,'ordinary')", (ref_ts, ref_ts))
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_cost = hu.build_record(now=ref_utc)
+            lsr = rec_cost["details"]["totals"]["latestStatusRows"]
+            pu = rec_cost["providerUsage"]
+            expect(
+                lsr == {"estimated": 0, "actual": 1, "included": 1, "unknown": 2},
+                f"Tier 2 #3c: null-cost estimated/actual rows bucketed into unknown ({lsr})",
+            )
+            expect(
+                pu["p_null_est"]["estimatedCostUsd"] is None
+                and pu["p_null_est"]["actualCostUsd"] is None
+                and pu["p_actual_txt"]["estimatedCostUsd"] is None
+                and pu["p_actual_txt"]["actualCostUsd"] == 0.125
+                and pu["p_included"]["estimatedCostUsd"] is None
+                and pu["p_included"]["actualCostUsd"] is None,
+                f"Tier 2 #3d: providerUsage emits null for unobserved cost and exposes actualCostUsd ({pu})",
+            )
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.execute("INSERT INTO session_model_usage VALUES ('s1','m1','nous','',10,0,0,0,0,6e11,NULL,'estimated',?,?,1,'ordinary')", (ref_ts, ref_ts))
+            c.execute("INSERT INTO session_model_usage VALUES ('s2','m1','nous','',10,0,0,0,0,6e11,NULL,'estimated',?,?,1,'ordinary')", (ref_ts, ref_ts))
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_csat = hu.build_record(now=ref_utc)
+            expect(
+                rec_csat["details"]["totals"]["estimatedUsd"] == 1e12
+                and rec_csat["details"]["saturated"] is True
+                and rec_csat["details"]["truncated"] is True
+                and "counter_saturated" in rec_csat["details"]["warnings"],
+                f"Tier 2 #3e: cost sum > 1e12 flags saturated + truncated + counter_saturated ({rec_csat['details']})",
+            )
+
+        print("Tier 2 #4a: multi-day Day-2 zero-attribution fix and _compressed_summary filtering in message_day_weights")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL, _compressed_summary INTEGER)")
+            d1_noon = hu.day_start_epoch(ref_day - dt.timedelta(days=1)) + 43200.0
+            d2_noon = hu.day_start_epoch(ref_day) + 43200.0
+            d2_end_utc = dt.datetime.fromtimestamp(d2_noon + 3600.0, tz=dt.timezone.utc)
+            # s1: Day 1 has assistant messages, Day 2 has NONE despite last_seen on Day 2!
+            c.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?, 0)", (d1_noon,))
+            c.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?, 0)", (d1_noon + 60.0,))
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m1','nous','',1000,0,0,0,0,0.01,NULL,'estimated',?,?,2,'ordinary')",
+                (d1_noon, d2_noon),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_d2 = hu.build_record(now=d2_end_utc)
+            yest_str = hu.day_string(ref_day - dt.timedelta(days=1))
+            yest_bar = [d for d in rec_d2["recentDays"] if d["date"] == yest_str][0]
+            expect(
+                rec_d2.get("todayTotalTokens") == 500 and yest_bar["messageCount"] == 500,
+                f"Tier 2 #4a1: Day-2 missing assistant message falls back to span (today={rec_d2.get('todayTotalTokens')}, yest={yest_bar['messageCount']})",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL, _compressed_summary INTEGER)")
+            d1_noon = hu.day_start_epoch(ref_day - dt.timedelta(days=1)) + 43200.0
+            d2_noon = hu.day_start_epoch(ref_day) + 43200.0
+            d2_end_utc = dt.datetime.fromtimestamp(d2_noon + 3600.0, tz=dt.timezone.utc)
+            c.execute("INSERT INTO messages VALUES ('s2', 'assistant', ?, 0)", (d1_noon,))
+            for i in range(9):
+                c.execute("INSERT INTO messages VALUES ('s2', 'assistant', ?, 1)", (d1_noon + i + 1,))
+            c.execute("INSERT INTO messages VALUES ('s2', 'assistant', ?, 0)", (d2_noon,))
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s2','m1','nous','',1000,0,0,0,0,0.01,NULL,'estimated',?,?,2,'ordinary')",
+                (d1_noon, d2_noon),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_cs = hu.build_record(now=d2_end_utc)
+            expect(
+                rec_cs.get("todayTotalTokens") == 500,
+                f"Tier 2 #4a2: _compressed_summary rows excluded from message_day_weights (today={rec_cs.get('todayTotalTokens')}, want 500)",
+            )
+
+        print("Tier 2 #4b: near-midnight future clock skew clamping (+60s->today, +1000s->invalid) and non-NULL invalid first_seen/last_seen")
+        near_mid_ts = hu.day_start_epoch(ref_day + dt.timedelta(days=1)) - 30.0  # 23:59:30 local on ref_day
+        near_mid_utc = dt.datetime.fromtimestamp(near_mid_ts, tz=dt.timezone.utc)
+        tomorrow_str = hu.day_string(ref_day + dt.timedelta(days=1))
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_skew','m1','nous','',500,0,0,0,0,0.01,NULL,'estimated',?,?,1,'ordinary')",
+                (near_mid_ts + 60.0, near_mid_ts + 60.0),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_sk = hu.build_record(now=near_mid_utc)
+            expect(
+                rec_sk.get("todayTotalTokens") == 500
+                and hu.day_string(ref_day) in rec_sk["activeDates"]
+                and tomorrow_str not in rec_sk["activeDates"]
+                and rec_sk["details"]["truncated"] is False
+                and rec_sk["details"]["warnings"] == [],
+                f"Tier 2 #4b1: +60s near-midnight skew clamped to today (today={rec_sk.get('todayTotalTokens')}, dates={rec_sk['activeDates']}, warns={rec_sk['details']['warnings']})",
+            )
+
+            # +1000s exceeds 300s skew tolerance -> rejected + invalid_timestamp
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_far','m1','nous','',200,0,0,0,0,0.01,NULL,'estimated',?,?,1,'ordinary')",
+                (near_mid_ts + 1000.0, near_mid_ts + 1000.0),
+            )
+            c.commit()
+            c.close()
+            rec_far = hu.build_record(now=near_mid_utc)
+            expect(
+                tomorrow_str not in rec_far["activeDates"]
+                and rec_far["details"]["truncated"] is True
+                and "invalid_timestamp" in rec_far["details"]["warnings"],
+                f"Tier 2 #4b2: +1000s future timestamp rejected with invalid_timestamp (dates={rec_far['activeDates']}, warns={rec_far['details']['warnings']})",
+            )
+
+        # Non-NULL invalid first_seen with valid last_seen still flags truncated + invalid_timestamp
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_half','m1','nous','',200,0,0,0,0,0.01,NULL,'estimated',-100,?,1,'ordinary')",
+                (ref_ts,),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_half = hu.build_record(now=ref_utc)
+            expect(
+                rec_half.get("todayTotalTokens") == 200
+                and rec_half["details"]["truncated"] is True
+                and "invalid_timestamp" in rec_half["details"]["warnings"],
+                f"Tier 2 #4b3: invalid non-NULL first_seen with valid last_seen flags invalid_timestamp (today={rec_half.get('todayTotalTokens')}, warns={rec_half['details']['warnings']})",
+            )
+
+        print("Tier 2 #5: serialize_record stage-1 modelUsage folding, stage-2 key pop, and deterministic top-N overflow")
+        # 5a: stage-1 folding reconciles modelUsage totals exactly and preserves partialComponents.
+        s1_models = {
+            f"model-{'x' * 90}-{i:02d}": {
+                "inputTokens": 100,
+                "outputTokens": 10 if i != 63 else None,
+                "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0,
+            }
+            for i in range(64)
+        }
+        s1_record = {
+            "schemaVersion": 1,
+            "id": "hermes",
+            "name": "Hermes Agent",
+            "todayTotalTokens": 6400,
+            "todayTokensByModel": {k: 100 for k in s1_models},
+            "modelUsage": s1_models,
+            "activeDates": ["2026-06-15"] * 365,
+            "details": {
+                "truncated": False,
+                "saturated": False,
+                "warnings": [],
+                "totals": {"tokens": 6400},
+                "providers": {f"p-{i}": {"rows": 1, "note": "z" * 4000} for i in range(60)},
+                "tasks": {},
+            },
+        }
+        s1_payload = hu.serialize_record(s1_record)
+        s1_parsed = json.loads(s1_payload)
+        s1_mu = s1_parsed["modelUsage"]
+        s1_in_sum = sum(v["inputTokens"] for v in s1_mu.values())
+        s1_out_sum = sum(v["outputTokens"] for v in s1_mu.values())
+        expect(
+            len(s1_mu) == 32
+            and "other" in s1_mu
+            and s1_in_sum == 6400
+            and s1_out_sum == 630
+            and s1_mu["other"].get("partialComponents") == ["outputTokens"]
+            and s1_parsed["details"]["truncated"] is True
+            and "payload_truncated" in s1_parsed["details"]["warnings"]
+            and "model_buckets_folded" in s1_parsed["details"]["warnings"],
+            f"Tier 2 #5a: stage-1 folded 64->32 models with exact reconciliation (len={len(s1_mu)}, in={s1_in_sum}, out={s1_out_sum}, other={s1_mu.get('other')}, w={s1_parsed['details']['warnings']})",
+        )
+
+        # 5b: stage-2 pops modelUsage instead of emitting {}.
+        s2_record = {
+            "schemaVersion": 1,
+            "id": "hermes",
+            "name": "Hermes Agent",
+            "todayTotalTokens": 6400,
+            "todayTokensByModel": {f"m-{'y' * 100}-{i:02d}": 100 for i in range(64)},
+            "modelUsage": {
+                f"m-{'y' * 100}-{i:02d}": {
+                    "inputTokens": 100,
+                    "outputTokens": 0,
+                    "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0,
+                }
+                for i in range(64)
+            },
+            "activeDates": ["2026-06-15"] * 365,
+            "details": {
+                "truncated": False,
+                "saturated": False,
+                "warnings": [],
+                "totals": {"tokens": 6400},
+                "providers": {"big": {"note": "q" * 255_000}},
+                "tasks": {},
+            },
+        }
+        s2_payload = hu.serialize_record(s2_record)
+        s2_parsed = json.loads(s2_payload)
+        expect(
+            "modelUsage" not in s2_parsed
+            and "todayTokensByModel" not in s2_parsed
+            and s2_parsed["activeDates"] == []
+            and s2_parsed["details"]["truncated"] is True
+            and "payload_truncated" in s2_parsed["details"]["warnings"],
+            f"Tier 2 #5b: stage-2 popped modelUsage key instead of emitting {{}} (has_mu={'modelUsage' in s2_parsed}, w={s2_parsed['details']['warnings']})",
+        )
+
+        # 5c: deterministic top-N overflow for models (>64), providers (>64), tasks (>32), including existing 'other'.
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            # Insert 65 tiny newer rows (including one already named 'other') + 1 huge OLDER row last!
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_oth','other','other','',5,0,0,0,0,0.01,NULL,'estimated',?,?,1,'other')",
+                (ref_ts, ref_ts),
+            )
+            for i in range(65):
+                c.execute(
+                    "INSERT INTO session_model_usage VALUES (?,?,?,'',10,0,0,0,0,0.01,NULL,'estimated',?,?,1,?)",
+                    (f"s_t{i}", f"tiny-m-{i:02d}", f"tiny-p-{i:02d}", ref_ts - i, ref_ts - i, f"tiny-task-{i:02d}"),
+                )
+            # Huge older bucket — must be ranked #1 despite oldest last_seen!
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_big','giant-model','giant-provider','',500000,0,0,0,0,5.0,NULL,'estimated',?,?,10,'giant-task')",
+                (ref_ts - 10000, ref_ts - 10000),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_top = hu.build_record(now=ref_utc)
+            mu_top = rec_top["modelUsage"]
+            pu_top = rec_top["providerUsage"]
+            dp_top = rec_top["details"]["providers"]
+            dt_top = rec_top["details"]["tasks"]
+            expected_total = 5 + 65 * 10 + 500000
+            expect(
+                len(mu_top) == hu.MAX_MODELS
+                and "giant-model" in mu_top
+                and mu_top["giant-model"]["inputTokens"] == 500000
+                and sum(v["inputTokens"] for v in mu_top.values()) == expected_total,
+                f"Tier 2 #5c1: deterministic model top-64 kept giant-model and reconciled {expected_total} (len={len(mu_top)}, sum={sum(v['inputTokens'] for v in mu_top.values())})",
+            )
+            expect(
+                len(pu_top) == hu.MAX_MODELS
+                and set(pu_top.keys()) == set(dp_top.keys())
+                and "giant-provider" in pu_top
+                and pu_top["giant-provider"]["tokens"] == 500000
+                and sum(v["tokens"] for v in pu_top.values()) == expected_total,
+                f"Tier 2 #5c2: deterministic provider top-64 kept giant-provider in lockstep with details.providers (len={len(pu_top)}, sum={sum(v['tokens'] for v in pu_top.values())})",
+            )
+            expect(
+                len(dt_top) == hu.MAX_TASKS
+                and "giant-task" in dt_top
+                and dt_top["giant-task"]["tokens"] == 500000
+                and sum(v["tokens"] for v in dt_top.values()) == expected_total,
+                f"Tier 2 #5c3: deterministic task top-32 kept giant-task and reconciled {expected_total} (len={len(dt_top)}, sum={sum(v['tokens'] for v in dt_top.values())})",
+            )
+            warns_top = set(rec_top["details"]["warnings"])
+            expect(
+                rec_top["details"]["truncated"] is True
+                and {"model_buckets_folded", "provider_buckets_folded", "task_buckets_folded"}.issubset(warns_top),
+                f"Tier 2 #5c4: overflow folding emitted all 3 *_buckets_folded warnings ({sorted(warns_top)})",
+            )
+
+        print("Tier 2 #6: details.warnings & details.stores + Blind Spot #3 optional-token NULLs do not trigger false omission truncation")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m1','nous','',100,50,NULL,NULL,NULL,0.01,NULL,'estimated',?,?,1,'ordinary')",
+                (ref_ts, ref_ts),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_opt = hu.build_record(now=ref_utc)
+            expect(
+                rec_opt["details"]["truncated"] is False
+                and rec_opt["details"]["warnings"] == ["missing_optional_tokens"]
+                and rec_opt["details"]["stores"] == {"found": 1, "scanned": 1, "failed": 0},
+                f"Tier 2 #6a: optional-only cache/reasoning NULLs emit missing_optional_tokens with truncated=False ({rec_opt['details']})",
+            )
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m1','nous','',100,NULL,0,0,0,0.01,NULL,'estimated',?,?,1,'ordinary')",
+                (ref_ts, ref_ts),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_core = hu.build_record(now=ref_utc)
+            expect(
+                rec_core["details"]["truncated"] is True
+                and "missing_core_tokens" in rec_core["details"]["warnings"]
+                and rec_core["details"]["stores"] == {"found": 1, "scanned": 1, "failed": 0},
+                f"Tier 2 #6b: core output_tokens NULL emits missing_core_tokens with truncated=True ({rec_core['details']})",
+            )
 
     finally:
         if orig_home is None:
