@@ -3181,14 +3181,29 @@ func updateBannerPresentation(
     }
 }
 
+/// Returns the available update version to surface in the menu bar tooltip/AX label,
+/// strictly when an update is `.available` AND the banner is visible (respects Skip/Later
+/// and avoids announcing "available" during active install or failed states).
+func menuBarAvailableUpdateVersion(state: UpdateState, isUpdateBannerVisible: Bool) -> SemVer? {
+    guard case .available(let release) = state, isUpdateBannerVisible else {
+        return nil
+    }
+    return release.version
+}
+
 /// Menu item title for the footer More (`...`) menu update action.
-func updateMenuItemTitle(state: UpdateState) -> String {
+/// When the currently available release has been skipped, offers "Check for Updates…"
+/// so the user always has a UI path to manually re-check and clear the skip.
+func updateMenuItemTitle(state: UpdateState, skippedVersion: SemVer? = nil) -> String {
     switch state {
     case .idle, .upToDate, .failed:
         return "Check for Updates…"
     case .checking:
         return "Checking for Updates…"
     case .available(let release):
+        if skippedVersion == release.version {
+            return "Check for Updates…"
+        }
         return "Install Update \(release.version.tagString)…"
     case .downloading(let release):
         return "Downloading \(release.version.tagString)…"
@@ -3197,6 +3212,13 @@ func updateMenuItemTitle(state: UpdateState) -> String {
     case .installing(let release):
         return "Installing \(release.version.tagString)…"
     }
+}
+
+/// True when clicking the More menu update item should immediately install the available
+/// release rather than running a manual check (false when the release was skipped).
+func shouldInstallFromUpdateMenu(state: UpdateState, skippedVersion: SemVer? = nil) -> Bool {
+    guard case .available(let release) = state else { return false }
+    return skippedVersion != release.version
 }
 
 /// Pure presentation model for the About panel's update status and action row.
@@ -3211,7 +3233,8 @@ struct AboutUpdatePresentation: Equatable {
 func aboutUpdatePresentation(
     state: UpdateState,
     currentVersionDisplay: String,
-    isAutomaticCheckEnabled: Bool = true
+    isAutomaticCheckEnabled: Bool = true,
+    skippedVersion: SemVer? = nil
 ) -> AboutUpdatePresentation {
     switch state {
     case .idle:
@@ -3243,6 +3266,18 @@ func aboutUpdatePresentation(
         )
     case .available(let release):
         let tag = release.version.tagString
+        if skippedVersion == release.version {
+            let suffix = isAutomaticCheckEnabled
+                ? "Checks automatically for newer releases."
+                : "Automatic checks paused for untagged builds."
+            return AboutUpdatePresentation(
+                statusText: "Skipped \(tag) · \(suffix)",
+                actionTitle: "Check for Updates…",
+                isActionDisabled: false,
+                isInstallAction: false,
+                showOpenReleasePage: false
+            )
+        }
         return AboutUpdatePresentation(
             statusText: "Update available: \(tag)",
             actionTitle: "Install \(tag) & Restart",
@@ -5231,8 +5266,8 @@ struct ContentView: View {
                     Button("About Hermes Usage") {
                         openWindow(id: "about")
                     }
-                    Button(updateMenuItemTitle(state: updater.state)) {
-                        if case .available = updater.state {
+                    Button(updateMenuItemTitle(state: updater.state, skippedVersion: updater.skippedVersion)) {
+                        if shouldInstallFromUpdateMenu(state: updater.state, skippedVersion: updater.skippedVersion) {
                             manualUpdateCheckRequested = false
                             updater.installAvailableUpdate()
                         } else {

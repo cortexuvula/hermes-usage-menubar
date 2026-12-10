@@ -3895,6 +3895,16 @@ struct I2Tests {
                    "menu title for .upToDate")
             expect(updateMenuItemTitle(state: .available(release140)) == "Install Update v1.4.0…",
                    "menu title for .available")
+            expect(shouldInstallFromUpdateMenu(state: .available(release140)),
+                   "unskipped .available installs from More menu")
+            expect(updateMenuItemTitle(state: .available(release140), skippedVersion: SemVer(1, 4, 0)) == "Check for Updates…",
+                   "skipped .available restores 'Check for Updates…' in More menu")
+            expect(!shouldInstallFromUpdateMenu(state: .available(release140), skippedVersion: SemVer(1, 4, 0)),
+                   "skipped .available routes More menu click to manual checkNow instead of install")
+            expect(updateMenuItemTitle(state: .available(release140), skippedVersion: SemVer(1, 3, 9)) == "Install Update v1.4.0…",
+                   "older skipped version does not suppress newer .available in More menu")
+            expect(shouldInstallFromUpdateMenu(state: .available(release140), skippedVersion: SemVer(1, 3, 9)),
+                   "older skipped version keeps install action for newer .available")
             expect(updateMenuItemTitle(state: .downloading(release140)) == "Downloading v1.4.0…",
                    "menu title for .downloading")
             expect(updateMenuItemTitle(state: .verifying(release140)) == "Verifying v1.4.0…",
@@ -3931,6 +3941,40 @@ struct I2Tests {
                    && !aboutAvail.isActionDisabled
                    && aboutAvail.showOpenReleasePage,
                    "About panel .available offers Install vX.Y.Z & Restart and Release Notes")
+
+            let aboutSkipped = aboutUpdatePresentation(
+                state: .available(release140),
+                currentVersionDisplay: "1.3.1",
+                isAutomaticCheckEnabled: true,
+                skippedVersion: SemVer(1, 4, 0)
+            )
+            expect(aboutSkipped.actionTitle == "Check for Updates…"
+                   && !aboutSkipped.isInstallAction
+                   && !aboutSkipped.isActionDisabled
+                   && !aboutSkipped.showOpenReleasePage
+                   && aboutSkipped.statusText == "Skipped v1.4.0 · Checks automatically for newer releases.",
+                   "About panel skipped .available exposes Check for Updates… to re-check/clear skip, got '\(aboutSkipped.statusText)'")
+
+            let aboutOlderSkipped = aboutUpdatePresentation(
+                state: .available(release140),
+                currentVersionDisplay: "1.3.1",
+                isAutomaticCheckEnabled: true,
+                skippedVersion: SemVer(1, 3, 9)
+            )
+            expect(aboutOlderSkipped.isInstallAction && aboutOlderSkipped.actionTitle == "Install v1.4.0 & Restart",
+                   "About panel ignores older skipped version when newer release is available")
+
+            // menuBarAvailableUpdateVersion gating (respects Skip, Later, and non-.available states)
+            expect(menuBarAvailableUpdateVersion(state: .available(release140), isUpdateBannerVisible: true) == SemVer(1, 4, 0),
+                   "menuBarAvailableUpdateVersion returns version when .available and banner visible")
+            expect(menuBarAvailableUpdateVersion(state: .available(release140), isUpdateBannerVisible: false) == nil,
+                   "menuBarAvailableUpdateVersion returns nil when skipped or dismissed for session")
+            expect(menuBarAvailableUpdateVersion(state: .downloading(release140), isUpdateBannerVisible: true) == nil,
+                   "menuBarAvailableUpdateVersion returns nil while downloading")
+            expect(menuBarAvailableUpdateVersion(state: .installing(release140), isUpdateBannerVisible: true) == nil,
+                   "menuBarAvailableUpdateVersion returns nil while installing")
+            expect(menuBarAvailableUpdateVersion(state: .failed(message: "err", release: release140), isUpdateBannerVisible: true) == nil,
+                   "menuBarAvailableUpdateVersion returns nil when failed")
 
             let aboutDl = aboutUpdatePresentation(state: .downloading(release140), currentVersionDisplay: "1.3.1")
             let aboutVer = aboutUpdatePresentation(state: .verifying(release140), currentVersionDisplay: "1.3.1")

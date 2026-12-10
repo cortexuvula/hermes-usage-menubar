@@ -57,7 +57,8 @@ struct AboutPanel: View {
         let updateInfo = aboutUpdatePresentation(
             state: updater.state,
             currentVersionDisplay: updater.currentVersion?.tagString ?? version.shortVersionDisplay,
-            isAutomaticCheckEnabled: updater.isAutomaticCheckEnabled
+            isAutomaticCheckEnabled: updater.isAutomaticCheckEnabled,
+            skippedVersion: updater.skippedVersion
         )
         VStack(spacing: 16) {
             Image(nsImage: NSApp.applicationIconImage)
@@ -157,7 +158,10 @@ struct MenuBarLabelView: View {
     var body: some View {
         let presentation = menuBarPresentation(
             model: model,
-            availableUpdateVersion: updater.availableRelease?.version
+            availableUpdateVersion: menuBarAvailableUpdateVersion(
+                state: updater.state,
+                isUpdateBannerVisible: updater.isUpdateBannerVisible
+            )
         )
         HStack(spacing: 4) {
             Image(systemName: presentation.symbolName)
