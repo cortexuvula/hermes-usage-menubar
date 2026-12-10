@@ -1247,7 +1247,7 @@ def scan_store(
                     rows = conn.execute(
                         f"SELECT hu_valid_day({started}, ?) AS day,"
                         f" COUNT(*) AS n FROM sessions WHERE {started} IS NOT NULL"
-                        " GROUP BY day LIMIT 732",
+                        " GROUP BY day ORDER BY day DESC LIMIT 732",
                         (anchor_now,),
                     )
                     for row in rows:
@@ -1256,6 +1256,8 @@ def scan_store(
                             # WHERE started IS NOT NULL already excluded genuine NULLs, so
                             # any NULL/invalid date conversion means invalid timestamp (R4 #5, R5 #3).
                             acc.truncated = True
+                            continue
+                        if day in acc.session_days:
                             continue
                         if len(acc.session_days) >= 730:
                             acc.truncated = True
@@ -1950,6 +1952,10 @@ def build_record(now: dt.datetime | None = None) -> dict[str, Any] | None:
         record["details"]["totals"] = {}
         record["details"]["tasks"] = {}
         record["details"]["providers"] = {}
+
+    # Sync flags after all bound_aggregate() calls so late saturation is never dropped.
+    record["details"]["truncated"] = acc.truncated
+    record["details"]["saturated"] = acc.saturated
 
     return record
 

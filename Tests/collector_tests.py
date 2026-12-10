@@ -1654,6 +1654,145 @@ def run_all() -> int:
         expect(gated == {"UTF-8": "idx_ts", "UTF-16le": None, "UTF-16be": None},
                f"R15 #5: the ranges are enabled for UTF-8 databases only (selected index by encoding: {gated})")
 
+        print("Tier 1 #4: >730 active session days retains the newest 730 days and still flags truncation")
+        with tempfile.TemporaryDirectory() as td:
+            db_days = Path(td) / "state.db"
+            c = sqlite3.connect(db_days)
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.executemany(
+                "INSERT INTO sessions VALUES (?, ?)",
+                [
+                    (f"s-{i}", hu.day_start_epoch(ref_day - dt.timedelta(days=i)) + 43200.0)
+                    for i in range(800)
+                ],
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            conn_d = hu.connect(db_days)
+            acc_d = hu.Accumulator()
+            hu.scan_store(conn_d, acc_d, today=ref_day, now_epoch=ref_ts)
+            conn_d.close()
+            want_oldest = ref_day - dt.timedelta(days=729)
+            expect(
+                len(acc_d.session_days) == 730
+                and min(acc_d.session_days) == want_oldest
+                and max(acc_d.session_days) == ref_day
+                and acc_d.truncated is True,
+                f"Tier 1 #4a: scan_store kept newest 730 days [{min(acc_d.session_days)}..{max(acc_d.session_days)}] "
+                f"(want [{want_oldest}..{ref_day}]), truncated={acc_d.truncated}",
+            )
+            rec_d = hu.build_record(now=ref_utc)
+            want_tail_first = hu.day_string(ref_day - dt.timedelta(days=hu.MAX_ACTIVE_DATES - 1))
+            expect(
+                rec_d is not None
+                and rec_d.get("activeDays") == 730
+                and len(rec_d.get("activeDates") or []) == hu.MAX_ACTIVE_DATES
+                and rec_d["activeDates"][0] == want_tail_first
+                and rec_d["activeDates"][-1] == hu.day_string(ref_day)
+                and rec_d["details"]["truncated"] is True,
+                f"Tier 1 #4b: build_record activeDays={rec_d.get('activeDays') if rec_d else None}, "
+                f"tail=[{rec_d['activeDates'][0] if rec_d else None}..{rec_d['activeDates'][-1] if rec_d else None}], "
+                f"truncated={rec_d['details']['truncated'] if rec_d else None}",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            db_days_inv = Path(td) / "state.db"
+            c = sqlite3.connect(db_days_inv)
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.executemany(
+                "INSERT INTO sessions VALUES (?, ?)",
+                [
+                    (f"s-{i}", hu.day_start_epoch(ref_day - dt.timedelta(days=i)) + 43200.0)
+                    for i in range(730)
+                ]
+                + [("s-bad", 1e15)],
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_inv = hu.build_record(now=ref_utc)
+            expect(
+                rec_inv is not None
+                and rec_inv.get("activeDays") == 730
+                and rec_inv["details"]["truncated"] is True,
+                f"Tier 1 #4c: 730 valid days + 1 invalid timestamp preserves all 730 days and flags truncated "
+                f"(activeDays={rec_inv.get('activeDays') if rec_inv else None}, "
+                f"truncated={rec_inv['details']['truncated'] if rec_inv else None})",
+            )
+
+        print("Tier 1 Blind Spot #2: late bound_aggregate() saturation syncs details.truncated and details.saturated")
+        with tempfile.TemporaryDirectory() as td:
+            db_sat = Path(td) / "state.db"
+            c = sqlite3.connect(db_sat)
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            ref_yest_ts = hu.day_start_epoch(ref_day - dt.timedelta(days=1)) + 43200.0
+            c.executemany(
+                "INSERT INTO sessions VALUES (?, ?)",
+                [("s1", ref_ts), ("s2", ref_ts), ("s3", ref_ts), ("s4", ref_yest_ts), ("s5", ref_yest_ts)],
+            )
+            c.executemany(
+                "INSERT INTO messages VALUES (?, 'user', ?)",
+                [("s1", ref_ts), ("s2", ref_ts), ("s3", ref_ts), ("s4", ref_yest_ts), ("s5", ref_yest_ts)],
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            orig_max_agg = hu.MAX_AGGREGATE_VALUE
+            try:
+                hu.MAX_AGGREGATE_VALUE = 4
+                rec_sat = hu.build_record(now=ref_utc)
+                expect(
+                    rec_sat is not None
+                    and rec_sat.get("totalPrompts") is None
+                    and rec_sat.get("totalSessions") is None
+                    and rec_sat.get("todayPrompts") == 3
+                    and rec_sat.get("todaySessions") == 3
+                    and rec_sat.get("activeDays") == 2
+                    and rec_sat["details"]["truncated"] is True
+                    and rec_sat["details"]["saturated"] is True,
+                    f"Tier 1 BS#2a: late totalPrompts/totalSessions saturation sets truncated+saturated "
+                    f"(totP={rec_sat.get('totalPrompts') if rec_sat else None}, "
+                    f"totS={rec_sat.get('totalSessions') if rec_sat else None}, "
+                    f"trunc={rec_sat['details']['truncated'] if rec_sat else None}, "
+                    f"sat={rec_sat['details']['saturated'] if rec_sat else None})",
+                )
+            finally:
+                hu.MAX_AGGREGATE_VALUE = orig_max_agg
+
+        with tempfile.TemporaryDirectory() as td:
+            db_sat_ad = Path(td) / "state.db"
+            c = sqlite3.connect(db_sat_ad)
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            ref_yest_ts = hu.day_start_epoch(ref_day - dt.timedelta(days=1)) + 43200.0
+            c.execute("INSERT INTO sessions VALUES ('s1', ?)", (ref_yest_ts,))
+            c.execute("INSERT INTO messages VALUES ('s1', 'user', ?)", (ref_ts,))
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            orig_max_agg = hu.MAX_AGGREGATE_VALUE
+            try:
+                hu.MAX_AGGREGATE_VALUE = 1
+                rec_sat_ad = hu.build_record(now=ref_utc)
+                expect(
+                    rec_sat_ad is not None
+                    and rec_sat_ad.get("totalSessions") == 1
+                    and rec_sat_ad.get("todaySessions") == 1
+                    and rec_sat_ad.get("totalPrompts") == 1
+                    and rec_sat_ad.get("todayPrompts") == 1
+                    and rec_sat_ad.get("activeDays") is None
+                    and rec_sat_ad["details"]["truncated"] is True
+                    and rec_sat_ad["details"]["saturated"] is True,
+                    f"Tier 1 BS#2b: late activeDays-only saturation sets truncated+saturated "
+                    f"(activeDays={rec_sat_ad.get('activeDays') if rec_sat_ad else None}, "
+                    f"trunc={rec_sat_ad['details']['truncated'] if rec_sat_ad else None}, "
+                    f"sat={rec_sat_ad['details']['saturated'] if rec_sat_ad else None})",
+                )
+            finally:
+                hu.MAX_AGGREGATE_VALUE = orig_max_agg
+
     finally:
         if orig_home is None:
             os.environ.pop("HERMES_HOME", None)
