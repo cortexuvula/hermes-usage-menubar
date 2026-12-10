@@ -18,8 +18,35 @@ func expect(_ cond: Bool, _ label: String) {
 /// Scripted executor: returns queued outcomes in order.
 final class ScriptedExecutor: CollectorExecuting {
     var outcomes: [CollectorOutcome]
+    var runCount = 0
     init(_ outcomes: [CollectorOutcome]) { self.outcomes = outcomes }
     func run(timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome {
+        runCount += 1
+        if outcomes.isEmpty { return CollectorOutcome(kind: .failure("script exhausted"), elapsed: 0) }
+        return outcomes.removeFirst()
+    }
+}
+
+/// Gated executor: blocks on a semaphore for the specified 1-based invocation
+/// so tests can assert mid-refresh `.loading` state deterministically.
+final class GatedExecutor: CollectorExecuting {
+    private var outcomes: [CollectorOutcome]
+    private let blockOnCall: Int
+    let enteredBlockedCall = DispatchSemaphore(value: 0)
+    let releaseBlockedCall = DispatchSemaphore(value: 0)
+    private var callIndex = 0
+
+    init(_ outcomes: [CollectorOutcome], blockOnCall: Int) {
+        self.outcomes = outcomes
+        self.blockOnCall = blockOnCall
+    }
+
+    func run(timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome {
+        callIndex += 1
+        if callIndex == blockOnCall {
+            enteredBlockedCall.signal()
+            _ = releaseBlockedCall.wait(timeout: .now() + 5)
+        }
         if outcomes.isEmpty { return CollectorOutcome(kind: .failure("script exhausted"), elapsed: 0) }
         return outcomes.removeFirst()
     }
@@ -2045,8 +2072,10 @@ struct I2Tests {
                    "inherited caveat must not embed the DEFAULT scope description, got '\(caveatInherited)'")
             expect(caveatDefault != caveatInherited,
                    "caveat differs between default and inherited scopes")
-            expect(caveatDefault.contains("mid-scan"),
-                   "caveat keeps the empty-file fallback warning")
+            expect(caveatDefault.contains("read-only") && caveatDefault.contains("never creates"),
+                   "caveat truthfully describes read-only non-creating behavior, got '\(caveatDefault)'")
+            expect(!caveatDefault.contains("create an empty file"),
+                   "caveat no longer carries stale empty-file fallback claim")
 
             let pathsDefault = emptySectionStorePaths(launchScope: .appDefaultRoot)
             expect(pathsDefault == ["~/.hermes/state.db", "~/.hermes/profiles/*/state.db"],
@@ -2393,6 +2422,343 @@ struct I2Tests {
                    "R3 #3: receipt qualifies partial daily estimate")
             expect(receipt.contains("Recorded history: at least 1,599 tokens"),
                    "R3 #3: receipt qualifies partial recorded history")
+        }
+
+        // ---- Tier 1 Swift audit fixes (#5.1, #5.5, #5.6, #5.10, #5.11, #5.12, #5.13, #5.15) ----
+        print("Tier 1 (#5.1): formatUsageReceipt unknownCallRows == 0 / 1 / N")
+        do {
+            let fixtureRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("Fixtures/TotalsChip")
+            let currentFixture = try! JSONDecoder().decode(
+                UsageRecord.self,
+                from: Data(contentsOf: fixtureRoot.appendingPathComponent("t9-current-collector.json"))
+            )
+            expect(currentFixture.details?.totals?.unknownCallRows == 0,
+                   "t9-current-collector fixture carries unknownCallRows == 0")
+            let zeroReceipt = formatUsageReceipt(currentFixture, loadState: .success, launchScope: .appDefaultRoot)
+            let zeroCallsLine = zeroReceipt.components(separatedBy: "\n").first { $0.hasPrefix("Reported calls: ") } ?? ""
+            expect(zeroCallsLine == "Reported calls: 2",
+                   "unknownCallRows == 0 omits unavailable suffix, got '\(zeroCallsLine)'")
+            expect(!zeroReceipt.contains("call count unavailable for 0"),
+                   "receipt never prints 'call count unavailable for 0 rows'")
+
+            let oneUnknown = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"totals\":{\"tokens\":100,\"calls\":2,\"unknownCallRows\":1}}}"
+            ))
+            let oneReceipt = formatUsageReceipt(oneUnknown, loadState: .success, launchScope: .appDefaultRoot)
+            let oneCallsLine = oneReceipt.components(separatedBy: "\n").first { $0.hasPrefix("Reported calls: ") } ?? ""
+            expect(oneCallsLine == "Reported calls: 2 (call count unavailable for 1 row)",
+                   "unknownCallRows == 1 uses singular '1 row', got '\(oneCallsLine)'")
+
+            let threeUnknown = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"totals\":{\"tokens\":100,\"calls\":2,\"unknownCallRows\":3}}}"
+            ))
+            let threeReceipt = formatUsageReceipt(threeUnknown, loadState: .success, launchScope: .appDefaultRoot)
+            let threeCallsLine = threeReceipt.components(separatedBy: "\n").first { $0.hasPrefix("Reported calls: ") } ?? ""
+            expect(threeCallsLine == "Reported calls: 2 (call count unavailable for 3 rows)",
+                   "unknownCallRows == 3 uses plural '3 rows', got '\(threeCallsLine)'")
+
+            let nilCallsWithUnknown = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"totals\":{\"tokens\":100,\"calls\":null,\"unknownCallRows\":2}}}"
+            ))
+            let nilCallsReceipt = formatUsageReceipt(nilCallsWithUnknown, loadState: .success, launchScope: .appDefaultRoot)
+            let nilCallsLine = nilCallsReceipt.components(separatedBy: "\n").first { $0.hasPrefix("Reported calls: ") } ?? ""
+            expect(nilCallsLine == "Reported calls: unavailable (call count unavailable for 2 rows)",
+                   "nil calls with unknownCallRows > 0 still notes missing rows, got '\(nilCallsLine)'")
+        }
+
+        print("Tier 1 (#5.12): preserve existing data and accounts during .loading refreshes")
+        do {
+            let populatedRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"todayTotalTokens\":100}"
+            ))
+            let noDataRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":false}"
+            ))
+            let future = Date().timeIntervalSince1970 + 600
+            let sampleSnap = AccountSnapshot(
+                schemaVersion: 1, provider: "nous", scope: "account", accountSelection: "auto",
+                fetchedAt: future - 600, expiresAt: future, source: "test", plan: "Pro",
+                windows: [], available: true, status: "observed", accessStatus: "allowed",
+                remainingUsd: 5.0, currency: "USD"
+            )
+
+            // Routing predicates
+            expect(shouldShowLoadingPlaceholder(loadState: .initial, record: nil, accounts: []),
+                   "initial empty state shows loading placeholder")
+            expect(shouldShowLoadingPlaceholder(loadState: .loading, record: nil, accounts: []),
+                   "first loading with no retained data shows loading placeholder")
+            expect(!shouldShowLoadingPlaceholder(loadState: .loading, record: populatedRec, accounts: []),
+                   "refresh with retained record does NOT blank to loading placeholder")
+            expect(!shouldShowLoadingPlaceholder(loadState: .loading, record: nil, accounts: [sampleSnap]),
+                   "refresh with retained accounts does NOT blank to loading placeholder")
+            expect(!shouldShowAccountsSection(loadState: .loading, record: nil, accounts: []),
+                   "initial loading hides accounts section")
+            expect(shouldShowAccountsSection(loadState: .loading, record: populatedRec, accounts: []),
+                   "loading with retained populated record keeps accounts section routed")
+            expect(shouldShowAccountsSection(loadState: .loading, record: nil, accounts: [sampleSnap]),
+                   "loading with retained accounts keeps accounts section visible")
+            expect(!shouldShowAccountsSection(loadState: .loading, record: noDataRec, accounts: []),
+                   "loading with noData record and no accounts hides accounts section")
+            expect(shouldShowAccountsSection(loadState: .loading, record: noDataRec, accounts: [sampleSnap]),
+                   "loading with noData record and accounts keeps accounts section visible")
+
+            // Live UsageModel mid-refresh check using GatedExecutor
+            let gated = GatedExecutor([
+                CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"todayTotalTokens\":111}"
+                )), elapsed: 0.01),
+                CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"todayTotalTokens\":222}"
+                )), elapsed: 0.01),
+            ], blockOnCall: 2)
+            let m = await MainActor.run { UsageModel(executor: gated, collectorTimeout: 5) }
+            _ = await drainModel(m)
+            expect(m.loadState == .success && m.record?.todayTotalTokens == 111, "first load populates record")
+
+            await MainActor.run { m.refresh() }
+            let entered = gated.enteredBlockedCall.wait(timeout: .now() + 2) == .success
+            expect(entered, "second refresh entered background executor")
+            let midState = await MainActor.run { (m.isLoading, m.loadState, m.record?.todayTotalTokens,
+                                                  shouldShowLoadingPlaceholder(loadState: m.loadState, record: m.record, accounts: m.effectiveAccounts),
+                                                  shouldShowAccountsSection(loadState: m.loadState, record: m.record, accounts: m.effectiveAccounts)) }
+            expect(midState.0 == true && midState.1 == .loading, "model is actively loading during second refresh")
+            expect(midState.2 == 111, "prior record remains intact mid-refresh")
+            expect(midState.3 == false, "loading placeholder suppressed while prior record is retained")
+            expect(midState.4 == true, "accounts section stays routed while prior record is retained")
+
+            gated.releaseBlockedCall.signal()
+            _ = await drainModel(m)
+            expect(m.loadState == .success && m.record?.todayTotalTokens == 222, "second refresh lands updated record")
+        }
+
+        print("Tier 1 (#5.10): menuBarPresentation — single warning icon, no permanent ellipsis, exact AX, truncated in help")
+        do {
+            let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
+            let normalRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"todayTotalTokens\":145500}"
+            ))
+            let normal = menuBarPresentation(
+                record: normalRec, loadState: .success, isStale: false, isDayStale: false,
+                accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(normal.symbolName == "chart.bar.fill", "normal uses chart icon")
+            expect(normal.statusText == "146k", "normal compact statusText is 146k, got '\(normal.statusText)'")
+            expect(!normal.statusText.contains("⚠︎"), "normal statusText has no warning glyph")
+            expect(normal.help.contains("145,500 tokens"), "normal help carries exact count")
+            expect(normal.accessibilityLabel.contains("145,500 tokens") && !normal.accessibilityLabel.contains("146k"),
+                   "A8: normal AX announces exact 145,500 tokens, not compact 146k, got '\(normal.accessibilityLabel)'")
+
+            // Stale warning with tokens: warning icon ONLY in symbolName, NO duplicate ⚠︎ in statusText
+            let stale = menuBarPresentation(
+                record: normalRec, loadState: .stale("timeout"), isStale: true, isDayStale: false,
+                accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(stale.symbolName == "exclamationmark.triangle.fill", "stale uses warning SF Symbol")
+            expect(stale.statusText == "146k" && !stale.statusText.contains("⚠︎"),
+                   "stale statusText drops duplicate ⚠︎ glyph, got '\(stale.statusText)'")
+            expect(stale.help.contains("Warning:") && stale.help.contains("refresh failed"),
+                   "stale help explains warning reason, got '\(stale.help)'")
+            expect(stale.accessibilityLabel.contains("145,500 tokens") && stale.accessibilityLabel.contains("warning:") && !stale.accessibilityLabel.contains("⚠︎"),
+                   "stale AX announces exact tokens + warning words with no raw glyph, got '\(stale.accessibilityLabel)'")
+
+            // Partial + truncated record: floor statusText + partial collection in help & AX
+            let partialTrunc = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":1599,\"todayTokensPartial\":true,\"details\":{\"truncated\":true}}"
+            ))
+            let ptPres = menuBarPresentation(
+                record: partialTrunc, loadState: .success, isStale: false, isDayStale: false,
+                accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(ptPres.statusText == "≥ 1.5k", "partial today floors to ≥ 1.5k, got '\(ptPres.statusText)'")
+            expect(ptPres.help.contains("at least 1,599 tokens") && ptPres.help.contains("Partial local collection"),
+                   "help surfaces partial tokens and details.truncated, got '\(ptPres.help)'")
+            expect(ptPres.accessibilityLabel.contains("at least 1,599 tokens") && ptPres.accessibilityLabel.contains("partial local collection"),
+                   "AX surfaces partial tokens and truncation, got '\(ptPres.accessibilityLabel)'")
+
+            // Initial loading uses "…"; terminal no-token states use "—", never permanent "…"
+            let loadingEmpty = menuBarPresentation(
+                record: nil, loadState: .loading, isStale: false, isDayStale: false,
+                accountingDate: nil, updatedAt: nil, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(loadingEmpty.statusText == "…" && loadingEmpty.accessibilityLabel == "Hermes usage: loading",
+                   "initial loading renders ellipsis and 'loading' AX, got '\(loadingEmpty.statusText)' / '\(loadingEmpty.accessibilityLabel)'")
+
+            let noDataPres = menuBarPresentation(
+                record: nil, loadState: .noData, isStale: false, isDayStale: false,
+                accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(noDataPres.statusText == "—" && noDataPres.symbolName == "chart.bar.fill",
+                   ".noData renders em dash without warning icon, got '\(noDataPres.statusText)'")
+            expect(!noDataPres.accessibilityLabel.contains("…"), ".noData AX never announces ellipsis")
+
+            let failedPres = menuBarPresentation(
+                record: nil, loadState: .failed("boom"), isStale: false, isDayStale: false,
+                accountingDate: nil, updatedAt: nil, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(failedPres.statusText == "—" && failedPres.symbolName == "exclamationmark.triangle.fill",
+                   ".failed renders em dash with warning icon, got '\(failedPres.statusText)'")
+            expect(failedPres.help.contains("Warning:") && failedPres.help.contains("update failed"),
+                   ".failed help names warning reason, got '\(failedPres.help)'")
+
+            let costOnlyRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true}"
+            ))
+            let costOnlyPres = menuBarPresentation(
+                record: costOnlyRec, loadState: .success, isStale: false, isDayStale: false,
+                accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(costOnlyPres.statusText == "—", "cost-only day renders em dash, not ellipsis")
+            expect(costOnlyPres.help.contains("tokens unavailable (not zero)"), "cost-only help clarifies not zero")
+        }
+
+        print("Tier 1 (#5.5): workloadsSection partialTokens, unknownCallRows, tooltips, hasNilWorkloadCost")
+        do {
+            let workloadRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"tasks\":{" +
+                "\"other\":{\"tokens\":9000,\"calls\":10,\"estimatedUsd\":0.10}," +
+                "\"ordinary\":{\"tokens\":null,\"calls\":3,\"estimatedUsd\":null}," +
+                "\"alpha\":{\"tokens\":1599,\"partialTokens\":true,\"calls\":1250,\"unknownCallRows\":1,\"estimatedUsd\":0.05}," +
+                "\"beta\":{\"tokens\":0,\"calls\":0,\"estimatedUsd\":0.0}" +
+                "}}}"
+            ))
+            let entries = sortedTaskEntries(workloadRec)
+            expect(entries.map(\.name) == ["alpha", "beta", "ordinary", "other"],
+                   "sortedTaskEntries orders explicit observed -> explicit zero -> ordinary -> other, got \(entries.map(\.name))")
+            expect(entries[0].partialTokens == true && entries[0].unknownCallRows == 1,
+                   "sortedTaskEntries preserves partialTokens and unknownCallRows")
+
+            let alphaTok = workloadTokensDisplay(tokens: entries[0].tokens, partialTokens: entries[0].partialTokens)
+            expect(alphaTok.value == "≥ 1.5k" && alphaTok.help.contains("At least 1,599 tokens"),
+                   "partial workload tokens floor to '≥ 1.5k' with exact help, got '\(alphaTok.value)' / '\(alphaTok.help)'")
+            let nilTok = workloadTokensDisplay(tokens: nil, partialTokens: false)
+            expect(nilTok.value == "—" && nilTok.help.contains("not zero"),
+                   "nil workload tokens render em dash with not-zero help")
+
+            let alphaCalls = workloadCallsDisplay(calls: entries[0].calls, unknownCallRows: entries[0].unknownCallRows)
+            expect(alphaCalls.value == "1.2k" && alphaCalls.help.contains("1,250 reported calls") && alphaCalls.help.contains("1 usage row"),
+                   "workloadCallsDisplay provides exact count + unknown rows help, got '\(alphaCalls.help)'")
+
+            let alphaAx = formatWorkloadAccessibilitySummary(entries[0])
+            expect(alphaAx.contains("at least 1,599 tokens") && alphaAx.contains("call count unavailable for 1 usage row"),
+                   "workload AX qualifies partial tokens and unknown call rows, got '\(alphaAx)'")
+
+            expect(hasNilWorkloadCost(workloadRec), "hasNilWorkloadCost detects nil task estimatedUsd")
+            let cleanTasksRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"tasks\":{\"alpha\":{\"tokens\":100,\"calls\":1,\"estimatedUsd\":0.01}}}}"
+            ))
+            expect(!hasNilWorkloadCost(cleanTasksRec), "hasNilWorkloadCost false when all tasks have costs")
+        }
+
+        print("Tier 1 (#5.6): todayTokensByModel partial qualification, pin 'other' last, shortName")
+        do {
+            let todayModelRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":5000,\"todayTokensPartial\":true," +
+                "\"todayTokensByModel\":{\"other\":99999,\"anthropic/claude-sonnet-4\":1599,\"openai/gpt-5\":2000}}"
+            ))
+            let sortedToday = sortedTodayModelEntries(todayModelRec)
+            expect(sortedToday.map(\.key) == ["openai/gpt-5", "anthropic/claude-sonnet-4", "other"],
+                   "sortedTodayModelEntries pins 'other' last even when largest, got \(sortedToday.map(\.key))")
+            expect(todayModelDisplayLabel("other") == "Other models", "'other' renders as 'Other models'")
+            expect(todayModelDisplayLabel("anthropic/claude-sonnet-4") == "claude-sonnet-4", "shortName strips provider prefix")
+            let partialDisp = todayModelTokensDisplay(tokens: 1599, isPartial: true)
+            expect(partialDisp.value == "≥ 1.5k" && partialDisp.help.contains("At least 1,599 tokens"),
+                   "todayTokensPartial floors today model entry to ≥ 1.5k, got '\(partialDisp.value)'")
+            let exactDisp = todayModelTokensDisplay(tokens: 1599, isPartial: false)
+            expect(exactDisp.value == "1.6k" && exactDisp.help == "1,599 tokens",
+                   "non-partial today model entry uses compactTokens 1.6k")
+        }
+
+        print("Tier 1 (#5.11): provider row exact accessibility summary")
+        do {
+            let pPartial = ProviderUsage(tokens: 1599, subscriptionTokens: nil, estimatedCostUsd: nil, tokensPartial: true)
+            let pAx = formatProviderAccessibilitySummary(providerName: "anthropic", usage: pPartial, costUsd: nil)
+            expect(pAx == "Anthropic, at least 1,599 tokens (some token counts unavailable), Cost unavailable; not zero",
+                   "provider AX exposes exact partial tokens and nil cost, got '\(pAx)'")
+            let pClean = ProviderUsage(tokens: 145500, subscriptionTokens: nil, estimatedCostUsd: 1.46, tokensPartial: false)
+            let pCleanAx = formatProviderAccessibilitySummary(providerName: "openai-codex", usage: pClean, costUsd: 1.46)
+            expect(pCleanAx == "Codex, 145,500 tokens, Cost $1.46",
+                   "provider AX uses display label + exact count + cost, got '\(pCleanAx)'")
+        }
+
+        print("Tier 1 (#5.13 & #5.15): TZ auto-update, negative-day guard, Double guards, stale-account refresh")
+        do {
+            expect(dayParser.timeZone == .autoupdatingCurrent, "dayParser uses autoupdatingCurrent TZ")
+            expect(weekdayFormatter.timeZone == .autoupdatingCurrent, "weekdayFormatter uses autoupdatingCurrent TZ")
+
+            // Future date (clock rollback / westward travel) never emits "-1 days old"
+            let cal = Calendar.current
+            var comps = DateComponents(); comps.year = 2026; comps.month = 9; comps.day = 14; comps.hour = 12
+            let fixedNow = cal.date(from: comps)!
+            let tomorrow = cal.date(byAdding: .day, value: 1, to: fixedNow)!
+            let futureAge = dayAgeLabel(updatedAt: tomorrow, now: fixedNow)
+            expect(futureAge == "2026-09-15" && !futureAge.hasPrefix("-") && !futureAge.contains("days old"),
+                   "dayAgeLabel guards negative days → YYYY-MM-DD, got '\(futureAge)'")
+            let futureFooter = dayStaleFooterLabel(snapshotDay: tomorrow, now: fixedNow)
+            expect(futureFooter == "2026-09-15" && !futureFooter.hasPrefix("-") && !futureFooter.contains("days old"),
+                   "dayStaleFooterLabel guards negative days → YYYY-MM-DD, got '\(futureFooter)'")
+
+            // Non-finite and out-of-Int-range Doubles never trap
+            expect(formatPercent(.nan) == "—", "formatPercent(NaN) → '—'")
+            expect(formatPercent(.infinity) == "—", "formatPercent(+inf) → '—'")
+            expect(formatPercent(-.infinity) == "—", "formatPercent(-inf) → '—'")
+            expect(formatPercent(1e20) == "—", "formatPercent(1e20) → '—' without Int trap")
+            expect(formatResetTime(.nan, now: fixedNow) == "Reset time unavailable", "formatResetTime(NaN) safe")
+            expect(formatResetTime(.infinity, now: fixedNow) == "Reset time unavailable", "formatResetTime(+inf) safe")
+            expect(formatResetTime(1e25, now: fixedNow) == "Reset time unavailable", "formatResetTime(1e25) safe without Int trap")
+
+            // hasStaleOrResetAccount + refreshIfStale triggers on expired or reset-crossed accounts
+            let baseEpoch = fixedNow.timeIntervalSince1970
+            let freshSnap = AccountSnapshot(
+                schemaVersion: 1, provider: "nous", scope: "account", accountSelection: "auto",
+                fetchedAt: baseEpoch - 60, expiresAt: baseEpoch + 540, source: "test", plan: "Pro",
+                windows: [AccountWindow(label: "5h", usedPercent: 20, remainingPercent: 80, resetAt: baseEpoch + 300)],
+                available: true, status: "observed", accessStatus: "allowed", remainingUsd: 5.0, currency: "USD"
+            )
+            expect(!hasStaleOrResetAccount(accounts: [freshSnap], now: fixedNow), "fresh non-reset account is not stale")
+            expect(hasStaleOrResetAccount(accounts: [freshSnap], now: Date(timeIntervalSince1970: baseEpoch + 301)),
+                   "crossed window resetAt marks account stale")
+            expect(hasStaleOrResetAccount(accounts: [freshSnap], now: Date(timeIntervalSince1970: baseEpoch + 601)),
+                   "expired snapshot marks account stale")
+
+            // Live UsageModel.refreshIfStale triggers refresh when account is expired even if local record is fresh
+            let nowEpoch = Int(Date().timeIntervalSince1970)
+            let isoNow = ISO8601DateFormatter().string(from: Date())
+            let todayStr = dayParser.string(from: Date())
+            let expiredAcctJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"\(isoNow)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":50," +
+                "\"accounts\":[{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\",\"accountSelection\":\"auto\"," +
+                "\"fetchedAt\":\(nowEpoch - 700),\"expiresAt\":\(nowEpoch - 10),\"source\":\"test\",\"plan\":\"Pro\"," +
+                "\"windows\":[],\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\",\"remainingUsd\":5.0,\"currency\":\"USD\"}]}"
+            let refreshedAcctJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"\(isoNow)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":55," +
+                "\"accounts\":[{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\",\"accountSelection\":\"auto\"," +
+                "\"fetchedAt\":\(nowEpoch),\"expiresAt\":\(nowEpoch + 600),\"source\":\"test\",\"plan\":\"Pro\"," +
+                "\"windows\":[],\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\",\"remainingUsd\":4.5,\"currency\":\"USD\"}]}"
+            let ex = ScriptedExecutor([
+                CollectorOutcome(kind: .success(jsonData(expiredAcctJSON)), elapsed: 0.01),
+                CollectorOutcome(kind: .success(jsonData(refreshedAcctJSON)), elapsed: 0.01),
+            ])
+            let mAcct = await MainActor.run { UsageModel(executor: ex, collectorTimeout: 5) }
+            _ = await drainModel(mAcct)
+            expect(ex.runCount == 1 && mAcct.record?.todayTotalTokens == 50, "initial fresh local load with expired account")
+            await MainActor.run { mAcct.refreshIfStale() }
+            _ = await drainModel(mAcct)
+            expect(ex.runCount == 2 && mAcct.record?.todayTotalTokens == 55,
+                   "refreshIfStale triggered local re-read due to expired account snapshot")
+            // Now both local record and account are fresh — refreshIfStale should NOT re-run
+            await MainActor.run { mAcct.refreshIfStale() }
+            _ = await drainModel(mAcct)
+            expect(ex.runCount == 2, "refreshIfStale skips re-read when both local record and accounts are fresh")
         }
 
         print("")

@@ -315,12 +315,14 @@ let dayParser: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "yyyy-MM-dd"
     f.locale = Locale(identifier: "en_US_POSIX")
+    f.timeZone = .autoupdatingCurrent
     return f
 }()
 
 let weekdayFormatter: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "E"
+    f.timeZone = .autoupdatingCurrent
     return f
 }()
 
@@ -340,7 +342,8 @@ func cleanProvider(_ s: String) -> String {
 }
 
 /// Compute the day-age label for a record timestamp.
-/// Returns "today", "yesterday", "N days old", or "age unknown".
+/// Returns "today", "yesterday", "N days old", a YYYY-MM-DD date if ahead of
+/// `now` (e.g. clock rollback / westward timezone travel), or "age unknown".
 /// Uses startOfDay normalization to count calendar days, not elapsed 24-hour periods.
 func dayAgeLabel(updatedAt: Date?, now: Date = Date()) -> String {
     guard let t = updatedAt else {
@@ -350,7 +353,21 @@ func dayAgeLabel(updatedAt: Date?, now: Date = Date()) -> String {
     let startT = cal.startOfDay(for: t)
     let startNow = cal.startOfDay(for: now)
     let days = cal.dateComponents([.day], from: startT, to: startNow).day ?? 0
-    return days == 0 ? "today" : days == 1 ? "yesterday" : "\(days) days old"
+    if days == 0 { return "today" }
+    if days == 1 { return "yesterday" }
+    if days < 0 { return dayParser.string(from: startT) }
+    return "\(days) days old"
+}
+
+/// Day-stale prefix for footer age text, guarding negative day deltas.
+func dayStaleFooterLabel(snapshotDay: Date, now: Date = Date()) -> String {
+    let cal = Calendar.current
+    let startT = cal.startOfDay(for: snapshotDay)
+    let startNow = cal.startOfDay(for: now)
+    let days = cal.dateComponents([.day], from: startT, to: startNow).day ?? 1
+    if days == 1 { return "Yesterday's" }
+    if days > 1 { return "\(days) days old" }
+    return dayParser.string(from: startT)
 }
 
 // MARK: - R4: Snapshot date helpers for receipt
@@ -449,9 +466,10 @@ func snapshotFreshness(_ snap: AccountSnapshot, now: Date = Date()) -> String {
 /// *timing data is missing*, not that no reset is scheduled. We render an explicit
 /// "unavailable" label rather than an em dash that could imply certainty.
 func formatResetTime(_ resetAt: Double?, now: Date = Date()) -> String {
-    guard let resetAt = resetAt else { return "Reset time unavailable" }
+    guard let resetAt = resetAt, resetAt.isFinite else { return "Reset time unavailable" }
     let nowEpoch = now.timeIntervalSince1970
     let remaining = resetAt - nowEpoch
+    guard remaining.isFinite else { return "Reset time unavailable" }
     if remaining <= 0 { return "reset passed" }
     if remaining < 3600 {
         let mins = Int(remaining / 60)
@@ -461,7 +479,9 @@ func formatResetTime(_ resetAt: Double?, now: Date = Date()) -> String {
         let hours = Int(remaining / 3600)
         return "in \(hours)h"
     }
-    let days = Int(remaining / 86400)
+    let daysDouble = remaining / 86400
+    guard daysDouble < Double(Int.max / 2) else { return "Reset time unavailable" }
+    let days = Int(daysDouble)
     return "in \(days)d"
 }
 
@@ -496,11 +516,22 @@ func accountWindowAnnouncement(_ window: AccountWindow, now: Date = Date()) -> S
 }
 
 /// B6: Format a percentage as "N%" with one decimal if needed.
+/// Guards non-finite and out-of-Int-range Doubles so malformed inputs never trap.
 func formatPercent(_ p: Double) -> String {
+    guard p.isFinite, abs(p) <= 1e15 else { return "—" }
     if p == floor(p) {
         return "\(Int(p))%"
     }
     return String(format: "%.1f%%", p)
+}
+
+/// True when any observed account snapshot has expired or has a window whose
+/// resetAt has passed, so a local-only re-read can pick up fresher exports.
+func hasStaleOrResetAccount(accounts: [AccountSnapshot], now: Date = Date()) -> Bool {
+    accounts.contains { snap in
+        !isSnapshotFresh(snap, now: now)
+            || snap.windows.contains(where: { isWindowResetPassed($0, now: now) })
+    }
 }
 
 /// B6: Display label for a provider in the accounts section.
@@ -855,8 +886,17 @@ func formatUsageReceipt(_ rec: UsageRecord, loadState: UsageModel.LoadState,
         }
 
         if let calls = totals.calls {
-            let unknownText = totals.unknownCallRows.map { " (call count unavailable for \($0) rows)" } ?? ""
+            let unknownText: String
+            if let unknown = totals.unknownCallRows, unknown > 0 {
+                let plural = unknown == 1 ? "row" : "rows"
+                unknownText = " (call count unavailable for \(unknown) \(plural))"
+            } else {
+                unknownText = ""
+            }
             lines.append("Reported calls: \(calls)\(unknownText)")
+        } else if let unknown = totals.unknownCallRows, unknown > 0 {
+            let plural = unknown == 1 ? "row" : "rows"
+            lines.append("Reported calls: unavailable (call count unavailable for \(unknown) \(plural))")
         } else {
             lines.append("Reported calls: unavailable")
         }
@@ -991,32 +1031,197 @@ struct AppVersion: Equatable {
 
 func appVersionDescription() -> String { AppVersion.current.description }
 
+/// Structured workload/task row carrying partial-token and unknown-call metadata.
+struct WorkloadEntry: Equatable {
+    let name: String
+    let tokens: Int?
+    let partialTokens: Bool
+    let calls: Int?
+    let unknownCallRows: Int
+    let estimatedUsd: Double?
+}
+
+/// Sort tasks by priority (explicit before ordinary/unknown/other), then
+/// observed tokens before nil tokens, then tokens descending, then key ascending.
+func sortedTaskEntries(_ rec: UsageRecord) -> [WorkloadEntry] {
+    guard let tasks = rec.details?.tasks else { return [] }
+    let sorted = tasks.sorted { lhs, rhs in
+        let lhsPriority = taskSortPriority(lhs.key)
+        let rhsPriority = taskSortPriority(rhs.key)
+        if lhsPriority != rhsPriority {
+            return lhsPriority < rhsPriority
+        }
+        let lhsHas = lhs.value.tokens != nil
+        let rhsHas = rhs.value.tokens != nil
+        if lhsHas != rhsHas {
+            return lhsHas
+        }
+        let lhsTokens = lhs.value.tokens ?? 0
+        let rhsTokens = rhs.value.tokens ?? 0
+        if lhsTokens != rhsTokens {
+            return lhsTokens > rhsTokens
+        }
+        return lhs.key < rhs.key
+    }
+    return sorted.map {
+        WorkloadEntry(
+            name: $0.key,
+            tokens: $0.value.tokens,
+            partialTokens: $0.value.partialTokens == true,
+            calls: $0.value.calls,
+            unknownCallRows: $0.value.unknownCallRows ?? 0,
+            estimatedUsd: $0.value.estimatedUsd
+        )
+    }
+}
+
+/// Display helper for a workload row's token column (honors partialTokens with floor + ≥).
+func workloadTokensDisplay(tokens: Int?, partialTokens: Bool) -> (value: String, help: String) {
+    if let t = tokens {
+        if partialTokens {
+            return ("≥ \(compactTokensFloor(t))", "At least \(exactTokens(t)) (some token counts unavailable)")
+        }
+        return (compactTokens(Double(t)), exactTokens(t))
+    }
+    return ("—", "Tokens not observed; not zero")
+}
+
+/// Display helper for a workload row's calls column (exposes exact count + unknownCallRows in help).
+func workloadCallsDisplay(calls: Int?, unknownCallRows: Int) -> (value: String, help: String) {
+    if let c = calls {
+        let base = "\(tokenCountString(c)) reported \(c == 1 ? "call" : "calls")"
+        if unknownCallRows > 0 {
+            let plural = unknownCallRows == 1 ? "row" : "rows"
+            return (compactTokens(Double(c)), "\(base); call count unavailable for \(unknownCallRows) usage \(plural)")
+        }
+        return (compactTokens(Double(c)), base)
+    }
+    if unknownCallRows > 0 {
+        let plural = unknownCallRows == 1 ? "row" : "rows"
+        return ("—", "Calls unavailable; call count unavailable for \(unknownCallRows) usage \(plural)")
+    }
+    return ("—", "Calls not recorded")
+}
+
 /// F3: Format explicit accessibility summary for a workload row.
-/// Names unavailable values rather than relying on punctuation or inherited help.
-func formatWorkloadAccessibilitySummary(_ task: (name: String, tokens: Int?, calls: Int?, estimatedUsd: Double?)) -> String {
+/// Names unavailable and partial values rather than relying on punctuation or inherited help.
+func formatWorkloadAccessibilitySummary(_ task: WorkloadEntry) -> String {
     var parts: [String] = [taskLabel(task.name)]
-    
+
     if let calls = task.calls {
-        parts.append("\(calls) calls")
+        if task.unknownCallRows > 0 {
+            let plural = task.unknownCallRows == 1 ? "row" : "rows"
+            parts.append("\(calls) calls; call count unavailable for \(task.unknownCallRows) usage \(plural)")
+        } else {
+            parts.append("\(calls) calls")
+        }
+    } else if task.unknownCallRows > 0 {
+        let plural = task.unknownCallRows == 1 ? "row" : "rows"
+        parts.append("Calls not recorded; call count unavailable for \(task.unknownCallRows) usage \(plural)")
     } else {
         parts.append("Calls not recorded")
     }
-    
+
     if let tokens = task.tokens {
         // A8: exact, not compact — this summary is the exact-value access
         // for the workload row's compact token figure (±500 in 10k–999,999).
-        parts.append("\(exactTokens(tokens))")
+        if task.partialTokens {
+            parts.append("at least \(exactTokens(tokens)) (some token counts unavailable)")
+        } else {
+            parts.append("\(exactTokens(tokens))")
+        }
     } else {
         parts.append("Tokens not recorded")
     }
-    
+
     if let usd = task.estimatedUsd {
         parts.append("Cost \(compactCost(usd))")
     } else {
         parts.append("Cost unavailable; not zero")
     }
-    
+
     return parts.joined(separator: ", ")
+}
+
+/// Backwards-compatible tuple overload for formatWorkloadAccessibilitySummary.
+func formatWorkloadAccessibilitySummary(_ task: (name: String, tokens: Int?, calls: Int?, estimatedUsd: Double?)) -> String {
+    formatWorkloadAccessibilitySummary(WorkloadEntry(
+        name: task.name,
+        tokens: task.tokens,
+        partialTokens: false,
+        calls: task.calls,
+        unknownCallRows: 0,
+        estimatedUsd: task.estimatedUsd
+    ))
+}
+
+/// Format display label for a provider name (shared by visual rows and AX).
+func providerDisplayLabel(_ p: String) -> String {
+    switch p {
+    case "openai-codex": return "Codex"
+    case "anthropic": return "Anthropic"
+    case "nous": return "Nous"
+    case "deepseek": return "DeepSeek"
+    case "zai": return "Zhipu"
+    case "meta-ai": return "Meta"
+    case "xai": return "xAI"
+    case "openrouter": return "OpenRouter"
+    case "cerebras": return "Cerebras"
+    default: return p
+    }
+}
+
+/// Exact-value accessibility summary for a provider row (A8 / F3 parity).
+func formatProviderAccessibilitySummary(providerName: String, usage: ProviderUsage, costUsd: Double?) -> String {
+    var parts: [String] = [providerDisplayLabel(providerName)]
+    if let t = usage.tokens {
+        if usage.tokensPartial == true {
+            parts.append("at least \(exactTokens(t)) (some token counts unavailable)")
+        } else {
+            parts.append(exactTokens(t))
+        }
+    } else {
+        parts.append("Tokens not observed; not zero")
+    }
+    if let usd = costUsd {
+        parts.append("Cost \(compactCost(usd))")
+    } else {
+        parts.append("Cost unavailable; not zero")
+    }
+    return parts.joined(separator: ", ")
+}
+
+/// Short display name for a model identifier ("deepseek/deepseek-v4-flash" -> "deepseek-v4-flash").
+func shortModelName(_ model: String) -> String {
+    if let slash = model.firstIndex(of: "/") {
+        return String(model[model.index(after: slash)...])
+    }
+    return model
+}
+
+/// Sort today's per-model entries by tokens descending, pinning collector's "other" bucket last.
+func sortedTodayModelEntries(_ rec: UsageRecord) -> [(key: String, tokens: Int)] {
+    guard let byModel = rec.todayTokensByModel else { return [] }
+    return byModel.sorted { lhs, rhs in
+        let lOther = lhs.key == "other"
+        let rOther = rhs.key == "other"
+        if lOther != rOther { return !lOther }
+        if lhs.value != rhs.value { return lhs.value > rhs.value }
+        return lhs.key < rhs.key
+    }.map { (key: $0.key, tokens: $0.value) }
+}
+
+/// Display label for a model in todayTokensByModel ("other" -> "Other models", else shortModelName).
+func todayModelDisplayLabel(_ key: String) -> String {
+    key == "other" ? "Other models" : shortModelName(key)
+}
+
+/// Display helper for a todayTokensByModel entry; honors todayTokensPartial with floor + ≥.
+func todayModelTokensDisplay(tokens: Int, isPartial: Bool) -> (value: String, help: String) {
+    if isPartial {
+        return ("≥ \(compactTokensFloor(tokens))", "At least \(exactTokens(tokens)) (some token counts unavailable)")
+    }
+    return (compactTokens(Double(tokens)), exactTokens(tokens))
 }
 
 /// F5: Check if any workload row has a nil estimated cost.
@@ -1088,8 +1293,8 @@ func emptySectionStorePaths(launchScope: CollectionLaunchScope) -> [String] {
 /// inherited home. Now composed from the same scopeDescription every other
 /// surface uses, so the empty state cannot disagree with the header.
 func emptySectionScopeCaveat(launchScope: CollectionLaunchScope) -> String {
-    "Scope: \(scopeDescription(launchScope: launchScope)) · reads local databases; "
-        + "a rare fallback path may create an empty file if a store vanishes mid-scan"
+    "Scope: \(scopeDescription(launchScope: launchScope)) · reads local databases read-only; "
+        + "never creates missing store files"
 }
 
 /// A1 + #15: Capture the launch scope BEFORE any refresh. Matches the
@@ -1581,8 +1786,8 @@ final class UsageModel: ObservableObject {
         self.launchScope = launchScope
         // Kick off collection immediately at launch, not on first popover open.
         startIfNeeded()
-        // R7: start lightweight display clock (60s interval, no collection).
-        displayTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        // R7: start lightweight display clock (60s interval, no collection) on .common mode.
+        displayTimer = scheduleCommonTimer(interval: 60, repeats: true) { [weak self] in
             Task { @MainActor in self?.displayTick += 1 }
         }
         // #9: explicit wake and calendar-day-change observers so quota resets,
@@ -1604,8 +1809,21 @@ final class UsageModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.handleClockOrVisibilityEvent()
+                self?.refreshIfStale()
             }
         }
+    }
+
+    /// Schedule a timer on RunLoop.main in `.common` modes so display/quota/refresh
+    /// ticks continue firing while menus or popovers are tracked.
+    private func scheduleCommonTimer(interval: TimeInterval,
+                                     repeats: Bool,
+                                     action: @escaping @Sendable () -> Void) -> Timer {
+        let timer = Timer(timeInterval: interval, repeats: repeats) { _ in
+            action()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
     }
 
     deinit {
@@ -1630,7 +1848,7 @@ final class UsageModel: ObservableObject {
 
     func start() {
         refresh()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
+        refreshTimer = scheduleCommonTimer(interval: refreshInterval, repeats: true) { [weak self] in
             Task { @MainActor in self?.refresh() }
         }
     }
@@ -1650,18 +1868,18 @@ final class UsageModel: ObservableObject {
             return
         }
         let delay = max(0.05, boundary.timeIntervalSince(now) + 0.05)
-        quotaBoundaryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+        quotaBoundaryTimer = scheduleCommonTimer(interval: delay, repeats: false) { [weak self] in
             Task { @MainActor in
                 self?.handleClockOrVisibilityEvent()
             }
         }
     }
 
-    /// Refresh on popover open only when the data is stale (failed last time,
-    /// older than the auto interval, or from a previous day) (R6: also retry
-    /// initial failures).
-    func refreshIfStale() {
-        handleClockOrVisibilityEvent()
+    /// Refresh on popover open/wake/midnight only when the data is stale (failed
+    /// last time, older than the auto interval, from a previous day, or holding
+    /// expired/reset-crossed account snapshots) (R6: also retry initial failures).
+    func refreshIfStale(now: Date = Date()) {
+        handleClockOrVisibilityEvent(now: now)
         guard !isLoading else { return }
         // Retry initial failures and error states
         if case .initial = loadState { refresh(); return }
@@ -1671,7 +1889,8 @@ final class UsageModel: ObservableObject {
         if case .unreadable = loadState { refresh(); return }
         if case .unrecognized = loadState { refresh(); return }
         if isStale || isDayStale { refresh(); return }
-        if let t = updatedAt, Date().timeIntervalSince(t) >= refreshInterval { refresh() }
+        if hasStaleOrResetAccount(accounts: effectiveAccounts, now: now) { refresh(); return }
+        if let t = updatedAt, now.timeIntervalSince(t) >= refreshInterval { refresh() }
     }
 
     /// True when the retained record's accounting day is not today (#7),
@@ -1846,7 +2065,167 @@ enum AppPalette {
     static let darkScopedCopySuccess = RGB(r: 0x30, g: 0xD1, b: 0x58)
 }
 
-/// Production routing predicate for displaying the Account Quotas section (#8, #21).
+/// Pure menu bar presentation derived from model state so MenuBarLabelView is
+/// thin and all visual/help/AX strings are directly unit-testable (#5.10).
+struct MenuBarPresentation: Equatable {
+    let symbolName: String
+    let statusText: String
+    let help: String
+    let accessibilityLabel: String
+}
+
+func menuBarPresentation(record: UsageRecord?,
+                         loadState: UsageModel.LoadState,
+                         isStale: Bool,
+                         isDayStale: Bool,
+                         accountingDate: Date?,
+                         updatedAt: Date?,
+                         launchScope: CollectionLaunchScope,
+                         now: Date = Date()) -> MenuBarPresentation {
+    let hasWarning: Bool = {
+        if isStale || isDayStale { return true }
+        switch loadState {
+        case .failed, .noStores, .unreadable, .unrecognized, .stale:
+            return true
+        default:
+            return false
+        }
+    }()
+
+    let symbolName = hasWarning ? "exclamationmark.triangle.fill" : "chart.bar.fill"
+
+    let isInitialLoading: Bool = {
+        switch loadState {
+        case .initial:
+            return true
+        case .loading:
+            return record == nil
+        default:
+            return false
+        }
+    }()
+
+    // Single warning icon lives in symbolName — never duplicate "⚠︎ " inside statusText.
+    // Reserve "…" strictly for initial loading; use "—" for no-data / error / unobserved tokens.
+    let statusText: String
+    if let rec = record, let t = rec.todayTotalTokens {
+        statusText = rec.todayTokensPartial == true ? "≥ \(compactTokensFloor(t))" : compactTokens(Double(t))
+    } else if isInitialLoading {
+        statusText = "…"
+    } else {
+        statusText = "—"
+    }
+
+    var warningReasons: [String] = []
+    if case .stale = loadState {
+        warningReasons.append("refresh failed (showing saved results)")
+    } else if isStale {
+        warningReasons.append("refresh failed (showing saved results)")
+    }
+    if isDayStale {
+        warningReasons.append("snapshot not from today")
+    }
+    switch loadState {
+    case .failed:
+        warningReasons.append("update failed")
+    case .noStores:
+        warningReasons.append("no local stores found")
+    case .unreadable:
+        warningReasons.append("couldn't read local usage")
+    case .unrecognized:
+        warningReasons.append("usage format not recognized")
+    default:
+        break
+    }
+
+    let isTruncated = record?.details?.truncated == true
+    let age = dayAgeLabel(updatedAt: accountingDate ?? updatedAt, now: now)
+
+    // Hover help
+    var helpParts: [String] = []
+    if let rec = record, let t = rec.todayTotalTokens {
+        let countText = rec.todayTokensPartial == true ? "at least \(exactTokens(t))" : exactTokens(t)
+        helpParts.append("\(age.capitalized): \(countText)")
+    } else if isInitialLoading {
+        helpParts.append("Loading usage…")
+    } else if loadState == .noData || record?.hasLocalStats == false {
+        helpParts.append("No local Hermes usage found")
+    } else if record != nil {
+        helpParts.append("\(age.capitalized): tokens unavailable (not zero)")
+    }
+    if !warningReasons.isEmpty {
+        helpParts.append("Warning: \(warningReasons.joined(separator: "; "))")
+    }
+    if isTruncated {
+        helpParts.append("Partial local collection")
+    }
+    helpParts.append(scopeDescription(launchScope: launchScope))
+    if let u = updatedAt {
+        helpParts.append("Updated \(relativeAgeFormatter.localizedString(for: u, relativeTo: now))")
+    }
+    helpParts.append("Estimated, not billed")
+
+    // Exact-count Accessibility label (A8: never compact rounded values, no raw warning glyphs)
+    var axParts: [String] = []
+    if let rec = record, let t = rec.todayTotalTokens {
+        let countText = rec.todayTokensPartial == true ? "at least \(exactTokens(t))" : exactTokens(t)
+        axParts.append("Hermes usage: \(countText), \(age)")
+    } else if isInitialLoading {
+        axParts.append("Hermes usage: loading")
+    } else if loadState == .noData || record?.hasLocalStats == false {
+        axParts.append("Hermes usage: no local data")
+    } else if record != nil {
+        axParts.append("Hermes usage: tokens unavailable (not zero), \(age)")
+    } else {
+        axParts.append("Hermes usage: unavailable")
+    }
+    if !warningReasons.isEmpty {
+        axParts.append("warning: \(warningReasons.joined(separator: "; "))")
+    }
+    if isTruncated {
+        axParts.append("partial local collection")
+    }
+
+    return MenuBarPresentation(
+        symbolName: symbolName,
+        statusText: statusText,
+        help: helpParts.joined(separator: " · "),
+        accessibilityLabel: axParts.joined(separator: ", ")
+    )
+}
+
+@MainActor
+func menuBarPresentation(model: UsageModel, now: Date = Date()) -> MenuBarPresentation {
+    _ = model.displayTick
+    return menuBarPresentation(
+        record: model.record,
+        loadState: model.loadState,
+        isStale: model.isStale,
+        isDayStale: model.isDayStale,
+        accountingDate: model.accountingDate,
+        updatedAt: model.updatedAt,
+        launchScope: model.launchScope,
+        now: now
+    )
+}
+
+/// Production routing predicate for full-panel loading placeholder (#5.12).
+/// Only blocks the panel when no retained local record or account snapshots exist;
+/// subsequent refreshes keep existing content visible alongside the header spinner.
+func shouldShowLoadingPlaceholder(loadState: UsageModel.LoadState,
+                                  record: UsageRecord?,
+                                  accounts: [AccountSnapshot]) -> Bool {
+    switch loadState {
+    case .initial:
+        return true
+    case .loading:
+        return record == nil && accounts.isEmpty
+    default:
+        return false
+    }
+}
+
+/// Production routing predicate for displaying the Account Quotas section (#8, #21, #5.12).
 /// Consumed directly by ContentView.mainContent and driven directly by tests.
 func shouldShowAccountsSection(loadState: UsageModel.LoadState,
                                record: UsageRecord?,
@@ -1856,12 +2235,12 @@ func shouldShowAccountsSection(loadState: UsageModel.LoadState,
         return !accounts.isEmpty
     case .unreadable, .failed, .noStores, .unrecognized:
         return !accounts.isEmpty
-    case .success, .stale:
+    case .success, .stale, .loading:
         if record?.hasLocalStats == false {
             return !accounts.isEmpty
         }
         return record != nil || !accounts.isEmpty
-    case .initial, .loading:
+    case .initial:
         return false
     }
 }
@@ -2094,10 +2473,35 @@ struct ContentView: View {
             accounts: effectiveAccounts
         )
         switch model.loadState {
-        case .initial, .loading:
+        case .initial:
             ProgressView("Loading usage…")
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
+        case .loading:
+            if shouldShowLoadingPlaceholder(loadState: model.loadState, record: model.record, accounts: effectiveAccounts) {
+                ProgressView("Loading usage…")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+            } else if let rec = model.record {
+                if rec.hasLocalStats == false {
+                    emptySection
+                    if showAccounts {
+                        accountsSection(accounts: effectiveAccounts)
+                    }
+                } else {
+                    todaySection(rec)
+                    weekSection(rec)
+                    totalsSection(rec)
+                    modelsSection(rec)
+                    providersSection(rec)
+                    if showAccounts {
+                        accountsSection(accounts: effectiveAccounts)
+                    }
+                    workloadsSection(rec)
+                }
+            } else if showAccounts {
+                accountsSection(accounts: effectiveAccounts)
+            }
         case .noStores(let diagnostic):
             noStoresSection(diagnostic)
             if showAccounts {
@@ -2351,32 +2755,39 @@ struct ContentView: View {
             HStack(spacing: 14) {
                 statCell(label: "Tokens",
                          value: tokensCell.value,
-                         help: tokensCell.help)
+                         help: tokensCell.help,
+                         accessibilityLabel: "Tokens: \(tokensCell.help)")
                 statCell(label: "Prompts",
                          value: rec.todayPrompts.map(String.init) ?? "—",
-                         help: rec.todayPrompts.map { "\($0) prompts" })
+                         help: rec.todayPrompts.map { "\(tokenCountString($0)) prompts" } ?? "Prompts not observed",
+                         accessibilityLabel: rec.todayPrompts.map { "\(tokenCountString($0)) prompts" } ?? "Prompts not observed")
                 statCell(label: "Sessions",
                          value: rec.todaySessions.map(String.init) ?? "—",
-                         help: rec.todaySessions.map { "\($0) sessions" })
+                         help: rec.todaySessions.map { "\(tokenCountString($0)) sessions" } ?? "Sessions not observed",
+                         accessibilityLabel: rec.todaySessions.map { "\(tokenCountString($0)) sessions" } ?? "Sessions not observed")
             }
-            if let byModel = rec.todayTokensByModel, !byModel.isEmpty {
+            let sortedByModel = sortedTodayModelEntries(rec)
+            if !sortedByModel.isEmpty {
+                let isPartialToday = rec.todayTokensPartial == true
                 DisclosureGroup("By model") {
-                    let sorted = byModel.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
-                    ForEach(sorted, id: \.key) { entry in
+                    ForEach(sortedByModel, id: \.key) { entry in
+                        let display = todayModelTokensDisplay(tokens: entry.tokens, isPartial: isPartialToday)
                         HStack {
-                            Text(entry.key)
+                            Text(todayModelDisplayLabel(entry.key))
                                 .font(.caption)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .help(entry.key)
                             Spacer()
-                            Text(compactTokens(Double(entry.value)))
+                            Text(display.value)
                                 .font(.caption.monospacedDigit())
-                                .frame(width: 52, alignment: .trailing)
-                                .help(exactTokens(entry.value))
+                                .frame(width: 56, alignment: .trailing)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .help(display.help)
                         }
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(entry.key), \(exactTokens(entry.value))")
+                        .accessibilityLabel("\(entry.key), \(display.help)")
                     }
                 }
                 .font(.caption.weight(.medium))
@@ -2386,16 +2797,19 @@ struct ContentView: View {
     }
 
     /// F4: one labelled metric per accessibility element. Combines value+label
-    /// into a single Text so AX exposes "14.5M tokens" as one node.
-    private func statCell(label: String, value: String, help: String?) -> some View {
+    /// into a single Text so AX exposes one node with exact-count speech.
+    private func statCell(label: String, value: String, help: String?, accessibilityLabel: String? = nil) -> some View {
         VStack(spacing: 1) {
             Text("\(value) \(label)")
                 .font(.system(.title3, design: .rounded).weight(.bold))
                 .monospacedDigit()
-                .accessibilityLabel("\(value) \(label)")
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .accessibilityLabel(accessibilityLabel ?? "\(value) \(label)")
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 6)
+        .padding(.horizontal, 4)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.1)))
         .help(help ?? "")
     }
@@ -2441,14 +2855,19 @@ struct ContentView: View {
                     : "Totals from complete local collection on this Mac.")
             HStack(spacing: 10) {
                 let totalsTokens = totalsTokensDisplay(rec)
-                totalChip("Tokens", totalsTokens.value, help: totalsTokens.help)
+                totalChip("Tokens", totalsTokens.value, help: totalsTokens.help,
+                          accessibilityLabel: "Tokens: \(totalsTokens.help)")
                 // F6: "Reported calls" not "Calls"
-                totalChip("Reported calls", rec.details?.totals?.calls.map(String.init) ?? "—",
-                          help: rec.details?.totals?.calls.map { "\($0) reported calls" } ?? "")
+                let callsValue = rec.details?.totals?.calls.map(String.init) ?? "—"
+                let callsHelp = rec.details?.totals?.calls.map { "\(tokenCountString($0)) reported calls" } ?? "Reported calls unavailable"
+                totalChip("Reported calls", callsValue, help: callsHelp,
+                          accessibilityLabel: "Reported calls: \(callsHelp)")
                 // t_d59ed1ce + #1: qualified (floored) when a contributing provider's cost is
                 // unknown — the chip never presents a partial sum as exact or overstates a floor.
-                totalChip("Est. USD", totalsCostChipText(rec),
-                          help: totalsCostChipHelp(rec))
+                let costChipValue = totalsCostChipText(rec)
+                let costChipHelp = totalsCostChipHelp(rec)
+                totalChip("Est. USD", costChipValue, help: costChipHelp,
+                          accessibilityLabel: "Est. USD: \(costChipValue), \(costChipHelp)")
             }
             // R2: Total reasoning on its own full-width row below the 3-chip HStack
             if let reasoning = aggregateReasoning(rec) {
@@ -2483,7 +2902,7 @@ struct ContentView: View {
             Text("Estimated, not necessarily billed charges.")
                 .font(.caption2)
                 .foregroundStyle(paletteSecondary)
-            if rec.details?.totals?.estimatedUsd == nil || hasNilProviderCost(rec) {
+            if rec.details?.totals?.estimatedUsd == nil || hasNilProviderCost(rec) || hasNilWorkloadCost(rec) {
                 Text("— Cost unavailable; not zero")
                     .font(.caption2)
                     .foregroundStyle(paletteSecondary)
@@ -2495,10 +2914,12 @@ struct ContentView: View {
                 DisclosureGroup("How these costs are known") {
                     VStack(alignment: .leading, spacing: 6) {
                         if let estimated = totals.estimatedUsd {
-                            Text("Recorded estimate (USD): \(compactCost(estimated))")
+                            Text("Recorded estimate (USD): \(totalsCostChipText(rec))")
                                 .font(.caption2)
-                                .help(formatRecordedCost(estimated))
-                            Text("Sum of provider-reported estimates; costs may be unreported by some providers.")
+                                .help(hasUnknownCostContributor(rec) ? totalsCostChipHelp(rec) : formatRecordedCost(estimated))
+                            Text(hasUnknownCostContributor(rec)
+                                ? "Sum of known providers (\(unknownCostContributorPhrase(rec))) — total may be higher."
+                                : "Sum of provider-reported estimates; costs may be unreported by some providers.")
                                 .font(.caption2)
                                 .foregroundStyle(paletteSecondary)
                         } else {
@@ -2556,21 +2977,26 @@ struct ContentView: View {
 
     // MARK: - B3: Accounting evidence helpers
 
-    private func totalChip(_ label: String, _ value: String, help: String) -> some View {
+    private func totalChip(_ label: String, _ value: String, help: String, accessibilityLabel: String? = nil) -> some View {
         VStack(spacing: 1) {
             Text(value)
                 .font(.system(.callout, design: .rounded).weight(.semibold))
                 .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
             Text(label)
                 .font(.caption2)
                 .foregroundStyle(paletteSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 5)
+        .padding(.horizontal, 4)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.12)))
         .help(help)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(label) \(value)")
+        .accessibilityLabel(accessibilityLabel ?? "\(label) \(value)")
     }
 
     private func modelsSection(_ rec: UsageRecord) -> some View {
@@ -2629,7 +3055,6 @@ struct ContentView: View {
                                                 Text(modelComponentDisplay(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))
                                                     .lineLimit(1)
                                                     .minimumScaleFactor(0.7)
-                                                    .help("Token components: some stores or providers may not record every component (— means unavailable, not zero)")
                                             }
                                         }
                                     }
@@ -2653,12 +3078,12 @@ struct ContentView: View {
                                             Text("Cache write:")
                                             Text(modelComponentDisplay(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))
                                                 .lineLimit(1)
-                                            .help("Token components: some stores or providers may not record every component (— means unavailable, not zero)")
                                         }
                                     }
                                 }
                                 .font(.caption2)
                                 .foregroundStyle(paletteSecondary)
+                                .help("Token components: some stores or providers may not record every component (— means unavailable, not zero)")
                             } else {
                                 Text("Token components not observed")
                                     .font(.caption2)
@@ -2685,19 +3110,19 @@ struct ContentView: View {
                     .foregroundStyle(Color.accentColor)
                     .padding(.top, 2)
                 }
-                // R2: surface incomplete collection
-                if let details = rec.details, details.truncated == true {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(scopedWarningText)
-                            .accessibilityHidden(true)
-                        Text("Partial collection")
-                            .font(.caption2)
-                            .foregroundStyle(paletteSecondary)
-                    }
-                    .padding(.top, 2)
+            }
+            // R2 + #5.4: surface incomplete collection even when rows.isEmpty (e.g. stage-2 payload truncation)
+            if let details = rec.details, details.truncated == true {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(scopedWarningText)
+                        .accessibilityHidden(true)
+                    Text("Partial collection")
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
                 }
+                .padding(.top, 2)
             }
         } label: {
             Label("Models (\(total)) — bounded local history", systemImage: "cpu")
@@ -2734,7 +3159,7 @@ struct ContentView: View {
                     Text("Est. USD")
                         .frame(width: 64, alignment: .trailing)
                     Text("Tokens")
-                        .frame(width: 52, alignment: .trailing)
+                        .frame(width: 56, alignment: .trailing)
                 }
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(paletteTertiary)
@@ -2753,27 +3178,33 @@ struct ContentView: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(paletteSecondary)
                             .frame(width: 64, alignment: .trailing)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                             .help(costHelp(costUsd))
                         Text(tokDisplay.value)
                             .font(.caption.monospacedDigit())
-                            .frame(width: 52, alignment: .trailing)
+                            .frame(width: 56, alignment: .trailing)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                             .help(tokDisplay.help)
                     }
                     .padding(.vertical, 1)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(formatProviderAccessibilitySummary(providerName: providerName, usage: providerUsage, costUsd: costUsd))
                 }
-                // R2: surface incomplete collection
-                if let details = rec.details, details.truncated == true {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(scopedWarningText)
-                            .accessibilityHidden(true)
-                        Text("Partial collection")
-                            .font(.caption2)
-                            .foregroundStyle(paletteSecondary)
-                    }
-                    .padding(.top, 2)
+            }
+            // R2 + #5.4: surface incomplete collection even when rows.isEmpty
+            if let details = rec.details, details.truncated == true {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(scopedWarningText)
+                        .accessibilityHidden(true)
+                    Text("Partial collection")
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
                 }
+                .padding(.top, 2)
             }
         } label: {
             Label("Providers (\(total)) — bounded local history", systemImage: "server.rack")
@@ -2889,9 +3320,10 @@ struct ContentView: View {
                                         .font(.caption2)
                                         .foregroundStyle(paletteSecondary)
                                     Spacer()
-                                    Text(formatPercent(window.remainingPercent))
+                                    Text("\(formatPercent(window.remainingPercent)) left")
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(palettePrimary)
+                                        .lineLimit(1)
                                     Color.clear
                                         .frame(width: 44, height: 0)
                                         .accessibilityHidden(true)
@@ -2908,13 +3340,16 @@ struct ContentView: View {
                                     .font(.caption2)
                                     .foregroundStyle(paletteSecondary)
                                 Spacer()
-                                Text(formatPercent(window.remainingPercent))
+                                Text("\(formatPercent(window.remainingPercent)) left")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(palettePrimary)
+                                    .lineLimit(1)
                                 Text(formatResetTime(window.resetAt, now: now))
                                     .font(.caption2)
                                     .foregroundStyle(paletteSecondary)
                                     .frame(width: 44, alignment: .trailing)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
                             }
                         }
                     }
@@ -2959,7 +3394,7 @@ struct ContentView: View {
     /// (ordinary, unknown, other, or explicit task strings) without inferring
     /// profiles, doctors, patients, or scheduling status.
     private func workloadsSection(_ rec: UsageRecord) -> some View {
-        let tasks = sortedTasks(rec)
+        let tasks = sortedTaskEntries(rec)
         let total = rec.details?.tasks?.count ?? tasks.count
 
         return DisclosureGroup {
@@ -2974,54 +3409,49 @@ struct ContentView: View {
                         Text("Task")
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Text("Calls")
-                            .frame(width: 56, alignment: .trailing)
+                            .frame(width: 48, alignment: .trailing)
                         Text("Tokens")
-                            .frame(width: 44, alignment: .trailing)
+                            .frame(width: 56, alignment: .trailing)
                         Text("Est. USD")
-                            .frame(width: 50, alignment: .trailing)
+                            .frame(width: 58, alignment: .trailing)
                     }
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(paletteTertiary)
                     .padding(.bottom, 2)
 
                     ForEach(tasks, id: \.name) { task in
+                        let callsDisplay = workloadCallsDisplay(calls: task.calls, unknownCallRows: task.unknownCallRows)
+                        let tokensDisplay = workloadTokensDisplay(tokens: task.tokens, partialTokens: task.partialTokens)
                         HStack {
                             // A8: every compact figure on this row keeps the
-                            // exact value reachable — token counts via the
-                            // row help text, cost via costHelp.
+                            // exact value reachable via row help text and AX.
                             Text(taskLabel(task.name))
                                 .font(.caption)
                                 .foregroundStyle(palettePrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(task.name)
                             Spacer()
-                            if let calls = task.calls {
-                                Text(compactTokens(Double(calls)))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(paletteSecondary)
-                                    .frame(width: 56, alignment: .trailing)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
-                            } else {
-                                Text("—")
-                                    .font(.caption)
-                                    .foregroundStyle(paletteSecondary)
-                                    .frame(width: 56, alignment: .trailing)
-                            }
-                            if let tokens = task.tokens {
-                                Text(compactTokens(Double(tokens)))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(paletteSecondary)
-                                    .frame(width: 44, alignment: .trailing)
-                                    .help(exactTokens(tokens))
-                            } else {
-                                Text("—")
-                                    .font(.caption)
-                                    .foregroundStyle(paletteSecondary)
-                                    .frame(width: 44, alignment: .trailing)
-                            }
+                            Text(callsDisplay.value)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(paletteSecondary)
+                                .frame(width: 48, alignment: .trailing)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .help(callsDisplay.help)
+                            Text(tokensDisplay.value)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(paletteSecondary)
+                                .frame(width: 56, alignment: .trailing)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .help(tokensDisplay.help)
                             Text(compactCost(task.estimatedUsd))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(paletteSecondary)
-                                .frame(width: 50, alignment: .trailing)
+                                .frame(width: 58, alignment: .trailing)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                                 .help(costHelp(task.estimatedUsd))
                         }
                         .accessibilityElement(children: .ignore)
@@ -3029,47 +3459,32 @@ struct ContentView: View {
                     }
                 }
 
-                if rec.details?.truncated == true {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(scopedWarningText)
-                            .accessibilityHidden(true)
-                        Text("Partial collection — some workload history may be missing")
-                            .font(.caption2)
-                            .foregroundStyle(paletteSecondary)
-                    }
-                    .padding(.top, 4)
+                if hasNilWorkloadCost(rec) {
+                    Text("— Cost unavailable; not zero")
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
+                        .padding(.top, 2)
+                        .accessibilityLabel("Em-dash means cost unavailable; not zero")
                 }
+            }
+
+            if rec.details?.truncated == true {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(scopedWarningText)
+                        .accessibilityHidden(true)
+                    Text("Partial collection — some workload history may be missing")
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
+                }
+                .padding(.top, 4)
             }
         } label: {
             Label("Workloads (\(total)) — bounded collected history", systemImage: "list.bullet.rectangle")
                 .font(.subheadline.weight(.semibold))
         }
         .help("Task categories recorded by the collector. This is bounded local history, not a complete inventory.")
-    }
-
-    /// B2: Sort tasks by tokens descending, with special ordering for collector-generated labels.
-    private func sortedTasks(_ rec: UsageRecord) -> [(name: String, tokens: Int?, calls: Int?, estimatedUsd: Double?)] {
-        guard let tasks = rec.details?.tasks else { return [] }
-
-        // Sort by tokens descending with deterministic key tie-breaker,
-        // ensuring "ordinary", "unknown", and "other" appear last.
-        let sorted = tasks.sorted { lhs, rhs in
-            let lhsPriority = taskSortPriority(lhs.key)
-            let rhsPriority = taskSortPriority(rhs.key)
-            if lhsPriority != rhsPriority {
-                return lhsPriority < rhsPriority
-            }
-            let lhsTokens = lhs.value.tokens ?? 0
-            let rhsTokens = rhs.value.tokens ?? 0
-            if lhsTokens != rhsTokens {
-                return lhsTokens > rhsTokens
-            }
-            return lhs.key < rhs.key
-        }
-
-        return sorted.map { (name: $0.key, tokens: $0.value.tokens, calls: $0.value.calls, estimatedUsd: $0.value.estimatedUsd) }
     }
 
     private func sortedProviders(_ rec: UsageRecord) -> [(String, ProviderUsage)] {
@@ -3083,26 +3498,11 @@ struct ContentView: View {
     }
 
     private func providerLabel(_ p: String) -> String {
-        switch p {
-        case "openai-codex": return "Codex"
-        case "anthropic": return "Anthropic"
-        case "nous": return "Nous"
-        case "deepseek": return "DeepSeek"
-        case "zai": return "Zhipu"
-        case "meta-ai": return "Meta"
-        case "xai": return "xAI"
-        case "openrouter": return "OpenRouter"
-        case "cerebras": return "Cerebras"
-        default: return p
-        }
+        providerDisplayLabel(p)
     }
 
     private func shortName(_ model: String) -> String {
-        // "deepseek/deepseek-v4-flash" -> "deepseek-v4-flash"
-        if let slash = model.firstIndex(of: "/") {
-            return String(model[model.index(after: slash)...])
-        }
-        return model
+        shortModelName(model)
     }
 
     private var footer: some View {
@@ -3220,11 +3620,7 @@ struct ContentView: View {
         }
         if model.isDayStale {
             // R7 + #7: calculate actual days using accountingDate (falling back to updatedAt)
-            let cal = Calendar.current
-            let startT = cal.startOfDay(for: model.accountingDate ?? t)
-            let startNow = cal.startOfDay(for: Date())
-            let days = cal.dateComponents([.day], from: startT, to: startNow).day ?? 1
-            let dayLabel = days == 1 ? "Yesterday's" : "\(days) days old"
+            let dayLabel = dayStaleFooterLabel(snapshotDay: model.accountingDate ?? t)
             return "\(dayLabel) data · \(relativeAgeFormatter.localizedString(for: t, relativeTo: Date()))"
         }
         return "Updated \(relativeAgeFormatter.localizedString(for: t, relativeTo: Date())) · auto 15 min"

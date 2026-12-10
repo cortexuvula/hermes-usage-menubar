@@ -93,47 +93,17 @@ struct AboutPanel: View {
 struct MenuBarLabelView: View {
     @ObservedObject var model: UsageModel
 
-    /// R7 + #7: day age derived from model.accountingDate (falling back to updatedAt).
-    private var dayLabel: String {
-        _ = model.displayTick
-        return dayAgeLabel(updatedAt: model.accountingDate ?? model.updatedAt)
-    }
-
-    private var statusText: String {
-        if let rec = model.record, let t = rec.todayTotalTokens {
-            let formatted = rec.todayTokensPartial == true ? "≥ \(compactTokensFloor(t))" : compactTokens(Double(t))
-            return model.menuBarWarning ? "⚠︎ \(formatted)" : formatted
-        }
-        return "…"
-    }
-
-    /// F8 + #7 + R3 #3: menuBarHelp qualifies the snapshot date using dayAgeLabel over accountingDate.
-    private var menuBarHelp: String {
-        _ = model.displayTick
-        let age = dayAgeLabel(updatedAt: model.accountingDate ?? model.updatedAt)
-        var parts: [String] = []
-        if let rec = model.record, let t = rec.todayTotalTokens {
-            let countText = rec.todayTokensPartial == true ? "at least \(exactTokens(t))" : exactTokens(t)
-            parts.append("\(age.capitalized): \(countText)")
-        } else {
-            parts.append("\(age.capitalized): —")
-        }
-        parts.append(scopeDescription(launchScope: model.launchScope))
-        if let u = model.updatedAt {
-            parts.append("Updated \(relativeAgeFormatter.localizedString(for: u, relativeTo: Date()))")
-        }
-        parts.append("Estimated, not billed")
-        return parts.joined(separator: " · ")
-    }
-
     var body: some View {
+        let presentation = menuBarPresentation(model: model)
         HStack(spacing: 4) {
-            Image(systemName: model.menuBarWarning ? "exclamationmark.triangle.fill" : "chart.bar.fill")
-            Text(statusText)
+            Image(systemName: presentation.symbolName)
+                .accessibilityHidden(true)
+            Text(presentation.statusText)
                 .font(.system(.body, design: .rounded, weight: .medium))
                 .monospacedDigit()
         }
-        .help(menuBarHelp)
-        .accessibilityLabel("Hermes usage: \(statusText) tokens \(dayLabel)")
+        .help(presentation.help)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(presentation.accessibilityLabel)
     }
 }
