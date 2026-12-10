@@ -2152,6 +2152,12 @@ struct I2Tests {
                 ("dark primary", AppPalette.darkPrimary, AppPalette.darkBg),
                 ("dark secondary", AppPalette.darkSecondary, AppPalette.darkBg),
                 ("dark tertiary", AppPalette.darkTertiary, AppPalette.darkBg),
+                ("light primary on card", AppPalette.lightPrimary, AppPalette.lightCardBg),
+                ("light secondary on card", AppPalette.lightSecondary, AppPalette.lightCardBg),
+                ("light tertiary on card", AppPalette.lightTertiary, AppPalette.lightCardBg),
+                ("dark primary on card", AppPalette.darkPrimary, AppPalette.darkCardBg),
+                ("dark secondary on card", AppPalette.darkSecondary, AppPalette.darkCardBg),
+                ("dark tertiary on card", AppPalette.darkTertiary, AppPalette.darkCardBg),
             ]
             for (name, fg, bg) in textTokens {
                 let r = ratio(fg, bg)
@@ -2167,6 +2173,14 @@ struct I2Tests {
                 ("dark scopedWarning", AppPalette.darkScopedWarning, AppPalette.darkBg),
                 ("light scopedCopySuccess", AppPalette.lightScopedCopySuccess, AppPalette.lightBg),
                 ("dark scopedCopySuccess", AppPalette.darkScopedCopySuccess, AppPalette.darkBg),
+                ("light accent orange on card", AppPalette.lightAccentOrange, AppPalette.lightCardBg),
+                ("light accent green on card", AppPalette.lightAccentGreen, AppPalette.lightCardBg),
+                ("dark accent orange on card", AppPalette.darkAccentOrange, AppPalette.darkCardBg),
+                ("dark accent green on card", AppPalette.darkAccentGreen, AppPalette.darkCardBg),
+                ("light scopedWarning on card", AppPalette.lightScopedWarning, AppPalette.lightCardBg),
+                ("dark scopedWarning on card", AppPalette.darkScopedWarning, AppPalette.darkCardBg),
+                ("light scopedCopySuccess on card", AppPalette.lightScopedCopySuccess, AppPalette.lightCardBg),
+                ("dark scopedCopySuccess on card", AppPalette.darkScopedCopySuccess, AppPalette.darkCardBg),
             ]
             for (name, fg, bg) in graphicTokens {
                 let r = ratio(fg, bg)

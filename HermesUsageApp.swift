@@ -75,19 +75,27 @@ struct AboutPanel: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 300)
             }
 
-            Divider()
-                .frame(width: 220)
-
-            VStack(spacing: 8) {
+            VStack(spacing: 0) {
                 aboutRow(label: "Version", value: version.shortVersionDisplay)
+                Divider()
+                    .padding(.horizontal, 12)
                 aboutRow(label: "Build", value: version.buildDisplay)
+                Divider()
+                    .padding(.horizontal, 12)
                 aboutRow(label: "Status", value: version.statusDisplay)
             }
-
-            Divider()
-                .frame(width: 220)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+            .frame(maxWidth: 300)
 
             VStack(spacing: 8) {
                 HStack(spacing: 6) {
@@ -128,7 +136,7 @@ struct AboutPanel: View {
                     }
                 }
             }
-            .frame(maxWidth: 380)
+            .frame(maxWidth: 300)
         }
         .padding(24)
         .frame(minWidth: 300)
@@ -144,7 +152,9 @@ struct AboutPanel: View {
             Text(value)
                 .textSelection(.enabled)
         }
-        .frame(maxWidth: 380, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }
 }

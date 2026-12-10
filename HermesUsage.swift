@@ -2790,6 +2790,9 @@ enum AppPalette {
     static let lightBg = RGB(r: 0xF2, g: 0xF2, b: 0xF2)
     static let darkBg = RGB(r: 0x1E, g: 0x1E, b: 0x1E)
 
+    static let lightCardBg = RGB(r: 0xFF, g: 0xFF, b: 0xFF)
+    static let darkCardBg = RGB(r: 0x26, g: 0x26, b: 0x28)
+
     static let lightPrimary = RGB(r: 0x1D, g: 0x1D, b: 0x1F)
     static let darkPrimary = RGB(r: 0xFF, g: 0xFF, b: 0xFF)
 
@@ -3640,18 +3643,24 @@ struct WeekBars: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 6) {
             ForEach(Array(days.enumerated()), id: \.element.date) { _, day in
-                VStack(spacing: 3) {
-                    Text(weekBarTopLabel(day))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(paletteSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                        .accessibilityHidden(true)
-                    barShape(day)
-                        .accessibilityHidden(true)
+                VStack(spacing: 4) {
+                    VStack(spacing: 3) {
+                        Text(weekBarTopLabel(day))
+                            .font(.caption2.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(paletteSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.65)
+                            .accessibilityHidden(true)
+                        barShape(day)
+                            .frame(maxWidth: 32)
+                            .accessibilityHidden(true)
+                    }
+                    .frame(height: 60, alignment: .bottom)
                     Text(dayLabel(day.date))
-                        .font(.caption.weight(isToday(day.date) ? .bold : .regular))
+                        .font(.caption2.weight(isToday(day.date) ? .bold : .regular))
                         .foregroundStyle(isToday(day.date) ? palettePrimary : paletteSecondary)
+                        .lineLimit(1)
                         .accessibilityHidden(true)
                 }
                 .frame(maxWidth: .infinity)
@@ -3716,6 +3725,18 @@ struct ContentView: View {
     private var panelBackground: Color {
         (colorScheme == .dark ? AppPalette.darkBg : AppPalette.lightBg).color
     }
+    private var cardBackground: Color {
+        (colorScheme == .dark ? AppPalette.darkCardBg : AppPalette.lightCardBg).color
+    }
+    private var cardBorder: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
+    }
+    private var subtleInsetFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.04)
+    }
+    private var hairlineDivider: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
+    }
     private var palettePrimary: Color {
         (colorScheme == .dark ? AppPalette.darkPrimary : AppPalette.lightPrimary).color
     }
@@ -3738,6 +3759,50 @@ struct ContentView: View {
         (colorScheme == .dark ? AppPalette.darkScopedCopySuccess : AppPalette.lightScopedCopySuccess).color
     }
 
+    @ViewBuilder
+    private func sectionCard<Content: View>(spacing: CGFloat = 8, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            content()
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: 0.75)
+        )
+    }
+
+    private func collapsibleSectionHeader(title: String, systemImage: String, count: Int, scopeTag: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 14)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(palettePrimary)
+                .lineLimit(1)
+            Text("\(count)")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(paletteSecondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(subtleInsetFill))
+            Spacer(minLength: 4)
+            Text(scopeTag)
+                .font(.caption2)
+                .foregroundStyle(paletteTertiary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .contentShape(Rectangle())
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -3752,12 +3817,13 @@ struct ContentView: View {
             Divider()
                 .padding(.horizontal, 14)
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
                     mainContent
                 }
-                .padding(14)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
             }
-            .frame(height: 430)
+            .frame(height: 480)
             Divider()
                 .padding(.horizontal, 14)
             footer
@@ -3796,6 +3862,7 @@ struct ContentView: View {
                         accountsSection(accounts: effectiveAccounts, skippedCount: skippedAccounts)
                     }
                 } else {
+                    collectionWarningBanner(rec)
                     todaySection(rec)
                     weekSection(rec)
                     totalsSection(rec)
@@ -3842,6 +3909,7 @@ struct ContentView: View {
                         accountsSection(accounts: effectiveAccounts, skippedCount: skippedAccounts)
                     }
                 } else {
+                    collectionWarningBanner(rec)
                     todaySection(rec)
                     weekSection(rec)
                     totalsSection(rec)
@@ -3877,7 +3945,8 @@ struct ContentView: View {
                 .help("Bounded collection under this app's effective Hermes home; discovery is local and budgeted, not a complete inventory of the machine.")
         }
         .padding(.horizontal, 14)
-        .padding(.top, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
     }
 
     /// A3: stale banner shows "Showing saved results; update failed"
@@ -3886,8 +3955,10 @@ struct ContentView: View {
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(paletteAccentOrange)
+                    .accessibilityHidden(true)
                 Text("Showing saved results; update failed")
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(palettePrimary)
                 Spacer()
                 Button("Retry") { model.refresh() }
                     .controlSize(.small)
@@ -3898,8 +3969,18 @@ struct ContentView: View {
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(paletteAccentOrange.opacity(colorScheme == .dark ? 0.12 : 0.09))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(paletteAccentOrange.opacity(colorScheme == .dark ? 0.28 : 0.25), lineWidth: 0.75)
+        )
         .padding(.horizontal, 14)
-        .padding(.bottom, 8)
+        .padding(.top, 0)
+        .padding(.bottom, 10)
     }
 
     private var currentUpdateBannerPresentation: UpdateBannerPresentation? {
@@ -3943,7 +4024,7 @@ struct ContentView: View {
                             .lineLimit(1)
                     }
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     if let primaryTitle = banner.primaryActionTitle {
                         Button(primaryTitle) {
                             manualUpdateCheckRequested = false
@@ -3961,31 +4042,26 @@ struct ContentView: View {
                         .controlSize(.small)
                         .help("Open release notes on GitHub")
                     }
-                    Spacer()
-                }
-                if banner.showLater || banner.showSkip {
-                    HStack(spacing: 12) {
-                        if banner.showLater {
-                            Button("Later") {
-                                manualUpdateCheckRequested = false
-                                updater.dismissForSession()
-                            }
-                            .buttonStyle(.plain)
-                            .font(.caption2)
-                            .foregroundStyle(paletteSecondary)
-                            .help("Dismiss update notice until next launch")
+                    Spacer(minLength: 4)
+                    if banner.showLater {
+                        Button("Later") {
+                            manualUpdateCheckRequested = false
+                            updater.dismissForSession()
                         }
-                        if banner.showSkip, let release = updater.availableRelease {
-                            Button("Skip") {
-                                manualUpdateCheckRequested = false
-                                updater.skipVersion(release.version)
-                            }
-                            .buttonStyle(.plain)
-                            .font(.caption2)
-                            .foregroundStyle(paletteSecondary)
-                            .help("Skip \(release.version.tagString) until a newer release is published")
+                        .buttonStyle(.plain)
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
+                        .help("Dismiss update notice until next launch")
+                    }
+                    if banner.showSkip, let release = updater.availableRelease {
+                        Button("Skip") {
+                            manualUpdateCheckRequested = false
+                            updater.skipVersion(release.version)
                         }
-                        Spacer()
+                        .buttonStyle(.plain)
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
+                        .help("Skip \(release.version.tagString) until a newer release is published")
                     }
                 }
 
@@ -4042,7 +4118,7 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(scopedWarningText)
+                        .foregroundStyle(paletteAccentOrange)
                         .accessibilityHidden(true)
                     Text(banner.title)
                         .font(.caption.weight(.semibold))
@@ -4097,18 +4173,23 @@ struct ContentView: View {
         }
         .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(banner.kind == .available
-                    ? Color.accentColor.opacity(0.08)
-                    : Color.secondary.opacity(0.08))
+                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.12 : 0.08)
+                    : subtleInsetFill)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    banner.kind == .available
+                        ? Color.accentColor.opacity(colorScheme == .dark ? 0.30 : 0.24)
+                        : cardBorder,
+                    lineWidth: 0.75
+                )
         )
         .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 8)
+        .padding(.top, 0)
+        .padding(.bottom, 10)
     }
 
     /// A3: no stores found — friendly empty state
@@ -4260,92 +4341,145 @@ struct ContentView: View {
         .padding(.vertical, 8)
     }
 
+    /// Single top-level collection status callout for partial-collection and
+    /// 64-bit counter saturation warnings (replaces redundant per-section notices).
+    @ViewBuilder
+    private func collectionWarningBanner(_ rec: UsageRecord) -> some View {
+        let warningSummary = classifyCollectionWarnings(rec)
+        if warningSummary.bannerText != nil || warningSummary.isSaturated {
+            VStack(alignment: .leading, spacing: 4) {
+                if let bannerText = warningSummary.bannerText {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(paletteAccentOrange)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+                        Text(bannerText)
+                            .font(.caption2)
+                            .foregroundStyle(paletteSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if warningSummary.isSaturated {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(paletteAccentOrange)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+                        Text(saturationNoticeText())
+                            .font(.caption2)
+                            .foregroundStyle(paletteSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(paletteAccentOrange.opacity(colorScheme == .dark ? 0.12 : 0.09))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(paletteAccentOrange.opacity(colorScheme == .dark ? 0.28 : 0.25), lineWidth: 0.75)
+            )
+        }
+    }
+
     private func todaySection(_ rec: UsageRecord) -> some View {
         _ = model.displayTick
         let dayLabel = (model.accountingDate ?? model.updatedAt).map { dayAgeLabel(updatedAt: $0) } ?? "unknown"
         let tokensCell = todayTokensCellDisplay(rec)
-        let warningSummary = classifyCollectionWarnings(rec)
-        return VStack(alignment: .leading, spacing: 4) {
+        let tokensLabel = (rec.todayTotalTokens == 1 && rec.todayTokensPartial != true) ? "Token" : "Tokens"
+        let promptsLabel = rec.todayPrompts == 1 ? "Prompt" : "Prompts"
+        let sessionsLabel = rec.todaySessions == 1 ? "Session" : "Sessions"
+        let promptsHelp = rec.todayPrompts.map { "\(tokenCountString($0)) \($0 == 1 ? "prompt" : "prompts")" } ?? "Prompts not observed"
+        let sessionsHelp = rec.todaySessions.map { "\(tokenCountString($0)) \($0 == 1 ? "session" : "sessions")" } ?? "Sessions not observed"
+        return sectionCard(spacing: 8) {
             Label("\(dayLabel.capitalized) — estimated tokens", systemImage: "sun.max")
                 .font(.subheadline.weight(.semibold))
+                .foregroundStyle(palettePrimary)
                 .help("Collection timestamp: \(model.updatedAt?.formatted(date: .complete, time: .shortened) ?? "unknown")")
-            HStack(spacing: 14) {
-                statCell(label: "Tokens",
+            HStack(spacing: 8) {
+                statCell(label: tokensLabel,
                          value: tokensCell.value,
                          help: tokensCell.help,
                          accessibilityLabel: "Tokens: \(tokensCell.help)")
-                statCell(label: "Prompts",
+                statCell(label: promptsLabel,
                          value: rec.todayPrompts.map(String.init) ?? "—",
-                         help: rec.todayPrompts.map { "\(tokenCountString($0)) prompts" } ?? "Prompts not observed",
-                         accessibilityLabel: rec.todayPrompts.map { "\(tokenCountString($0)) prompts" } ?? "Prompts not observed")
-                statCell(label: "Sessions",
+                         help: promptsHelp,
+                         accessibilityLabel: promptsHelp)
+                statCell(label: sessionsLabel,
                          value: rec.todaySessions.map(String.init) ?? "—",
-                         help: rec.todaySessions.map { "\(tokenCountString($0)) sessions" } ?? "Sessions not observed",
-                         accessibilityLabel: rec.todaySessions.map { "\(tokenCountString($0)) sessions" } ?? "Sessions not observed")
-            }
-            if let notice = warningSummary.sectionNoticeText {
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(scopedWarningText)
-                        .accessibilityHidden(true)
-                    Text(notice)
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.top, 2)
+                         help: sessionsHelp,
+                         accessibilityLabel: sessionsHelp)
             }
             let sortedByModel = sortedTodayModelEntries(rec)
             if !sortedByModel.isEmpty {
                 let isPartialToday = rec.todayTokensPartial == true
                 let todayDisplayNames = disambiguatedModelNames(sortedByModel.map(\.key).filter { $0 != "other" })
                 DisclosureGroup("By model") {
-                    ForEach(sortedByModel, id: \.key) { entry in
-                        let display = todayModelTokensDisplay(tokens: entry.tokens, isPartial: isPartialToday)
-                        let rowLabel = entry.key == "other"
-                            ? "Other models"
-                            : (todayDisplayNames[entry.key] ?? todayModelDisplayLabel(entry.key))
-                        HStack {
-                            Text(rowLabel)
-                                .font(.caption)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .help(entry.key)
-                            Spacer()
-                            Text(display.value)
-                                .font(.caption.monospacedDigit())
-                                .frame(width: 56, alignment: .trailing)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .help(display.help)
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(sortedByModel, id: \.key) { entry in
+                            let display = todayModelTokensDisplay(tokens: entry.tokens, isPartial: isPartialToday)
+                            let rowLabel = entry.key == "other"
+                                ? "Other models"
+                                : (todayDisplayNames[entry.key] ?? todayModelDisplayLabel(entry.key))
+                            HStack {
+                                Text(rowLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(palettePrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(entry.key)
+                                Spacer()
+                                Text(display.value)
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                                    .foregroundStyle(paletteSecondary)
+                                    .frame(width: 58, alignment: .trailing)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                    .help(display.help)
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("\(entry.key), \(display.help)")
                         }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(entry.key), \(display.help)")
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 4)
                 }
                 .font(.caption.weight(.medium))
-                .padding(.top, 2)
+                .foregroundStyle(paletteSecondary)
             }
         }
     }
 
-    /// F4: one labelled metric per accessibility element. Combines value+label
-    /// into a single Text so AX exposes one node with exact-count speech.
+    /// F4: one labelled metric per accessibility element. Stacks value over label
+    /// visually for uniform tile height and exposes a single AX node with exact speech.
     private func statCell(label: String, value: String, help: String?, accessibilityLabel: String? = nil) -> some View {
-        VStack(spacing: 1) {
-            Text("\(value) \(label)")
-                .font(.system(.title3, design: .rounded).weight(.bold))
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.system(.headline, design: .rounded).weight(.bold))
                 .monospacedDigit()
+                .foregroundStyle(palettePrimary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .accessibilityLabel(accessibilityLabel ?? "\(value) \(label)")
+                .minimumScaleFactor(0.75)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(paletteSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: 42)
+        .padding(.vertical, 5)
         .padding(.horizontal, 4)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.1)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(subtleInsetFill))
         .help(help ?? "")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityLabel ?? "\(value) \(label)")
     }
 
     private func weekSection(_ rec: UsageRecord) -> some View {
@@ -4357,9 +4491,10 @@ struct ContentView: View {
             accountingDate: model.accountingDate,
             updatedAt: model.updatedAt
         )
-        return VStack(alignment: .leading, spacing: 6) {
+        return sectionCard(spacing: 8) {
             Label(headerTitle, systemImage: "calendar")
                 .font(.subheadline.weight(.semibold))
+                .foregroundStyle(palettePrimary)
             if let days = rec.recentDays, !days.isEmpty {
                 WeekBars(
                     days: days,
@@ -4368,6 +4503,9 @@ struct ContentView: View {
                     saturated: warningSummary.isSaturated
                 )
                 if let summary = weekSummary(days: days, saturated: warningSummary.isSaturated) {
+                    Rectangle()
+                        .fill(hairlineDivider)
+                        .frame(height: 0.75)
                     Text(summary.displayText)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(paletteSecondary)
@@ -4382,18 +4520,6 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(paletteSecondary)
             }
-            if let notice = warningSummary.sectionNoticeText {
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(scopedWarningText)
-                        .accessibilityHidden(true)
-                    Text(notice)
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
         }
     }
 
@@ -4403,48 +4529,28 @@ struct ContentView: View {
     private func totalsSection(_ rec: UsageRecord) -> some View {
         let warningSummary = classifyCollectionWarnings(rec)
         let isPartial = warningSummary.isPartialCollection
-        let isSaturated = warningSummary.isSaturated
         let unknownCalls = rec.details?.totals?.unknownCallRows ?? 0
-        return VStack(alignment: .leading, spacing: 6) {
-            // F6 + #5.4 + #6.15 + Blind Spot #3: collection-status line ABOVE the metrics
-            if let bannerText = warningSummary.bannerText {
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(scopedWarningText)
-                        .accessibilityHidden(true)
-                    Text(bannerText)
-                        .font(.caption2)
+        let reasoning = aggregateReasoning(rec)
+        let cache = aggregateCacheSummary(rec)
+        let sub = aggregateSubscriptionSplit(rec)
+        let hasBreakdownRows = reasoning != nil || cache != nil || sub != nil
+        return sectionCard(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(isPartial ? "Collected history (partial)" : "Collected history", systemImage: "clock")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palettePrimary)
+                    .help(warningSummary.bannerText ?? "Totals from complete local collection on this Mac.")
+                if let activity = historyActivitySummary(rec) {
+                    Text(activity.text)
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(paletteSecondary)
                         .fixedSize(horizontal: false, vertical: true)
+                        .help(activity.help)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(activity.accessibilityLabel)
                 }
             }
-            // #5.3: surface 64-bit counter saturation clearly so overflow is never mistaken for unobserved data
-            if isSaturated {
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(scopedWarningText)
-                        .accessibilityHidden(true)
-                    Text(saturationNoticeText())
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Label(isPartial ? "Collected history (partial)" : "Collected history", systemImage: "clock")
-                .font(.subheadline.weight(.semibold))
-                .help(warningSummary.bannerText ?? "Totals from complete local collection on this Mac.")
-            if let activity = historyActivitySummary(rec) {
-                Text(activity.text)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(paletteSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .help(activity.help)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(activity.accessibilityLabel)
-            }
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 let totalsTokens = totalsTokensDisplay(rec)
                 totalChip("Tokens", totalsTokens.value, help: totalsTokens.help,
                           accessibilityLabel: "Tokens: \(totalsTokens.help)")
@@ -4460,86 +4566,100 @@ struct ContentView: View {
                 totalChip("Est. USD", costChipValue, help: costChipHelp,
                           accessibilityLabel: "Est. USD: \(costChipValue), \(costChipHelp)")
             }
-            // R2: Total reasoning on its own full-width row below the 3-chip HStack
-            if let reasoning = aggregateReasoning(rec) {
-                HStack {
-                    Text("Total reasoning")
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                    Spacer()
-                    Text(tokenCountString(reasoning))
-                        .font(.system(.callout, design: .rounded).weight(.semibold))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
+            // Grouped breakdown inset sub-card (Total reasoning, Cache, Subscription)
+            if hasBreakdownRows {
+                VStack(spacing: 0) {
+                    if let reasoning {
+                        HStack {
+                            Text("Total reasoning")
+                                .font(.caption2)
+                                .foregroundStyle(paletteSecondary)
+                            Spacer(minLength: 8)
+                            Text(tokenCountString(reasoning))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(palettePrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .help("\(tokenCountString(reasoning)) reasoning tokens (aggregate, not per model)")
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Total reasoning \(tokenCountString(reasoning))")
+                    }
+                    if let cache {
+                        if reasoning != nil {
+                            Rectangle()
+                                .fill(hairlineDivider)
+                                .frame(height: 0.75)
+                                .padding(.horizontal, 9)
+                        }
+                        HStack {
+                            Text(cache.rowLabel)
+                                .font(.caption2)
+                                .foregroundStyle(paletteSecondary)
+                            Spacer(minLength: 8)
+                            Text(cache.displayValue)
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(palettePrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .help(cache.help)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(cache.accessibilityLabel)
+                    }
+                    if let sub {
+                        if reasoning != nil || cache != nil {
+                            Rectangle()
+                                .fill(hairlineDivider)
+                                .frame(height: 0.75)
+                                .padding(.horizontal, 9)
+                        }
+                        HStack {
+                            Text("Subscription")
+                                .font(.caption2)
+                                .foregroundStyle(paletteSecondary)
+                            Spacer(minLength: 8)
+                            Text(sub.displayValue)
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(palettePrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .help(sub.help)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(sub.accessibilityLabel)
+                    }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.08)))
-                .help("\(tokenCountString(reasoning)) reasoning tokens (aggregate, not per model)")
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Total reasoning \(tokenCountString(reasoning))")
-            }
-            // #5.8: Aggregate cache read (+ hit %) and cache write when observed
-            if let cache = aggregateCacheSummary(rec) {
-                HStack {
-                    Text(cache.rowLabel)
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                    Spacer()
-                    Text(cache.displayValue)
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(palettePrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
-                .help(cache.help)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(cache.accessibilityLabel)
-            }
-            // #5.8: Aggregate subscription-included token split when > 0
-            if let sub = aggregateSubscriptionSplit(rec) {
-                HStack {
-                    Text("Subscription")
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                    Spacer()
-                    Text(sub.displayValue)
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(palettePrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
-                .help(sub.help)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(sub.accessibilityLabel)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(subtleInsetFill))
             }
             // F6: qualified call-coverage warning matching the disclosure wording
             if unknownCalls > 0 {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption2)
-                        .foregroundStyle(scopedWarningText)
+                        .foregroundStyle(paletteAccentOrange)
                         .accessibilityHidden(true)
                     Text(formatCallCoverageWarning(unknownCallRows: unknownCalls))
                         .font(.caption2)
                         .foregroundStyle(paletteSecondary)
                 }
             }
-            Text("Estimated, not necessarily billed charges.")
-                .font(.caption2)
-                .foregroundStyle(paletteSecondary)
-            if rec.details?.totals?.estimatedUsd == nil || hasNilProviderCost(rec) || hasNilWorkloadCost(rec) {
-                Text("— Cost unavailable; not zero")
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Estimated, not necessarily billed charges.")
                     .font(.caption2)
                     .foregroundStyle(paletteSecondary)
-                    .accessibilityLabel("Em-dash means cost unavailable; not zero")
+                if rec.details?.totals?.estimatedUsd == nil || hasNilProviderCost(rec) || hasNilWorkloadCost(rec) {
+                    Text("— Cost unavailable; not zero")
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
+                        .accessibilityLabel("Em-dash means cost unavailable; not zero")
+                }
             }
 
             // B3: Accounting evidence disclosure
@@ -4547,57 +4667,81 @@ struct ContentView: View {
                 DisclosureGroup("How these costs are known") {
                     VStack(alignment: .leading, spacing: 6) {
                         if let estimated = totals.estimatedUsd {
-                            Text("Recorded estimate (USD): \(totalsCostChipText(rec))")
-                                .font(.caption2)
-                                .help(hasUnknownCostContributor(rec) ? totalsCostChipHelp(rec) : formatRecordedCost(estimated))
-                            Text(hasUnknownCostContributor(rec)
-                                ? "Sum of known providers (\(unknownCostContributorPhrase(rec))) — total may be higher."
-                                : "Sum of provider-reported estimates; costs may be unreported by some providers.")
-                                .font(.caption2)
-                                .foregroundStyle(paletteSecondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Recorded estimate (USD): \(totalsCostChipText(rec))")
+                                    .font(.caption2.weight(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palettePrimary)
+                                    .help(hasUnknownCostContributor(rec) ? totalsCostChipHelp(rec) : formatRecordedCost(estimated))
+                                Text(hasUnknownCostContributor(rec)
+                                    ? "Sum of known providers (\(unknownCostContributorPhrase(rec))) — total may be higher."
+                                    : "Sum of provider-reported estimates; costs may be unreported by some providers.")
+                                    .font(.caption2)
+                                    .foregroundStyle(paletteSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         } else {
                             Text("Recorded estimate (USD): unavailable")
-                                .font(.caption2)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(palettePrimary)
                                 .help("Recorded estimate unavailable")
                         }
 
                         if let actual = totals.actualUsd {
-                            Text("Recorded actual (USD): \(compactCost(actual))")
-                                .font(.caption2)
-                                .help(formatRecordedCost(actual))
-                            Text("Sum of provider-reported actual costs; not invoice reconciliation.")
-                                .font(.caption2)
-                                .foregroundStyle(paletteSecondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Recorded actual (USD): \(compactCost(actual))")
+                                    .font(.caption2.weight(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palettePrimary)
+                                    .help(formatRecordedCost(actual))
+                                Text("Sum of provider-reported actual costs; not invoice reconciliation.")
+                                    .font(.caption2)
+                                    .foregroundStyle(paletteSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
 
                         if totals.estimatedUsd != nil && totals.actualUsd != nil {
-                            HStack(spacing: 4) {
+                            HStack(alignment: .top, spacing: 5) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .font(.caption2)
-                                    .foregroundStyle(scopedWarningText)
+                                    .foregroundStyle(paletteAccentOrange)
+                                    .padding(.top, 1)
                                     .accessibilityHidden(true)
                                 Text("Estimate and actual are separate facts. Do not sum them.")
-                                    .font(.caption2)
-                                    .foregroundStyle(paletteSecondary)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(palettePrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
 
                         if let statusBreakdown = formatRowStatusBreakdown(totals.latestStatusRows) {
-                            Text("Row status: \(statusBreakdown)")
-                                .font(.caption2)
-                                .foregroundStyle(paletteSecondary)
-                            Text("Status counts describe observations, not coverage.")
-                                .font(.caption2)
-                                .foregroundStyle(paletteTertiary)
+                            Rectangle()
+                                .fill(hairlineDivider)
+                                .frame(height: 0.75)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Row status: \(statusBreakdown)")
+                                    .font(.caption2)
+                                    .foregroundStyle(paletteSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("Status counts describe observations, not coverage.")
+                                    .font(.caption2)
+                                    .foregroundStyle(paletteTertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
 
                         Text(formatCallAvailability(calls: totals.calls, unknownCallRows: totals.unknownCallRows))
                             .font(.caption2)
                             .foregroundStyle(paletteSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.vertical, 4)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(subtleInsetFill))
+                    .padding(.top, 4)
                 }
-                .font(.caption2)
+                .font(.caption2.weight(.medium))
                 .foregroundStyle(paletteSecondary)
             }
         }
@@ -4611,10 +4755,11 @@ struct ContentView: View {
     // MARK: - B3: Accounting evidence helpers
 
     private func totalChip(_ label: String, _ value: String, help: String, accessibilityLabel: String? = nil) -> some View {
-        VStack(spacing: 1) {
+        VStack(spacing: 2) {
             Text(value)
                 .font(.system(.callout, design: .rounded).weight(.semibold))
                 .monospacedDigit()
+                .foregroundStyle(palettePrimary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
             Text(label)
@@ -4623,10 +4768,10 @@ struct ContentView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, minHeight: 42)
         .padding(.vertical, 5)
         .padding(.horizontal, 4)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.12)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.10)))
         .help(help)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel ?? "\(label) \(value)")
@@ -4645,165 +4790,170 @@ struct ContentView: View {
             visibleLimit: 8,
             saturated: isSaturated
         )
-        return DisclosureGroup {
-            if rows.isEmpty {
-                Text("No model data")
-                    .font(.caption)
-                    .foregroundStyle(paletteSecondary)
-            } else {
-                ForEach(rows, id: \.0) { row in
-                    let (modelName, totalTokens) = row
-                    let mu = rec.modelUsage?[modelName]
-                    let visibleName = (modelName == "other" && displayNames[modelName] == "other")
-                        ? "Other models"
-                        : (displayNames[modelName] ?? shortName(modelName))
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text(visibleName)
-                                .font(.caption)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .help(modelName)
-                            Spacer()
-                            // A7 + #46 + #5.3: all-nil renders "—"; partial model qualifies total.
-                            Text(modelRowTotalText(recordedTotal: totalTokens, mu: mu))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(paletteSecondary)
-                                .help(modelRowTotalHelp(recordedTotal: totalTokens, mu: mu, saturated: isSaturated))
-                        }
-                        if let mu = mu {
-                            if mu.hasAnyComponent {
-                                ViewThatFits {
-                                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 2) {
-                                        GridRow {
-                                            HStack(spacing: 4) {
-                                                Text("In:")
-                                                Text(modelComponentDisplay(mu.inputTokens, partial: mu.isComponentPartial("inputTokens")))
-                                                    .lineLimit(1)
-                                                    .minimumScaleFactor(0.7)
+        return sectionCard(spacing: 0) {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 8) {
+                    if rows.isEmpty {
+                        Text("No model data")
+                            .font(.caption)
+                            .foregroundStyle(paletteSecondary)
+                    } else {
+                        ForEach(Array(rows.enumerated()), id: \.element.0) { idx, row in
+                            if idx > 0 {
+                                Rectangle()
+                                    .fill(hairlineDivider)
+                                    .frame(height: 0.75)
+                            }
+                            let (modelName, totalTokens) = row
+                            let mu = rec.modelUsage?[modelName]
+                            let visibleName = (modelName == "other" && displayNames[modelName] == "other")
+                                ? "Other models"
+                                : (displayNames[modelName] ?? shortName(modelName))
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(visibleName)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(palettePrimary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(modelName)
+                                    Spacer(minLength: 6)
+                                    // A7 + #46 + #5.3: all-nil renders "—"; partial model qualifies total.
+                                    Text(modelRowTotalText(recordedTotal: totalTokens, mu: mu))
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(palettePrimary)
+                                        .lineLimit(1)
+                                        .help(modelRowTotalHelp(recordedTotal: totalTokens, mu: mu, saturated: isSaturated))
+                                }
+                                if let mu = mu {
+                                    if mu.hasAnyComponent {
+                                        ViewThatFits(in: .horizontal) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                HStack(spacing: 8) {
+                                                    HStack(spacing: 3) {
+                                                        Text("In:")
+                                                        Text(modelComponentDisplay(mu.inputTokens, partial: mu.isComponentPartial("inputTokens")))
+                                                            .monospacedDigit()
+                                                            .lineLimit(1)
+                                                    }
+                                                    .frame(width: 136, alignment: .leading)
+                                                    HStack(spacing: 3) {
+                                                        Text("Out:")
+                                                        Text(modelComponentDisplay(mu.outputTokens, partial: mu.isComponentPartial("outputTokens")))
+                                                            .monospacedDigit()
+                                                            .lineLimit(1)
+                                                    }
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                }
+                                                HStack(spacing: 8) {
+                                                    HStack(spacing: 3) {
+                                                        Text("Cache read:")
+                                                        Text(modelComponentDisplay(mu.cacheReadInputTokens, partial: mu.isComponentPartial("cacheReadInputTokens")))
+                                                            .monospacedDigit()
+                                                            .lineLimit(1)
+                                                    }
+                                                    .frame(width: 136, alignment: .leading)
+                                                    HStack(spacing: 3) {
+                                                        Text("Cache write:")
+                                                        Text(modelComponentDisplay(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))
+                                                            .monospacedDigit()
+                                                            .lineLimit(1)
+                                                    }
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                }
+                                                if let reasoning = mu.reasoningTokens, reasoning > 0 {
+                                                    HStack(spacing: 3) {
+                                                        Text("Reasoning:")
+                                                        Text(modelComponentDisplay(reasoning, partial: mu.isComponentPartial("reasoningTokens")))
+                                                            .monospacedDigit()
+                                                            .lineLimit(1)
+                                                    }
+                                                }
                                             }
-                                            HStack(spacing: 4) {
-                                                Text("Out:")
-                                                Text(modelComponentDisplay(mu.outputTokens, partial: mu.isComponentPartial("outputTokens")))
-                                                    .lineLimit(1)
-                                                    .minimumScaleFactor(0.7)
-                                            }
-                                        }
-                                        GridRow {
-                                            HStack(spacing: 4) {
-                                                Text("Cache read:")
-                                                Text(modelComponentDisplay(mu.cacheReadInputTokens, partial: mu.isComponentPartial("cacheReadInputTokens")))
-                                                    .lineLimit(1)
-                                                    .minimumScaleFactor(0.7)
-                                            }
-                                            HStack(spacing: 4) {
-                                                Text("Cache write:")
-                                                Text(modelComponentDisplay(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))
-                                                    .lineLimit(1)
-                                                    .minimumScaleFactor(0.7)
-                                            }
-                                        }
-                                        if let reasoning = mu.reasoningTokens, reasoning > 0 {
-                                            GridRow {
+                                            VStack(alignment: .leading, spacing: 2) {
                                                 HStack(spacing: 4) {
-                                                    Text("Reasoning:")
-                                                    Text(modelComponentDisplay(reasoning, partial: mu.isComponentPartial("reasoningTokens")))
+                                                    Text("In:")
+                                                    Text(modelComponentDisplay(mu.inputTokens, partial: mu.isComponentPartial("inputTokens")))
+                                                        .monospacedDigit()
                                                         .lineLimit(1)
-                                                        .minimumScaleFactor(0.7)
+                                                }
+                                                HStack(spacing: 4) {
+                                                    Text("Out:")
+                                                    Text(modelComponentDisplay(mu.outputTokens, partial: mu.isComponentPartial("outputTokens")))
+                                                        .monospacedDigit()
+                                                        .lineLimit(1)
+                                                }
+                                                HStack(spacing: 4) {
+                                                    Text("Cache read:")
+                                                    Text(modelComponentDisplay(mu.cacheReadInputTokens, partial: mu.isComponentPartial("cacheReadInputTokens")))
+                                                        .monospacedDigit()
+                                                        .lineLimit(1)
+                                                }
+                                                HStack(spacing: 4) {
+                                                    Text("Cache write:")
+                                                    Text(modelComponentDisplay(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))
+                                                        .monospacedDigit()
+                                                        .lineLimit(1)
+                                                }
+                                                if let reasoning = mu.reasoningTokens, reasoning > 0 {
+                                                    HStack(spacing: 4) {
+                                                        Text("Reasoning:")
+                                                        Text(modelComponentDisplay(reasoning, partial: mu.isComponentPartial("reasoningTokens")))
+                                                            .monospacedDigit()
+                                                            .lineLimit(1)
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    VStack(alignment: .leading, spacing: 2) {
+                                        .font(.caption2)
+                                        .foregroundStyle(paletteSecondary)
+                                        .help(modelComponentsHelp(mu))
+                                    } else if let reasoning = mu.reasoningTokens, reasoning > 0 {
                                         HStack(spacing: 4) {
-                                            Text("In:")
-                                            Text(modelComponentDisplay(mu.inputTokens, partial: mu.isComponentPartial("inputTokens")))
+                                            Text("Reasoning:")
+                                            Text(modelComponentDisplay(reasoning, partial: mu.isComponentPartial("reasoningTokens")))
+                                                .monospacedDigit()
                                                 .lineLimit(1)
+                                                .minimumScaleFactor(0.7)
                                         }
-                                        HStack(spacing: 4) {
-                                            Text("Out:")
-                                            Text(modelComponentDisplay(mu.outputTokens, partial: mu.isComponentPartial("outputTokens")))
-                                                .lineLimit(1)
-                                        }
-                                        HStack(spacing: 4) {
-                                            Text("Cache read:")
-                                            Text(modelComponentDisplay(mu.cacheReadInputTokens, partial: mu.isComponentPartial("cacheReadInputTokens")))
-                                                .lineLimit(1)
-                                        }
-                                        HStack(spacing: 4) {
-                                            Text("Cache write:")
-                                            Text(modelComponentDisplay(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))
-                                                .lineLimit(1)
-                                        }
-                                        if let reasoning = mu.reasoningTokens, reasoning > 0 {
-                                            HStack(spacing: 4) {
-                                                Text("Reasoning:")
-                                                Text(modelComponentDisplay(reasoning, partial: mu.isComponentPartial("reasoningTokens")))
-                                                    .lineLimit(1)
-                                            }
-                                        }
+                                        .font(.caption2)
+                                        .foregroundStyle(paletteSecondary)
+                                        .help(modelComponentsHelp(mu))
+                                    } else {
+                                        Text("Token components not observed")
+                                            .font(.caption2)
+                                            .foregroundStyle(paletteSecondary)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .accessibilityHidden(true)
                                     }
                                 }
-                                .font(.caption2)
-                                .foregroundStyle(paletteSecondary)
-                                .help(modelComponentsHelp(mu))
-                            } else if let reasoning = mu.reasoningTokens, reasoning > 0 {
-                                HStack(spacing: 4) {
-                                    Text("Reasoning:")
-                                    Text(modelComponentDisplay(reasoning, partial: mu.isComponentPartial("reasoningTokens")))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.7)
-                                }
-                                .font(.caption2)
-                                .foregroundStyle(paletteSecondary)
-                                .help(modelComponentsHelp(mu))
-                            } else {
-                                Text("Token components not observed")
-                                    .font(.caption2)
-                                    .foregroundStyle(paletteSecondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .accessibilityHidden(true)
                             }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel(
+                                mu != nil
+                                    ? formatModelAccessibilityLabel(modelName: modelName, mu: mu!, saturated: isSaturated)
+                                    : (totalTokens.map { "\(modelName), \(exactTokens($0))" }
+                                        ?? "\(modelName), \(isSaturated ? nilTokenHelpText(saturated: true) : "tokens unavailable")")
+                            )
+                        }
+                        if let toggle = toggleDisplay {
+                            Button(showAllModels ? "Show fewer" : toggle.label) {
+                                showAllModels.toggle()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.top, 2)
+                            .help(showAllModels ? "Show top 8 models" : toggle.help)
+                            .accessibilityLabel(showAllModels ? "Show fewer models" : toggle.accessibilityLabel)
                         }
                     }
-                    .padding(.vertical, 1)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(
-                        mu != nil
-                            ? formatModelAccessibilityLabel(modelName: modelName, mu: mu!, saturated: isSaturated)
-                            : (totalTokens.map { "\(modelName), \(exactTokens($0))" }
-                                ?? "\(modelName), \(isSaturated ? nilTokenHelpText(saturated: true) : "tokens unavailable")")
-                    )
                 }
-                if let toggle = toggleDisplay {
-                    Button(showAllModels ? "Show fewer" : toggle.label) {
-                        showAllModels.toggle()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.top, 2)
-                    .help(showAllModels ? "Show top 8 models" : toggle.help)
-                    .accessibilityLabel(showAllModels ? "Show fewer models" : toggle.accessibilityLabel)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+            } label: {
+                collapsibleSectionHeader(title: "Models", systemImage: "cpu", count: total, scopeTag: "local history")
             }
-            // R2 + #5.4 + #6.15: surface real incomplete collection even when rows.isEmpty
-            if let notice = warningSummary.sectionNoticeText {
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(scopedWarningText)
-                        .accessibilityHidden(true)
-                    Text(notice)
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.top, 2)
-            }
-        } label: {
-            Label("Models (\(total)) — bounded local history", systemImage: "cpu")
-                .font(.subheadline.weight(.semibold))
         }
     }
 
@@ -4821,95 +4971,94 @@ struct ContentView: View {
             let breakdown = resolveProviderCostBreakdown(rec: rec, providerName: providerName, usage: providerUsage)
             return (providerName, providerUsage, breakdown)
         }
-        return DisclosureGroup {
-            if rows.isEmpty {
-                Text("No provider data")
-                    .font(.caption)
-                    .foregroundStyle(paletteSecondary)
-            } else {
-                HStack {
-                    Text("Provider")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("USD")
-                        .frame(width: 64, alignment: .trailing)
-                    Text("Tokens")
-                        .frame(width: 56, alignment: .trailing)
-                }
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(paletteTertiary)
-                .padding(.bottom, 2)
-                ForEach(rowsWithCost, id: \.0) { row in
-                    let (providerName, providerUsage, breakdown) = row
-                    let costDisp = providerCostDisplay(estimatedUsd: breakdown.estimatedUsd, actualUsd: breakdown.actualUsd)
-                    let tokDisplay = providerTokensDisplay(providerUsage, saturated: isSaturated)
-                    let subDisplay = providerSubscriptionDisplay(providerUsage)
-                    let tokHelp = subDisplay.map { "\(tokDisplay.help) · \($0.helpSuffix)" } ?? tokDisplay.help
-                    HStack {
-                        Text(providerLabel(providerName))
+        return sectionCard(spacing: 0) {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 6) {
+                    if rows.isEmpty {
+                        Text("No provider data")
                             .font(.caption)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(providerName)
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 0) {
-                            Text(costDisp.value)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(paletteSecondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                            if let sublabel = costDisp.sublabel {
-                                Text(sublabel)
-                                    .font(.caption2)
-                                    .foregroundStyle(paletteTertiary)
-                                    .lineLimit(1)
-                            }
+                            .foregroundStyle(paletteSecondary)
+                    } else {
+                        HStack(spacing: 6) {
+                            Text("Provider")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text("USD")
+                                .frame(width: 64, alignment: .trailing)
+                            Text("Tokens")
+                                .frame(width: 60, alignment: .trailing)
                         }
-                        .frame(width: 64, alignment: .trailing)
-                        .help(costDisp.help)
-                        VStack(alignment: .trailing, spacing: 0) {
-                            Text(tokDisplay.value)
-                                .font(.caption.monospacedDigit())
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                            if let sub = subDisplay {
-                                Text(sub.sublabel)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(paletteTertiary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.75)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(paletteTertiary)
+                        Rectangle()
+                            .fill(hairlineDivider)
+                            .frame(height: 0.75)
+                        ForEach(Array(rowsWithCost.enumerated()), id: \.element.0) { idx, row in
+                            if idx > 0 {
+                                Rectangle()
+                                    .fill(hairlineDivider)
+                                    .frame(height: 0.75)
                             }
+                            let (providerName, providerUsage, breakdown) = row
+                            let costDisp = providerCostDisplay(estimatedUsd: breakdown.estimatedUsd, actualUsd: breakdown.actualUsd)
+                            let tokDisplay = providerTokensDisplay(providerUsage, saturated: isSaturated)
+                            let subDisplay = providerSubscriptionDisplay(providerUsage)
+                            let tokHelp = subDisplay.map { "\(tokDisplay.help) · \($0.helpSuffix)" } ?? tokDisplay.help
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(providerLabel(providerName))
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(palettePrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(providerName)
+                                Spacer(minLength: 4)
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(costDisp.value)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(paletteSecondary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                    if let sublabel = costDisp.sublabel {
+                                        Text(sublabel)
+                                            .font(.caption2)
+                                            .foregroundStyle(paletteTertiary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .frame(width: 64, alignment: .trailing)
+                                .help(costDisp.help)
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(tokDisplay.value)
+                                        .font(.caption.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(palettePrimary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                    if let sub = subDisplay {
+                                        Text(sub.sublabel)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(paletteTertiary)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                    }
+                                }
+                                .frame(width: 60, alignment: .trailing)
+                                .help(tokHelp)
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(formatProviderAccessibilitySummary(
+                                providerName: providerName,
+                                usage: providerUsage,
+                                costUsd: breakdown.estimatedUsd,
+                                actualUsd: breakdown.actualUsd,
+                                saturated: isSaturated
+                            ))
                         }
-                        .frame(width: 56, alignment: .trailing)
-                        .help(tokHelp)
                     }
-                    .padding(.vertical, 1)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(formatProviderAccessibilitySummary(
-                        providerName: providerName,
-                        usage: providerUsage,
-                        costUsd: breakdown.estimatedUsd,
-                        actualUsd: breakdown.actualUsd,
-                        saturated: isSaturated
-                    ))
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+            } label: {
+                collapsibleSectionHeader(title: "Providers", systemImage: "server.rack", count: total, scopeTag: "local history")
             }
-            // R2 + #5.4 + #6.15: surface real incomplete collection even when rows.isEmpty
-            if let notice = warningSummary.sectionNoticeText {
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(scopedWarningText)
-                        .accessibilityHidden(true)
-                    Text(notice)
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.top, 2)
-            }
-        } label: {
-            Label("Providers (\(total)) — bounded local history", systemImage: "server.rack")
-                .font(.subheadline.weight(.semibold))
         }
     }
 
@@ -4924,53 +5073,58 @@ struct ContentView: View {
         let freshAccounts = accounts.filter { isSnapshotFresh($0, now: now) }
         let total = accounts.count
 
-        return DisclosureGroup {
-            if accounts.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("No quota snapshot available")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(palettePrimary)
-                    Text("Account quotas are not yet observed. This does not indicate a plugin install or access issue.")
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.vertical, 4)
-            } else if freshAccounts.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Quota snapshots expired")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(palettePrimary)
-                    Text("All observed quotas are past their freshness window (\(Int(accountQuotaTTL / 60)) min). Refresh to re-observe.")
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.vertical, 4)
-            } else {
+        return sectionCard(spacing: 0) {
+            DisclosureGroup {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(freshAccounts.enumerated()), id: \.offset) { _, snap in
-                        accountSnapshotRow(snap, now: now)
+                    if accounts.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("No quota snapshot available")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(palettePrimary)
+                            Text("Account quotas are not yet observed. This does not indicate a plugin install or access issue.")
+                                .font(.caption2)
+                                .foregroundStyle(paletteSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if freshAccounts.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Quota snapshots expired")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(palettePrimary)
+                            Text("All observed quotas are past their freshness window (\(Int(accountQuotaTTL / 60)) min). Refresh to re-observe.")
+                                .font(.caption2)
+                                .foregroundStyle(paletteSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else {
+                        ForEach(Array(freshAccounts.enumerated()), id: \.offset) { idx, snap in
+                            if idx > 0 {
+                                Rectangle()
+                                    .fill(hairlineDivider)
+                                    .frame(height: 0.75)
+                            }
+                            accountSnapshotRow(snap, now: now)
+                        }
+                    }
+                    if let skippedNote = skippedAccountsDiagnosticText(skippedCount) {
+                        HStack(alignment: .top, spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(paletteAccentOrange)
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text(skippedNote)
+                                .font(.caption2)
+                                .foregroundStyle(paletteSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
-                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+            } label: {
+                collapsibleSectionHeader(title: "Account quotas", systemImage: "checkmark.circle", count: total, scopeTag: "observed windows")
             }
-            if let skippedNote = skippedAccountsDiagnosticText(skippedCount) {
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(scopedWarningText)
-                        .accessibilityHidden(true)
-                    Text(skippedNote)
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.top, 2)
-            }
-        } label: {
-            Label("Account quotas (\(total)) — observed windows", systemImage: "checkmark.circle")
-                .font(.subheadline.weight(.semibold))
         }
     }
 
@@ -4981,18 +5135,28 @@ struct ContentView: View {
         let accessDisplay = accountAccessStatusDisplay(snap)
         let hasWindows = !snap.windows.isEmpty
         let hasCredit = (snap.remainingUsd != nil && snap.currency == "USD")
-        return VStack(alignment: .leading, spacing: 4) {
-            // Provider name and access status
-            HStack {
+        return VStack(alignment: .leading, spacing: 6) {
+            // Provider name, inline plan pill, and access status
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(accountProviderLabel(snap.provider))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(palettePrimary)
-                Spacer()
+                    .lineLimit(1)
+                if !snap.plan.isEmpty {
+                    Text(snap.plan)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(paletteSecondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(subtleInsetFill))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
                 if hasAccessRestriction(snap), let accessDisplay {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption2)
-                            .foregroundStyle(scopedWarningText)
+                            .foregroundStyle(paletteAccentOrange)
                             .accessibilityHidden(true)
                         Text(accessDisplay)
                             .font(.caption2.weight(.medium))
@@ -5003,14 +5167,6 @@ struct ContentView: View {
                         .font(.caption2)
                         .foregroundStyle(paletteSecondary)
                 }
-            }
-
-            // Plan name if present
-            if !snap.plan.isEmpty {
-                Text(snap.plan)
-                    .font(.caption2)
-                    .foregroundStyle(paletteSecondary)
-                    .lineLimit(1)
             }
 
             // Quota windows AND/OR USD credit (rendered independently per #36)
@@ -5027,43 +5183,45 @@ struct ContentView: View {
                                     .font(.caption2)
                                     .foregroundStyle(paletteTertiary)
                             }
-                        } else if window.resetAt == nil {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack {
+                        } else {
+                            let clampedRemaining = min(max(window.remainingPercent / 100.0, 0.0), 1.0)
+                            let barColor: Color = window.remainingPercent <= 20.0 ? paletteAccentOrange : paletteAccentGreen
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
                                     Text(window.label)
-                                        .font(.caption2)
+                                        .font(.caption2.weight(.medium))
                                         .foregroundStyle(paletteSecondary)
                                     Spacer()
                                     Text("\(formatPercent(window.remainingPercent)) left")
-                                        .font(.caption2.monospacedDigit())
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
                                         .foregroundStyle(palettePrimary)
                                         .lineLimit(1)
-                                    Color.clear
-                                        .frame(width: 44, height: 0)
-                                        .accessibilityHidden(true)
-                                        .allowsHitTesting(false)
+                                    if window.resetAt != nil {
+                                        Text(formatResetTime(window.resetAt, now: now))
+                                            .font(.caption2)
+                                            .foregroundStyle(paletteTertiary)
+                                            .frame(width: 44, alignment: .trailing)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                    }
                                 }
-                                Text(formatResetTime(window.resetAt, now: now))
-                                    .font(.caption2)
-                                    .foregroundStyle(paletteSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        } else {
-                            HStack {
-                                Text(window.label)
-                                    .font(.caption2)
-                                    .foregroundStyle(paletteSecondary)
-                                Spacer()
-                                Text("\(formatPercent(window.remainingPercent)) left")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(palettePrimary)
-                                    .lineLimit(1)
-                                Text(formatResetTime(window.resetAt, now: now))
-                                    .font(.caption2)
-                                    .foregroundStyle(paletteSecondary)
-                                    .frame(width: 44, alignment: .trailing)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.75)
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule()
+                                            .fill(subtleInsetFill)
+                                        Capsule()
+                                            .fill(barColor)
+                                            .frame(width: clampedRemaining > 0 ? max(4, geo.size.width * clampedRemaining) : 0)
+                                    }
+                                }
+                                .frame(height: 4)
+                                .accessibilityHidden(true)
+                                if window.resetAt == nil {
+                                    Text(formatResetTime(window.resetAt, now: now))
+                                        .font(.caption2)
+                                        .foregroundStyle(paletteTertiary)
+                                        .frame(maxWidth: .infinity, alignment: .trailing)
+                                }
                             }
                         }
                     }
@@ -5075,7 +5233,7 @@ struct ContentView: View {
                             .foregroundStyle(paletteSecondary)
                         Spacer()
                         Text(compactCost(usd))
-                            .font(.caption2.monospacedDigit())
+                            .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(palettePrimary)
                     }
                 }
@@ -5085,17 +5243,16 @@ struct ContentView: View {
                     .foregroundStyle(paletteSecondary)
             }
 
-            // Freshness indicator
-            HStack {
+            // Freshness indicator tucked as muted metadata
+            HStack(spacing: 4) {
                 Text("Freshness:")
                     .font(.caption2)
                     .foregroundStyle(paletteTertiary)
                 Text(snapshotFreshness(snap, now: now))
                     .font(.caption2)
-                    .foregroundStyle(paletteSecondary)
+                    .foregroundStyle(paletteTertiary)
             }
         }
-        .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accountAccessibilityLabel(snap, now: now))
     }
@@ -5113,95 +5270,91 @@ struct ContentView: View {
         let warningSummary = classifyCollectionWarnings(rec)
         let isSaturated = warningSummary.isSaturated
 
-        return DisclosureGroup {
-            if tasks.isEmpty {
-                Text("No workload data")
-                    .font(.caption)
-                    .foregroundStyle(paletteSecondary)
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    // F3: column headers so values have meaning
-                    HStack {
-                        Text("Task")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Text("Calls")
-                            .frame(width: 48, alignment: .trailing)
-                        Text("Tokens")
-                            .frame(width: 56, alignment: .trailing)
-                        Text("Est. USD")
-                            .frame(width: 58, alignment: .trailing)
-                    }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(paletteTertiary)
-                    .padding(.bottom, 2)
-
-                    ForEach(tasks, id: \.name) { task in
-                        let callsDisplay = workloadCallsDisplay(calls: task.calls, unknownCallRows: task.unknownCallRows)
-                        let tokensDisplay = workloadTokensDisplay(tokens: task.tokens, partialTokens: task.partialTokens, saturated: isSaturated)
-                        HStack {
-                            // A8: every compact figure on this row keeps the
-                            // exact value reachable via row help text and AX.
-                            Text(taskLabel(task.name))
-                                .font(.caption)
-                                .foregroundStyle(palettePrimary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .help(task.name)
-                            Spacer()
-                            Text(callsDisplay.value)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(paletteSecondary)
-                                .frame(width: 48, alignment: .trailing)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .help(callsDisplay.help)
-                            Text(tokensDisplay.value)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(paletteSecondary)
+        return sectionCard(spacing: 0) {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 6) {
+                    if tasks.isEmpty {
+                        Text("No workload data")
+                            .font(.caption)
+                            .foregroundStyle(paletteSecondary)
+                    } else {
+                        // F3: column headers so values have meaning
+                        HStack(spacing: 4) {
+                            Text("Task")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text("Calls")
+                                .frame(width: 44, alignment: .trailing)
+                            Text("Tokens")
+                                .frame(width: 54, alignment: .trailing)
+                            Text("Est. USD")
                                 .frame(width: 56, alignment: .trailing)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .help(tokensDisplay.help)
-                            Text(compactCost(task.estimatedUsd))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(paletteSecondary)
-                                .frame(width: 58, alignment: .trailing)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .help(costHelp(task.estimatedUsd))
                         }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(formatWorkloadAccessibilitySummary(task, saturated: isSaturated))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(paletteTertiary)
+                        Rectangle()
+                            .fill(hairlineDivider)
+                            .frame(height: 0.75)
+
+                        ForEach(Array(tasks.enumerated()), id: \.element.name) { idx, task in
+                            if idx > 0 {
+                                Rectangle()
+                                    .fill(hairlineDivider)
+                                    .frame(height: 0.75)
+                            }
+                            let callsDisplay = workloadCallsDisplay(calls: task.calls, unknownCallRows: task.unknownCallRows)
+                            let tokensDisplay = workloadTokensDisplay(tokens: task.tokens, partialTokens: task.partialTokens, saturated: isSaturated)
+                            HStack(spacing: 4) {
+                                // A8: every compact figure on this row keeps the
+                                // exact value reachable via row help text and AX.
+                                Text(taskLabel(task.name))
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(palettePrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(task.name)
+                                Spacer(minLength: 4)
+                                Text(callsDisplay.value)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(paletteSecondary)
+                                    .frame(width: 44, alignment: .trailing)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                    .help(callsDisplay.help)
+                                Text(tokensDisplay.value)
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                                    .foregroundStyle(palettePrimary)
+                                    .frame(width: 54, alignment: .trailing)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                    .help(tokensDisplay.help)
+                                Text(compactCost(task.estimatedUsd))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(paletteSecondary)
+                                    .frame(width: 56, alignment: .trailing)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                    .help(costHelp(task.estimatedUsd))
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(formatWorkloadAccessibilitySummary(task, saturated: isSaturated))
+                        }
+
+                        if hasNilWorkloadCost(rec) {
+                            Text("— Cost unavailable; not zero")
+                                .font(.caption2)
+                                .foregroundStyle(paletteSecondary)
+                                .padding(.top, 2)
+                                .accessibilityLabel("Em-dash means cost unavailable; not zero")
+                        }
                     }
                 }
-
-                if hasNilWorkloadCost(rec) {
-                    Text("— Cost unavailable; not zero")
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                        .padding(.top, 2)
-                        .accessibilityLabel("Em-dash means cost unavailable; not zero")
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+            } label: {
+                collapsibleSectionHeader(title: "Workloads", systemImage: "list.bullet.rectangle", count: total, scopeTag: "local history")
             }
-
-            if let notice = warningSummary.sectionNoticeText {
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(scopedWarningText)
-                        .accessibilityHidden(true)
-                    Text(notice)
-                        .font(.caption2)
-                        .foregroundStyle(paletteSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.top, 4)
-            }
-        } label: {
-            Label("Workloads (\(total)) — bounded collected history", systemImage: "list.bullet.rectangle")
-                .font(.subheadline.weight(.semibold))
+            .help("Task categories recorded by the collector. This is bounded local history, not a complete inventory.")
         }
-        .help("Task categories recorded by the collector. This is bounded local history, not a complete inventory.")
     }
 
     private func sortedProviders(_ rec: UsageRecord) -> [(String, ProviderUsage)] {
@@ -5240,20 +5393,24 @@ struct ContentView: View {
                     .foregroundStyle(.red)
                     .accessibilityLabel(error)
             }
-            HStack {
+            HStack(spacing: 8) {
                 if !hasFeedback {
                     if let t = model.updatedAt {
                         Text(footerAgeText(t))
                             .font(.caption2)
                             .foregroundStyle(paletteSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .truncationMode(.tail)
                             .help("Last successful update \(t.formatted(date: .complete, time: .standard)) · auto-refresh every 15 min")
                     } else {
                         Text("Not updated")
                             .font(.caption2)
                             .foregroundStyle(paletteSecondary)
+                            .lineLimit(1)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Button("Refresh") { model.refresh() }
                     .controlSize(.small)
                     .disabled(model.isLoading)
@@ -5320,7 +5477,9 @@ struct ContentView: View {
                         .keyboardShortcut("q")
                 } label: {
                     Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 13))
+                        .font(.system(size: 14))
+                        .frame(width: 24, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -5328,7 +5487,8 @@ struct ContentView: View {
                 .help("More (about, updates, copy summary or quit)")
             }
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
         .onAppear { _ = tick }  // R7: bind observation
         )
     }
