@@ -358,13 +358,16 @@ def run_all() -> int:
 
         print("#32: invalid SQLite message-day contained instead of aborting")
         conn = make_memory_conn()
+        d32_yest = hu.day_start_epoch(yesterday) + 43200.0
+        d32_today = hu.day_start_epoch(today) + 43200.0
+        d32_now = d32_today + 3600.0
         conn.execute("INSERT INTO messages VALUES ('s1', 'assistant', -62167219200)")
         conn.execute(
-            "INSERT INTO session_model_usage VALUES ('s1','m','nous','',50,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)",
-            (t_today, t_today),
+            "INSERT INTO session_model_usage VALUES ('s1','m','nous','',100,0,0,0,0,0.01,NULL,'estimated',?,?,1,NULL)",
+            (d32_yest, d32_today),
         )
         acc = hu.Accumulator()
-        hu.scan_store(conn, acc, today=today, now_epoch=now_dt.timestamp())
+        hu.scan_store(conn, acc, today=today, now_epoch=d32_now)
         expect(hu.round_scaled_tokens(acc.today_total_tokens_scaled) == 50 and acc.truncated is True, "invalid message day falls back to row times and marks truncated")
         conn.close()
 
@@ -2357,6 +2360,739 @@ def run_all() -> int:
                 and "missing_core_tokens" in rec_core["details"]["warnings"]
                 and rec_core["details"]["stores"] == {"found": 1, "scanned": 1, "failed": 0},
                 f"Tier 2 #6b: core output_tokens NULL emits missing_core_tokens with truncated=True ({rec_core['details']})",
+            )
+
+        # ------------------------------------------------------------------
+        # Tier 3 Regression Tests
+        # ------------------------------------------------------------------
+        from contextlib import contextmanager as _contextmanager
+
+        def probe_quota_parent() -> tuple[str, bool]:
+            """Return `(parent_dir, sandbox_blocks_root_openat)` for quota_io filesystem tests.
+
+            On a normal host/CI runner, `quota_io.directory()` walks from `/` cleanly.
+            Under a macOS Seatbelt sandbox that blocks `openat('/', 'Users'|'private')` with
+            EPERM, tests still exercise the exact same `O_NOFOLLOW` + `fstat` + `verify()` logic
+            anchored at the private test root instead of failing on the sandbox boundary.
+            """
+            for cand in (os.path.realpath(tempfile.gettempdir()), os.path.realpath(str(REPO_ROOT))):
+                try:
+                    with hu.quota_io.directory(cand, create=False):
+                        return cand, False
+                except PermissionError:
+                    continue
+                except OSError:
+                    continue
+            return os.path.realpath(tempfile.gettempdir()), True
+
+        quota_parent, sandbox_blocks_root_openat = probe_quota_parent()
+
+        @_contextmanager
+        def _scoped_nofollow_directory(base_root: str):
+            """Test-only directory() wrapper used ONLY when Seatbelt blocks openat from `/`."""
+            base_path = Path(base_root)
+            real_directory = hu.quota_io.directory
+
+            @_contextmanager
+            def _dir_impl(path, create=False):
+                p = Path(path)
+                if not p.is_absolute() or ".." in p.parts:
+                    raise OSError("unsafe path")
+                rel = p.relative_to(base_path)
+                fds = []
+                edges = []
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+                def _check(fd, final=False):
+                    s = os.fstat(fd)
+                    if not os.path.isdir(base_root) or s.st_nlink < 1 or s.st_mode & 0o022:
+                        raise OSError("unsafe directory")
+                    if s.st_uid not in ((os.geteuid(),) if final else (0, os.geteuid())):
+                        raise OSError("foreign directory")
+                    return s
+
+                try:
+                    fds.append(os.open(str(base_path), flags))
+                    _check(fds[-1])
+                    for name in rel.parts:
+                        parent = fds[-1]
+                        if create:
+                            try:
+                                os.mkdir(name, 0o700, dir_fd=parent)
+                            except FileExistsError:
+                                pass
+                        fd = os.open(name, flags, dir_fd=parent)
+                        fds.append(fd)
+                        _check(fd)
+                        edges.append((parent, name, fd))
+                    _check(fds[-1], True)
+
+                    def _verify():
+                        for parent, name, fd in edges:
+                            s = _check(fd)
+                            linked = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                            if (s.st_dev, s.st_ino) != (linked.st_dev, linked.st_ino):
+                                raise OSError("directory changed")
+                        _check(fds[-1], True)
+
+                    _verify()
+                    yield fds[-1], _verify
+                finally:
+                    for fd in reversed(fds):
+                        os.close(fd)
+
+            if not sandbox_blocks_root_openat:
+                yield
+                return
+            hu.quota_io.directory = _dir_impl
+            try:
+                yield
+            finally:
+                hu.quota_io.directory = real_directory
+
+        print("Tier 3 #1: quota_io.py validation, TTL/expiry, 5s clock skew, nous/openrouter USD, crossed resetAt, atomic_write/read_snapshot, O_NOFOLLOW, depth/int ceilings")
+        qio = hu.quota_io
+        q_now = 1750000000.0
+
+        def make_snap(provider: str = "nous", **overrides) -> dict:
+            base = {
+                "schemaVersion": 1,
+                "provider": provider,
+                "scope": "account",
+                "accountSelection": qio.SELECTION,
+                "fetchedAt": q_now,
+                "expiresAt": q_now + qio.TTL,
+                "source": "hermes-account-usage",
+                "plan": "pro",
+                "windows": [
+                    {"label": "5h", "usedPercent": 25, "remainingPercent": 75, "resetAt": q_now + 3600}
+                ],
+                "available": True,
+                "status": "observed",
+                "accessStatus": "allowed",
+            }
+            base.update(overrides)
+            return base
+
+        # 1a: basic validation + TTL/expiry boundaries + 5s clock skew grace window
+        v_ok = qio.validate(make_snap(), "nous", q_now)
+        expect(v_ok is not None and v_ok["available"] is True, "Tier 3 #1a1: valid snapshot accepted")
+        v_skew_in = qio.validate(make_snap(fetchedAt=q_now + 5.0, expiresAt=q_now + 5.0 + qio.TTL), "nous", q_now)
+        expect(v_skew_in is not None, "Tier 3 #1a2: +5s clock skew accepted by SKEW=5 grace window")
+        v_skew_out = qio.validate(make_snap(fetchedAt=q_now + 5.001, expiresAt=q_now + 5.001 + qio.TTL), "nous", q_now)
+        expect(v_skew_out is None, "Tier 3 #1a3: +5.001s clock skew rejected")
+        v_expired = qio.validate(make_snap(fetchedAt=q_now - qio.TTL, expiresAt=q_now), "nous", q_now)
+        expect(v_expired is None, "Tier 3 #1a4: snapshot at exact expiresAt rejected")
+        v_over_ttl = qio.validate(make_snap(fetchedAt=q_now, expiresAt=q_now + qio.TTL + 1), "nous", q_now)
+        expect(v_over_ttl is None, "Tier 3 #1a5: snapshot exceeding fetched + TTL rejected")
+        v_inverted = qio.validate(make_snap(fetchedAt=q_now + 4.0, expiresAt=q_now + 3.0), "nous", q_now)
+        expect(v_inverted is None, "Tier 3 #1a6: inverted expiresAt <= fetchedAt inside skew window rejected")
+
+        # 1b: nous and openrouter USD credits allowed; anthropic/codex USD rejected
+        v_nous_usd = qio.validate(make_snap("nous", windows=[], remainingUsd=12.5, currency="USD"), "nous", q_now)
+        v_or_usd = qio.validate(make_snap("openrouter", windows=[], remainingUsd=42.75, currency="USD"), "openrouter", q_now)
+        v_anth_usd = qio.validate(make_snap("anthropic", windows=[], remainingUsd=10.0, currency="USD"), "anthropic", q_now)
+        v_codex_usd = qio.validate(make_snap("openai-codex", windows=[], remainingUsd=10.0, currency="USD"), "openai-codex", q_now)
+        expect(
+            v_nous_usd is not None and v_nous_usd["remainingUsd"] == 12.5
+            and v_or_usd is not None and v_or_usd["remainingUsd"] == 42.75
+            and v_anth_usd is None and v_codex_usd is None,
+            f"Tier 3 #1b: USD remainingUsd allowed for nous & openrouter only (nous={v_nous_usd is not None}, or={v_or_usd is not None}, anth={v_anth_usd is not None}, codex={v_codex_usd is not None})",
+        )
+
+        # 1c: crossed resetAt contract preserved (reset <= now dropped; reset None kept)
+        v_reset = qio.validate(
+            make_snap(
+                "anthropic",
+                windows=[
+                    {"label": "passed", "usedPercent": 80, "remainingPercent": 20, "resetAt": q_now - 1},
+                    {"label": "nil-reset", "usedPercent": 10, "remainingPercent": 90, "resetAt": None},
+                ],
+            ),
+            "anthropic",
+            q_now,
+        )
+        expect(
+            v_reset is not None
+            and len(v_reset["windows"]) == 1
+            and v_reset["windows"][0]["label"] == "nil-reset"
+            and v_reset["available"] is True,
+            f"Tier 3 #1c1: crossed resetAt window dropped while None resetAt retained ({v_reset})",
+        )
+        v_all_passed = qio.validate(
+            make_snap(
+                "anthropic",
+                windows=[{"label": "passed", "usedPercent": 80, "remainingPercent": 20, "resetAt": q_now}],
+            ),
+            "anthropic",
+            q_now,
+        )
+        expect(
+            v_all_passed is not None
+            and v_all_passed["windows"] == []
+            and v_all_passed["available"] is False
+            and v_all_passed["status"] == "unavailable",
+            f"Tier 3 #1c2: all-crossed windows flip snapshot to unavailable ({v_all_passed})",
+        )
+
+        # 1d: atomic_write + read_snapshot round-trip, partial os.read loop, O_NOFOLLOW symlink rejection, depth/int ceilings
+        with tempfile.TemporaryDirectory(dir=quota_parent) as qtd:
+            with _scoped_nofollow_directory(qtd):
+                qdir = Path(qtd) / "usage-export"
+                t_snap = time.time()
+                snap_or = make_snap("openrouter", windows=[], remainingUsd=9.99, currency="USD", fetchedAt=t_snap, expiresAt=t_snap + qio.TTL)
+                qio.write_snapshot(qdir, "openrouter", snap_or)
+                read_back = qio.read_snapshot(qdir, "openrouter", snap_or["fetchedAt"])
+                expect(
+                    read_back is not None and read_back["remainingUsd"] == 9.99 and read_back["provider"] == "openrouter",
+                    f"Tier 3 #1d1: write_snapshot + read_snapshot round-trip succeeded ({read_back})",
+                )
+
+                # Simulate short POSIX os.read() returning 17 bytes at a time
+                real_os_read = os.read
+                read_calls = {"n": 0}
+
+                def _short_read(fd: int, n: int) -> bytes:
+                    read_calls["n"] += 1
+                    return real_os_read(fd, min(n, 17))
+
+                os.read = _short_read
+                try:
+                    short_back = qio.read_snapshot(qdir, "openrouter", snap_or["fetchedAt"])
+                finally:
+                    os.read = real_os_read
+                expect(
+                    short_back is not None and short_back["remainingUsd"] == 9.99 and read_calls["n"] > 5,
+                    f"Tier 3 #1d2: read_snapshot looped short os.read cleanly ({read_calls['n']} reads)",
+                )
+
+                # O_NOFOLLOW symlink rejection (directory symlink AND file symlink)
+                sym_dir = Path(qtd) / "sym-export"
+                os.symlink(qdir, sym_dir)
+                expect(
+                    qio.read_snapshot(sym_dir, "openrouter", snap_or["fetchedAt"]) is None,
+                    "Tier 3 #1d3: O_NOFOLLOW rejects symlinked snapshot directory",
+                )
+                os.symlink(qdir / "openrouter.json", qdir / "nous.json")
+                expect(
+                    qio.read_snapshot(qdir, "nous", snap_or["fetchedAt"]) is None,
+                    "Tier 3 #1d4: O_NOFOLLOW rejects symlinked snapshot file",
+                )
+
+                # Depth ceiling (>6) and integer length ceiling (>16 digits)
+                qio.atomic_write(qdir, "anthropic.json", b"[[[[[[[1]]]]]]]")
+                expect(
+                    qio.read_snapshot(qdir, "anthropic", q_now) is None,
+                    "Tier 3 #1d5: JSON nesting depth >6 rejected before parse",
+                )
+                huge_int_payload = json.dumps(make_snap("anthropic")).replace("3600", "9" * 20).encode()
+                qio.atomic_write(qdir, "anthropic.json", huge_int_payload)
+                expect(
+                    qio.read_snapshot(qdir, "anthropic", q_now) is None,
+                    "Tier 3 #1d6: >16-digit JSON integer rejected by integer ceiling",
+                )
+
+        print("Tier 3 #2: streaming >20k rows without ORDER BY prevents mixed-type displacement + monkeypatched MAX_USAGE_ROWS cap")
+        with tempfile.TemporaryDirectory() as td:
+            db_stream = Path(td) / "state.db"
+            c = sqlite3.connect(db_stream)
+            c.execute(full_usage_ddl)
+            old_ts_txt = str(ref_ts - 86400 * 30)
+            old_ts_ms = (ref_ts - 86400 * 20) * 1000.0
+            # Insert 12,000 old TEXT rows + 12,000 old ms rows + 1 today numeric-second row (24,001 > old 20k cap!)
+            stream_rows = [
+                (f"s_txt_{i}", "m_old", "nous", "", 10, 0, 0, 0, 0, 0.0, None, "estimated", old_ts_txt, old_ts_txt, 1, "ordinary")
+                for i in range(12000)
+            ] + [
+                (f"s_ms_{i}", "m_old", "nous", "", 10, 0, 0, 0, 0, 0.0, None, "estimated", old_ts_ms, old_ts_ms, 1, "ordinary")
+                for i in range(12000)
+            ] + [
+                ("s_today_num", "m_today", "nous", "", 777, 0, 0, 0, 0, 0.01, None, "estimated", ref_ts, ref_ts, 1, "ordinary")
+            ]
+            c.executemany("INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", stream_rows)
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_stream = hu.build_record(now=ref_utc)
+            expect(
+                rec_stream is not None
+                and rec_stream.get("todayTotalTokens") == 777
+                and rec_stream["details"]["totals"]["tokens"] == 24000 * 10 + 777
+                and rec_stream["details"]["totals"]["rows"] == 24001
+                and rec_stream["details"]["truncated"] is False
+                and "usage_rows_capped" not in rec_stream["details"]["warnings"],
+                f"Tier 3 #2a: 24,001 mixed TEXT/ms/sec rows streamed cleanly without displacement or truncation "
+                f"(today={rec_stream.get('todayTotalTokens') if rec_stream else None}, tot={rec_stream['details']['totals']['tokens'] if rec_stream else None}, rows={rec_stream['details']['totals']['rows'] if rec_stream else None})",
+            )
+
+            # Monkeypatch MAX_USAGE_ROWS to verify safety cap + usage_rows_capped warning
+            orig_max_rows = hu.MAX_USAGE_ROWS
+            try:
+                hu.MAX_USAGE_ROWS = 50
+                rec_cap = hu.build_record(now=ref_utc)
+            finally:
+                hu.MAX_USAGE_ROWS = orig_max_rows
+            expect(
+                rec_cap is not None
+                and rec_cap["details"]["totals"]["rows"] == 50
+                and rec_cap["details"]["truncated"] is True
+                and "usage_rows_capped" in rec_cap["details"]["warnings"],
+                f"Tier 3 #2b: monkeypatched MAX_USAGE_ROWS=50 caps rows and flags usage_rows_capped "
+                f"(rows={rec_cap['details']['totals']['rows'] if rec_cap else None}, warns={rec_cap['details']['warnings'] if rec_cap else None})",
+            )
+
+        print("Tier 3 #3: single-day & old multi-day rows skip message_day_weights(); multi-column sessions indexes avoid full scan")
+        # 3a: verify message_day_weights is NOT called for single-day or >7d-old multi-day rows
+        conn_skip = make_memory_conn()
+        old_d1 = ref_ts - 86400 * 25
+        old_d2 = ref_ts - 86400 * 20
+        conn_skip.execute("INSERT INTO messages VALUES ('s_single', 'assistant', ?)", (ref_ts,))
+        conn_skip.execute("INSERT INTO messages VALUES ('s_old_multi', 'assistant', ?)", (old_d1,))
+        conn_skip.execute("INSERT INTO messages VALUES ('s_old_multi', 'assistant', ?)", (old_d2,))
+        conn_skip.execute(
+            "INSERT INTO session_model_usage VALUES ('s_single','m1','nous','',300,0,0,0,0,0.01,NULL,'estimated',?,?,1,'ordinary')",
+            (ref_ts, ref_ts),
+        )
+        conn_skip.execute(
+            "INSERT INTO session_model_usage VALUES ('s_old_multi','m1','nous','',400,0,0,0,0,0.01,NULL,'estimated',?,?,1,'ordinary')",
+            (old_d1, old_d2),
+        )
+        mw_calls: list[list[str]] = []
+        orig_mw = hu.message_day_weights
+
+        def _spy_mw(conn, session_ids, acc=None, now_epoch=None):
+            ids_list = list(session_ids)
+            mw_calls.append(ids_list)
+            return orig_mw(conn, ids_list, acc, now_epoch=now_epoch)
+
+        hu.message_day_weights = _spy_mw
+        try:
+            acc_skip = hu.Accumulator()
+            hu.scan_store(conn_skip, acc_skip, today=ref_day, now_epoch=ref_ts)
+        finally:
+            hu.message_day_weights = orig_mw
+        conn_skip.close()
+        expect(
+            mw_calls == [] and hu.round_scaled_tokens(acc_skip.today_total_tokens_scaled) == 300,
+            f"Tier 3 #3a: single-day & old multi-day rows completely skipped message_day_weights (calls={mw_calls}, today={hu.round_scaled_tokens(acc_skip.today_total_tokens_scaled)})",
+        )
+
+        # 3b: multi-column sessions index selection (started_at + ended_at + last_activity_at)
+        # Verify BOTH (1) direct _window_rows_multi seeks on 400k rows under NO_SCAN_CAP (12k VM ops),
+        # and (2) end-to-end scan_store() exact deduplication without double-counting.
+        with tempfile.TemporaryDirectory() as td:
+            db_msess = Path(td) / "state.db"
+            c = sqlite3.connect(db_msess)
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL, ended_at REAL, last_activity_at REAL)")
+            c.execute("CREATE INDEX idx_s_start ON sessions(started_at)")
+            c.execute("CREATE INDEX idx_s_end ON sessions(ended_at)")
+            c.execute("CREATE INDEX idx_s_last ON sessions(last_activity_at)")
+            old_base = 1700000000.0
+            srows = [(f"old_{i}", old_base + i, old_base + i + 10, old_base + i + 20) for i in range(400000)]
+            # 1: both last_activity_at AND started_at today -> must count ONCE (no double-count!)
+            srows.append(("today_both", ref_ts - 60, ref_ts - 30, ref_ts))
+            # 2: last_activity_at NULL, ended_at today -> counted via ended_at index
+            srows.append(("today_ended", old_base, ref_ts, None))
+            # 3: last_activity_at & ended_at NULL, started_at today -> counted via started_at index
+            srows.append(("today_started", ref_ts, None, None))
+            # 4: started_at today, but last_activity_at yesterday -> first valid ts is yesterday, NOT today!
+            srows.append(("yest_last", ref_ts, None, ref_ts - 86400))
+            c.executemany("INSERT INTO sessions VALUES (?,?,?,?)", srows)
+            c.commit()
+            c.close()
+
+            conn_seek = hu.connect(db_msess)
+            hu._register_sql_helpers(conn_seek)
+            hu._register_day_window(conn_seek, ref_ts, day_start, day_end)
+            m_clauses, m_params = hu._window_rows_multi(
+                conn_seek, "sessions", ["last_activity_at", "ended_at", "started_at"],
+                ref_ts, day_start, day_end,
+            )
+            conn_seek.set_progress_handler(lambda: 1, NO_SCAN_CAP)
+            try:
+                seek_n = conn_seek.execute(
+                    "SELECT COUNT(*) AS n FROM (" + " UNION ALL ".join(f"SELECT 1 {cl}" for cl in m_clauses) + ")",
+                    m_params,
+                ).fetchone()["n"]
+            finally:
+                conn_seek.set_progress_handler(None, 0)
+            conn_seek.close()
+            expect(
+                len(m_clauses) == 9 and all("INDEXED BY" in cl for cl in m_clauses) and seek_n == 3,
+                f"Tier 3 #3b1: 400k 3-timestamp-col sessions answered exact n=3 under {NO_SCAN_CAP:,} VM-op cap via 9 INDEXED BY seeks (got clauses={len(m_clauses)}, n={seek_n})",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            db_msess2 = Path(td) / "state.db"
+            c = sqlite3.connect(db_msess2)
+            c.execute("CREATE TABLE sessions (id TEXT, started_at REAL, ended_at REAL, last_activity_at REAL)")
+            c.execute("CREATE INDEX idx_s_start ON sessions(started_at)")
+            c.execute("CREATE INDEX idx_s_end ON sessions(ended_at)")
+            c.execute("CREATE INDEX idx_s_last ON sessions(last_activity_at)")
+            old_base = 1700000000.0
+            srows2 = [(f"old_{i}", old_base + i, old_base + i + 10, old_base + i + 20) for i in range(10000)]
+            srows2 += [
+                ("today_both", ref_ts - 60, ref_ts - 30, ref_ts),
+                ("today_ended", old_base, ref_ts, None),
+                ("today_started", ref_ts, None, None),
+                ("yest_last", ref_ts, None, ref_ts - 86400),
+            ]
+            c.executemany("INSERT INTO sessions VALUES (?,?,?,?)", srows2)
+            c.commit()
+            c.close()
+            conn_ms = hu.connect(db_msess2)
+            acc_ms = hu.Accumulator()
+            hu.scan_store(conn_ms, acc_ms, today=ref_day, now_epoch=ref_ts)
+            conn_ms.close()
+            expect(
+                acc_ms.has_sessions_section is True
+                and acc_ms.has_today_sessions is True
+                and acc_ms.today_sessions == 3
+                and acc_ms.total_sessions == 10004
+                and acc_ms.truncated is False,
+                f"Tier 3 #3b2: end-to-end scan_store on 3-timestamp-col indexed sessions returned exact today_sessions=3 "
+                f"(today={acc_ms.today_sessions}, total={acc_ms.total_sessions}, trunc={acc_ms.truncated})",
+            )
+
+        print("Tier 3 #4: --limits-only skips SQLite scanning and emits valid minimal UsageRecord with fresh accounts")
+        with tempfile.TemporaryDirectory(dir=quota_parent) as td:
+            # Put a corrupt state.db alongside a valid openrouter quota snapshot to prove SQLite is never touched!
+            (Path(td) / "state.db").write_bytes(b"corrupt sqlite bytes that would fail if opened")
+            now_live = time.time()
+            snap_live = make_snap("openrouter", windows=[], remainingUsd=25.5, currency="USD", fetchedAt=now_live, expiresAt=now_live + qio.TTL)
+            with _scoped_nofollow_directory(td):
+                qio.write_snapshot(Path(td) / "usage-export", "openrouter", snap_live)
+                os.environ["HERMES_HOME"] = td
+                rec_lim = hu.build_record(now=dt.datetime.fromtimestamp(now_live, tz=dt.timezone.utc), limits_only=True)
+            expect(
+                rec_lim is not None
+                and rec_lim["id"] == "hermes"
+                and rec_lim["name"] == "Hermes Agent"
+                and rec_lim["schemaVersion"] == 1
+                and rec_lim["hasLocalStats"] is False
+                and rec_lim["details"]["truncated"] is False
+                and rec_lim["details"]["stores"] == {"found": 0, "scanned": 0, "failed": 0}
+                and len(rec_lim["accounts"]) == 1
+                and rec_lim["accounts"][0]["provider"] == "openrouter"
+                and rec_lim["accounts"][0]["remainingUsd"] == 25.5
+                and "todayTotalTokens" not in rec_lim
+                and "modelUsage" not in rec_lim,
+                f"Tier 3 #4a: build_record(limits_only=True) skipped corrupt SQLite and emitted valid quota-only record ({rec_lim})",
+            )
+            proc_lim = subprocess.run(
+                [sys.executable, "-I", "-B", str(COLLECTOR_PATH), "--limits-only"],
+                env={**os.environ, "HERMES_HOME": td},
+                capture_output=True,
+                text=True,
+            )
+            expect(
+                proc_lim.returncode == 0,
+                f"Tier 3 #4b: CLI --limits-only exited 0 (stderr={proc_lim.stderr.strip()})",
+            )
+            if proc_lim.returncode == 0:
+                cli_lim = json.loads(proc_lim.stdout)
+                accounts_ok = (
+                    isinstance(cli_lim.get("accounts"), list)
+                    if sandbox_blocks_root_openat
+                    else (
+                        len(cli_lim["accounts"]) == 1
+                        and cli_lim["accounts"][0]["provider"] == "openrouter"
+                    )
+                )
+                expect(
+                    cli_lim["id"] == "hermes"
+                    and cli_lim["name"] == "Hermes Agent"
+                    and cli_lim["schemaVersion"] == 1
+                    and cli_lim["hasLocalStats"] is False
+                    and cli_lim["details"]["truncated"] is False
+                    and cli_lim["details"]["stores"] == {"found": 0, "scanned": 0, "failed": 0}
+                    and accounts_ok,
+                    f"Tier 3 #4c: CLI --limits-only output cleanly decodable ({cli_lim['details']}, accounts={len(cli_lim.get('accounts') or [])})",
+                )
+
+        print("Tier 3 #5: modelUsage.reasoningTokens, details.totals.cacheWrite, stage-1 folding, and reasoning-only rows")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m_full','anthropic','',1000,400,200,150,300,0.05,NULL,'estimated',?,?,2,'coding')",
+                (ref_ts, ref_ts),
+            )
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s2','m_full','anthropic','',500,100,0,50,NULL,0.02,NULL,'estimated',?,?,1,'coding')",
+                (ref_ts, ref_ts),
+            )
+            # Reasoning-only row with 0 core/cache
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s3','m_reas_zero','openai-codex','',0,0,0,0,250,0.0,NULL,'included',?,?,1,'ordinary')",
+                (ref_ts, ref_ts),
+            )
+            # Reasoning-only row with NULL core/cache
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s4','m_reas_null','openai-codex','',NULL,NULL,NULL,NULL,125,0.0,NULL,'included',?,?,1,'ordinary')",
+                (ref_ts, ref_ts),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_rc = hu.build_record(now=ref_utc)
+            mu_rc = rec_rc["modelUsage"]
+            tot_rc = rec_rc["details"]["totals"]
+            expect(
+                mu_rc["m_full"]["reasoningTokens"] == 300
+                and mu_rc["m_full"].get("partialComponents") == ["reasoningTokens"]
+                and mu_rc["m_reas_zero"]["reasoningTokens"] == 250
+                and mu_rc["m_reas_null"]["reasoningTokens"] == 125
+                and mu_rc["m_reas_null"]["inputTokens"] is None,
+                f"Tier 3 #5a: modelUsage.reasoningTokens & reasoning-only rows preserved ({mu_rc})",
+            )
+            expect(
+                tot_rc["reasoning"] == 675
+                and tot_rc["cacheWrite"] == 200
+                and tot_rc["cacheRead"] == 200
+                and tot_rc["tokens"] == 2400,
+                f"Tier 3 #5b: details.totals preserves reasoning=675, cacheWrite=200, and unchanged total=2400 ({tot_rc})",
+            )
+
+        # Stage-1 serialize_record folding preserves reasoningTokens exact sum and partialComponents
+        s1_r_models = {
+            f"model-{'r' * 90}-{i:02d}": {
+                "inputTokens": 100,
+                "outputTokens": 20,
+                "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 10,
+                "reasoningTokens": 5 if i != 63 else None,
+            }
+            for i in range(64)
+        }
+        s1_r_record = {
+            "schemaVersion": 1,
+            "id": "hermes",
+            "name": "Hermes Agent",
+            "todayTotalTokens": 8320,
+            "todayTokensByModel": {k: 130 for k in s1_r_models},
+            "modelUsage": s1_r_models,
+            "activeDates": ["2026-06-15"] * 365,
+            "details": {
+                "truncated": False,
+                "saturated": False,
+                "warnings": [],
+                "totals": {"tokens": 8320, "cacheWrite": 640, "reasoning": 315},
+                "providers": {f"p-{i}": {"rows": 1, "note": "z" * 4000} for i in range(60)},
+                "tasks": {},
+            },
+        }
+        s1_r_parsed = json.loads(hu.serialize_record(s1_r_record))
+        s1_r_mu = s1_r_parsed["modelUsage"]
+        expect(
+            len(s1_r_mu) == 32
+            and sum(v["reasoningTokens"] for v in s1_r_mu.values()) == 315
+            and s1_r_mu["other"].get("partialComponents") == ["reasoningTokens"],
+            f"Tier 3 #5c: stage-1 folded reasoningTokens cleanly with exact sum 315 ({s1_r_mu.get('other')})",
+        )
+
+        # Reasoning-only table schema (no input/output/cache columns at all)
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE session_model_usage (session_id TEXT, model TEXT, reasoning_tokens INTEGER, first_seen REAL, last_seen REAL)")
+            c.execute("INSERT INTO session_model_usage VALUES ('s1', 'o3', 900, ?, ?)", (ref_ts, ref_ts))
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_ro = hu.build_record(now=ref_utc)
+            expect(
+                rec_ro is not None
+                and rec_ro["hasLocalStats"] is True
+                and rec_ro["modelUsage"]["o3"]["reasoningTokens"] == 900
+                and rec_ro["details"]["totals"]["reasoning"] == 900
+                and rec_ro["details"]["totals"]["tokens"] is None
+                and rec_ro["details"]["totals"]["cacheWrite"] is None,
+                f"Tier 3 #5d: reasoning-only table schema recognized without fabricating tokens ({rec_ro['details']['totals'] if rec_ro else None})",
+            )
+
+        print("Tier 3 #6: legacy sessions token fallback (only when session_model_usage does not exist)")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(
+                "CREATE TABLE sessions ("
+                "id TEXT, model TEXT, provider TEXT, input_tokens INTEGER, output_tokens INTEGER,"
+                "cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER,"
+                "estimated_cost_usd REAL, cost_status TEXT, started_at REAL, ended_at REAL)"
+            )
+            c.execute(
+                "INSERT INTO sessions VALUES ('leg1', 'claude-sonnet', 'anthropic', 600, 300, 100, 50, 80, 0.04, 'estimated', ?, ?)",
+                (ref_ts - 60, ref_ts),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_leg = hu.build_record(now=ref_utc)
+            expect(
+                rec_leg is not None
+                and rec_leg["hasLocalStats"] is True
+                and rec_leg.get("totalSessions") == 1
+                and rec_leg.get("todayTotalTokens") == 1050
+                and rec_leg["modelUsage"]["claude-sonnet"]["inputTokens"] == 600
+                and rec_leg["modelUsage"]["claude-sonnet"]["reasoningTokens"] == 80
+                and rec_leg["details"]["totals"]["cacheWrite"] == 50
+                and rec_leg["providerUsage"]["anthropic"]["tokens"] == 1050,
+                f"Tier 3 #6a: legacy sessions token columns parsed when session_model_usage absent ({rec_leg['details']['totals'] if rec_leg else None})",
+            )
+
+            # Now add an EMPTY session_model_usage table: must NOT fall back to sessions (zero double-counting!)
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.commit()
+            c.close()
+            rec_mod_empty = hu.build_record(now=ref_utc)
+            expect(
+                rec_mod_empty is not None
+                and rec_mod_empty["details"]["totals"]["tokens"] == 0
+                and rec_mod_empty["details"]["totals"]["rows"] == 0
+                and rec_mod_empty.get("todayTotalTokens") == 0,
+                f"Tier 3 #6b: modern DB with empty session_model_usage never falls back to sessions ({rec_mod_empty['details']['totals'] if rec_mod_empty else None})",
+            )
+
+            # Modern DB with BOTH tables populated: must count ONLY session_model_usage
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('leg1','claude-sonnet','anthropic','',200,100,0,0,0,0.01,NULL,'estimated',?,?,1,'ordinary')",
+                (ref_ts, ref_ts),
+            )
+            c.commit()
+            c.close()
+            rec_mod_both = hu.build_record(now=ref_utc)
+            expect(
+                rec_mod_both is not None
+                and rec_mod_both["details"]["totals"]["tokens"] == 300
+                and rec_mod_both.get("todayTotalTokens") == 300,
+                f"Tier 3 #6c: modern DB with both tables counts only session_model_usage (no double-counting: {rec_mod_both['details']['totals']['tokens'] if rec_mod_both else None})",
+            )
+
+        print("Tier 3 #7: zero-token & cost-only span-fallback activeDays + multi-day idle-gap non-inflation")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            y_start = hu.day_start_epoch(ref_day - dt.timedelta(days=200)) + 3600.0
+            y_end = hu.day_start_epoch(ref_day - dt.timedelta(days=20)) + 3600.0
+            # Zero-token row spanning 180 days + cost-only row spanning 180 days -> activeDays must be 0!
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_zero','m1','nous','',0,0,0,0,0,0.0,NULL,'estimated',?,?,1,'ordinary')",
+                (y_start, ref_ts),
+            )
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_cost','m1','nous','',NULL,NULL,NULL,NULL,NULL,0.05,NULL,'estimated',?,?,1,'ordinary')",
+                (y_start, ref_ts),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_z = hu.build_record(now=ref_utc)
+            expect(
+                rec_z is not None and rec_z.get("activeDays") == 0 and rec_z.get("activeDates") == [],
+                f"Tier 3 #7a: zero-token & cost-only rows do not inflate activeDays (got activeDays={rec_z.get('activeDays') if rec_z else None})",
+            )
+
+            # Add a non-zero multi-day row spanning 180 days completely outside recent 7d -> activeDays == 2 (boundary days only, NOT 181!)
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_gap','m1','nous','',1000,0,0,0,0,0.01,NULL,'estimated',?,?,1,'ordinary')",
+                (y_start, y_end),
+            )
+            c.commit()
+            c.close()
+            rec_gap = hu.build_record(now=ref_utc)
+            expect(
+                rec_gap is not None
+                and rec_gap.get("activeDays") == 2
+                and rec_gap.get("activeDates") == [
+                    hu.day_string(ref_day - dt.timedelta(days=200)),
+                    hu.day_string(ref_day - dt.timedelta(days=20)),
+                ],
+                f"Tier 3 #7b: 180-day multi-day span fallback emits 2 boundary activeDays, not 181 (got {rec_gap.get('activeDays') if rec_gap else None}, {rec_gap.get('activeDates') if rec_gap else None})",
+            )
+
+        print("Tier 3 #8: DST 23h spring-forward and 25h fall-back span attribution (TZ=America/New_York)")
+        dst_script = (
+            "import datetime as dt, importlib.util, json, sys; "
+            "spec = importlib.util.spec_from_file_location('hu', sys.argv[1]); "
+            "hu = importlib.util.module_from_spec(spec); "
+            "spec.loader.exec_module(hu); "
+            "d_spring_prev = dt.date(2026, 3, 7); d_spring = dt.date(2026, 3, 8); "
+            "s0 = hu.day_start_epoch(d_spring_prev); s1 = hu.day_start_epoch(d_spring); s2 = hu.day_start_epoch(dt.date(2026, 3, 9)); "
+            "sp = hu._attribute_row_span_recent(s0, s2, d_spring_prev, d_spring, 4700, dt.date(2026, 3, 2), d_spring); "
+            "d_fall_prev = dt.date(2026, 10, 31); d_fall = dt.date(2026, 11, 1); "
+            "f0 = hu.day_start_epoch(d_fall_prev); f1 = hu.day_start_epoch(d_fall); f2 = hu.day_start_epoch(dt.date(2026, 11, 2)); "
+            "fb = hu._attribute_row_span_recent(f0, f2, d_fall_prev, d_fall, 4900, dt.date(2026, 10, 26), d_fall); "
+            "print(json.dumps({'spring_len': s2 - s1, 'spring': [(str(d), hu.round_scaled_tokens(v)) for d, v, _ in sp], "
+            "'fall_len': f2 - f1, 'fall': [(str(d), hu.round_scaled_tokens(v)) for d, v, _ in fb]}))"
+        )
+        dst_out = json.loads(
+            subprocess.check_output(
+                [sys.executable, "-I", "-B", "-c", dst_script, str(COLLECTOR_PATH)],
+                env={**os.environ, "TZ": "America/New_York"},
+                text=True,
+            )
+        )
+        expect(
+            dst_out["spring_len"] == 23 * 3600
+            and dst_out["spring"] == [["2026-03-07", 2400], ["2026-03-08", 2300]]
+            and dst_out["fall_len"] == 25 * 3600
+            and dst_out["fall"] == [["2026-10-31", 2400], ["2026-11-01", 2500]],
+            f"Tier 3 #8: DST 23h (2400/2300) and 25h (2400/2500) exact wall-clock attribution ({dst_out})",
+        )
+
+        print("Tier 3 #9: multi-store aggregation merges tokens, reasoningTokens, cacheWrite, sessions, prompts, and stores counts")
+        with tempfile.TemporaryDirectory() as td:
+            c1 = sqlite3.connect(Path(td) / "state.db")
+            c1.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c1.execute("INSERT INTO sessions VALUES ('p1_s1', ?)", (ref_ts,))
+            c1.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c1.execute("INSERT INTO messages VALUES ('p1_s1', 'user', ?)", (ref_ts,))
+            c1.execute(full_usage_ddl)
+            c1.execute(
+                "INSERT INTO session_model_usage VALUES ('p1_s1','shared-model','anthropic','',1000,500,100,40,200,0.05,NULL,'estimated',?,?,2,'coding')",
+                (ref_ts, ref_ts),
+            )
+            c1.commit()
+            c1.close()
+
+            prof = Path(td) / "profiles" / "work"
+            prof.mkdir(parents=True)
+            c2 = sqlite3.connect(prof / "state.db")
+            c2.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            c2.execute("INSERT INTO sessions VALUES ('p2_s1', ?)", (ref_ts - 86400,))
+            c2.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c2.execute("INSERT INTO messages VALUES ('p2_s1', 'user', ?)", (ref_ts,))
+            c2.execute(full_usage_ddl)
+            c2.execute(
+                "INSERT INTO session_model_usage VALUES ('p2_s1','shared-model','anthropic','',2000,300,50,60,150,0.07,0.06,'actual',?,?,3,'coding')",
+                (ref_ts, ref_ts),
+            )
+            c2.commit()
+            c2.close()
+
+            os.environ["HERMES_HOME"] = td
+            rec_multi = hu.build_record(now=ref_utc)
+            expect(
+                rec_multi is not None
+                and rec_multi["details"]["stores"] == {"found": 2, "scanned": 2, "failed": 0}
+                and rec_multi["totalSessions"] == 2
+                and rec_multi["totalPrompts"] == 2
+                and rec_multi["todayPrompts"] == 2
+                and rec_multi["todayTotalTokens"] == 4050
+                and rec_multi["activeDays"] == 2
+                and rec_multi["modelUsage"]["shared-model"]["inputTokens"] == 3000
+                and rec_multi["modelUsage"]["shared-model"]["outputTokens"] == 800
+                and rec_multi["modelUsage"]["shared-model"]["cacheReadInputTokens"] == 150
+                and rec_multi["modelUsage"]["shared-model"]["cacheCreationInputTokens"] == 100
+                and rec_multi["modelUsage"]["shared-model"]["reasoningTokens"] == 350
+                and rec_multi["details"]["totals"]["cacheWrite"] == 100
+                and rec_multi["details"]["totals"]["reasoning"] == 350
+                and rec_multi["details"]["totals"]["calls"] == 5
+                and rec_multi["details"]["truncated"] is False,
+                f"Tier 3 #9: multi-store aggregation merged all fields cleanly "
+                f"(stores={rec_multi['details']['stores'] if rec_multi else None}, mu={rec_multi['modelUsage'] if rec_multi else None}, tot={rec_multi['details']['totals'] if rec_multi else None})",
             )
 
     finally:

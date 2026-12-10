@@ -14,9 +14,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 PROVIDERS = ('openai-codex', 'anthropic', 'openrouter', 'nous')
+USD_PROVIDERS = ('nous', 'openrouter')
 SELECTION = 'Hermes-resolved credential; may differ from this conversation; not a pool total'
 CAP = 16384
 TTL = 600
+SKEW = 5
 ACCESS = ('unknown', 'allowed', 'denied', 'member-cap-exceeded')
 
 
@@ -47,7 +49,7 @@ def validate(value, provider, now):
     if not plain(value.get('plan')) or value.get('accessStatus') not in ACCESS: return None
     fetched, expiry = value.get('fetchedAt'), value.get('expiresAt')
     if not all(number(x) for x in (fetched, expiry, now)): return None
-    if not fetched <= now < expiry <= fetched + TTL: return None
+    if not (fetched - SKEW <= now < expiry <= fetched + TTL and fetched < expiry): return None
     windows = value.get('windows')
     if type(windows) is not list or len(windows) > 8: return None
     clean = []
@@ -59,7 +61,7 @@ def validate(value, provider, now):
         if reset is not None and not number(reset): return None
         if reset is None or reset > now: clean.append(dict(w))
     money = 'remainingUsd' in value
-    if money and (provider != 'nous' or value.get('currency') != 'USD' or not number(value['remainingUsd'])): return None
+    if money and (provider not in USD_PROVIDERS or value.get('currency') != 'USD' or not number(value['remainingUsd'])): return None
     if not money and 'currency' in value: return None
     observed = bool(windows or money)
     if type(value.get('available')) is not bool or value['available'] != observed: return None
@@ -141,7 +143,15 @@ def read_snapshot(folder, provider, now):
             try:
                 s = os.fstat(fd)
                 if not stat.S_ISREG(s.st_mode) or s.st_uid != os.geteuid() or s.st_mode & 0o022 or s.st_size > CAP: return None
-                raw = os.read(fd, CAP + 1)
+                chunks = []
+                total = 0
+                while total <= CAP:
+                    chunk = os.read(fd, (CAP + 1) - total)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                raw = b''.join(chunks)
             finally: os.close(fd)
             verify()
         if len(raw) > CAP: return None

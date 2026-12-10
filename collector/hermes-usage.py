@@ -16,13 +16,15 @@ no network access is required.
 
 Usage:
 
-    hermes-usage.py             # print the record on stdout
-    hermes-usage.py --write     # write it into the agents usage directory
+    hermes-usage.py                # print the record on stdout
+    hermes-usage.py --write        # write it into the agents usage directory
+    hermes-usage.py --limits-only  # skip SQLite scanning; emit quota snapshots only
 
-`--force` and `--limits-only` are accepted and ignored so this script can be
-dropped into `omarchy-agent-usage-<agent>` slots unchanged; this worker has no
-authenticated endpoint access here. Fresh sanitized observations are read from
-an explicitly invoked companion; local refresh never fetches account quotas.
+`--force` is accepted and ignored so this script can be dropped into
+`omarchy-agent-usage-<agent>` slots unchanged; `--limits-only` skips local SQLite
+store scanning and emits a minimal quota-only record with fresh sanitized
+observations from an explicitly invoked companion. Local refresh never fetches
+account quotas over the network.
 
 Exit codes: 0 with a record printed/written, 1 with no usable input or a refused
 write. Quota-only records contain no fabricated local activity.
@@ -78,7 +80,7 @@ PROVIDER_LABELS = {
 MAX_STORES = 32
 MAX_PROFILE_ENTRIES = 128
 MAX_DAY_GROUPS = 20000
-MAX_USAGE_ROWS = 20000               # session_model_usage rows scanned per store
+MAX_USAGE_ROWS = 500_000             # streaming safety cap for usage rows per store
 MAX_SESSION_IDS = 20000              # session ids held for prompt/message attribution
 MAX_MODELS = 64                      # distinct models/providers kept
 MAX_TASKS = 32                       # distinct task buckets kept
@@ -101,7 +103,17 @@ TOKEN_COMPONENT_KEYS = (
     "cacheReadInputTokens",
     "cacheCreationInputTokens",
 )
+MODEL_BUCKET_KEYS = TOKEN_COMPONENT_KEYS + ("reasoningTokens",)
 CORE_TOKEN_KEYS = ("inputTokens", "outputTokens")
+LEGACY_SESSION_TOKEN_COLS = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+    }
+)
 
 
 class CappedStderr(io.TextIOBase):
@@ -291,6 +303,7 @@ def empty_bucket() -> dict[str, int | None]:
         "outputTokens": None,
         "cacheReadInputTokens": None,
         "cacheCreationInputTokens": None,
+        "reasoningTokens": None,
     }
 
 
@@ -509,6 +522,7 @@ def new_detail_bucket() -> dict[str, Any]:
         partialTokens=False,
         reasoning=None,
         cacheRead=None,
+        cacheWrite=None,
         estimatedUsd=None,
         actualUsd=None,
         latestStatusRows={k: 0 for k in ("estimated", "actual", "included", "unknown")},
@@ -524,6 +538,7 @@ def add_detail(
     has_reasoning_col: bool,
     has_cache_read_col: bool,
     *,
+    has_cache_write_col: bool = False,
     acc: Accumulator | None = None,
     parsed_calls: int | None = None,
     calls_parsed: bool = False,
@@ -531,6 +546,8 @@ def add_detail(
     reasoning_parsed: bool = False,
     parsed_cache_read: int | None = None,
     cache_read_parsed: bool = False,
+    parsed_cache_write: int | None = None,
+    cache_write_parsed: bool = False,
     parsed_est_cost: float | None = None,
     parsed_act_cost: float | None = None,
     costs_parsed: bool = False,
@@ -566,6 +583,14 @@ def add_detail(
         )
         if c_val is not None:
             bucket["cacheRead"] = (bucket["cacheRead"] or 0) + c_val
+    if has_cache_write_col:
+        cw_val = (
+            parsed_cache_write
+            if cache_write_parsed
+            else (None if row["cache_write_tokens"] is None else clamp_token(row["cache_write_tokens"], acc))
+        )
+        if cw_val is not None:
+            bucket["cacheWrite"] = (bucket["cacheWrite"] or 0) + cw_val
 
     # Hermes UPSERT sums these independently; status only describes latest update.
     if costs_parsed:
@@ -601,7 +626,7 @@ def _merge_detail_bucket(
     src_had_missing_only = src["rows"] > 0 and src["tokens"] is None
     dst["rows"] += src["rows"]
     dst["unknownCallRows"] += src["unknownCallRows"]
-    for key in ("calls", "reasoning", "cacheRead"):
+    for key in ("calls", "reasoning", "cacheRead", "cacheWrite"):
         if src[key] is not None:
             dst[key] = (dst[key] or 0) + src[key]
     if src["tokens"] is not None:
@@ -626,7 +651,7 @@ def _merge_model_bucket(
     src_bucket: dict[str, int | None],
     src_missing: set[str],
 ) -> None:
-    for key in TOKEN_COMPONENT_KEYS:
+    for key in MODEL_BUCKET_KEYS:
         val = src_bucket.get(key)
         if val is None:
             dst_missing.add(key)
@@ -640,7 +665,7 @@ def finalize_detail_bucket(bucket: dict[str, Any], acc: Accumulator) -> dict[str
     out = dict(bucket)
     out["latestStatusRows"] = dict(bucket["latestStatusRows"])
     is_partial_tokens = bool(out.pop("partialTokens", False))
-    for key in ("calls", "tokens", "reasoning", "cacheRead"):
+    for key in ("calls", "tokens", "reasoning", "cacheRead", "cacheWrite"):
         out[key] = bound_aggregate(out[key], acc)
     if out["tokens"] is not None and is_partial_tokens:
         out["partialTokens"] = True
@@ -658,6 +683,7 @@ def add_task_group(
     has_cache_read_col: bool,
     cap: int = MAX_TRACKED_BUCKETS,
     *,
+    has_cache_write_col: bool = False,
     acc: Accumulator | None = None,
     parsed_calls: int | None = None,
     calls_parsed: bool = False,
@@ -665,6 +691,8 @@ def add_task_group(
     reasoning_parsed: bool = False,
     parsed_cache_read: int | None = None,
     cache_read_parsed: bool = False,
+    parsed_cache_write: int | None = None,
+    cache_write_parsed: bool = False,
     parsed_est_cost: float | None = None,
     parsed_act_cost: float | None = None,
     costs_parsed: bool = False,
@@ -683,6 +711,7 @@ def add_task_group(
         row_has_missing_component=row_has_missing_component,
         has_reasoning_col=has_reasoning_col,
         has_cache_read_col=has_cache_read_col,
+        has_cache_write_col=has_cache_write_col,
         acc=acc,
         parsed_calls=parsed_calls,
         calls_parsed=calls_parsed,
@@ -690,6 +719,8 @@ def add_task_group(
         reasoning_parsed=reasoning_parsed,
         parsed_cache_read=parsed_cache_read,
         cache_read_parsed=cache_read_parsed,
+        parsed_cache_write=parsed_cache_write,
+        cache_write_parsed=cache_write_parsed,
         parsed_est_cost=parsed_est_cost,
         parsed_act_cost=parsed_act_cost,
         costs_parsed=costs_parsed,
@@ -1212,15 +1243,27 @@ def _register_sql_helpers(conn: sqlite3.Connection) -> None:
 def _register_day_window(
     conn: sqlite3.Connection, anchor_now: float, today_start: float, tomorrow_start: float
 ) -> None:
-    """Register hu_in_day(*values): the in-window test of one scan, with its window bound here
-    instead of as three parameters on every TEXT range (R16 #1-#2)."""
+    """Register hu_in_day(*values) and hu_in_day_at(target_idx, *values): the in-window
+    tests of one scan, with bounds bound here instead of repeating parameters on every
+    TEXT range (R16 #1-#2, #6.14)."""
     def in_day(*values: Any) -> int:
         return _sql_in_window(anchor_now, today_start, tomorrow_start, *values)
 
+    def in_day_at(target_idx: int, *values: Any) -> int:
+        for i, value in enumerate(values):
+            if value is None:
+                continue
+            ts = clean_epoch(value, anchor_now)
+            if ts is not None:
+                return 1 if (i == target_idx and today_start <= ts < tomorrow_start) else 0
+        return 0
+
     try:
         conn.create_function("hu_in_day", -1, in_day, deterministic=True)
+        conn.create_function("hu_in_day_at", -1, in_day_at, deterministic=True)
     except TypeError:
         conn.create_function("hu_in_day", -1, in_day)
+        conn.create_function("hu_in_day_at", -1, in_day_at)
 
 
 def _quote_sql_ident(name: str) -> str:
@@ -1451,6 +1494,70 @@ def _window_rows(
         return clauses, params
     return [f"FROM {table} WHERE {udf}"], [anchor_now, today_start, tomorrow_start]
 
+
+
+def _select_column_window_index(
+    conn: sqlite3.Connection, table: str, col: str
+) -> tuple[str | None, str | None]:
+    """Return `(range_index, text_index)` for a single timestamp column."""
+    if _is_text_affinity_column(conn, table, col):
+        return None, _select_text_index(conn, table, col)
+    return _select_window_indexes(conn, table, col)[0], None
+
+
+def _window_rows_multi(
+    conn: sqlite3.Connection,
+    table: str,
+    cols: list[str],
+    anchor_now: float,
+    today_start: float,
+    tomorrow_start: float,
+    *,
+    max_clauses: int = 250,
+) -> tuple[list[str], list[Any]]:
+    """Build pairwise-disjoint FROM/WHERE clauses for one or more priority-ordered
+    timestamp columns (matching `hu_in_window(now, start, end, *cols) = 1`).
+
+    Uses verified per-column indexes whenever EVERY column in `cols` has a usable
+    numeric or UTF-8 BINARY text index and the total compound-SELECT clause count
+    stays within `max_clauses` (safely below SQLite's 500-term compound limit);
+    otherwise falls back to the lean single-scan UDF query (#6.14).
+    """
+    if len(cols) == 1:
+        range_idx, text_idx = _select_column_window_index(conn, table, cols[0])
+        return _window_rows(
+            table, cols[0], range_idx, text_idx, anchor_now, today_start, tomorrow_start
+        )
+
+    times_csv = ", ".join(cols)
+    col_indexes = [_select_column_window_index(conn, table, col) for col in cols]
+    if all((r_idx is not None or t_idx is not None) for r_idx, t_idx in col_indexes):
+        clauses: list[str] = []
+        params: list[Any] = []
+        for k, (col, (range_idx, text_idx)) in enumerate(zip(cols, col_indexes)):
+            if range_idx is not None:
+                idx = _quote_sql_ident(range_idx)
+                for cond, cparams in _window_range_branches(col, anchor_now, today_start, tomorrow_start):
+                    disjoint_guard = "" if k == 0 else f" AND hu_in_day_at({k}, {times_csv}) = 1"
+                    clauses.append(f"FROM {table} INDEXED BY {idx} WHERE {cond}{disjoint_guard}")
+                    params.extend(cparams)
+            elif text_idx is not None:
+                idx = _quote_sql_ident(text_idx)
+                for cond, cparams in _text_window_branches(col, today_start, tomorrow_start):
+                    clauses.append(
+                        f"FROM {table} INDEXED BY {idx} WHERE {cond} AND hu_in_day_at({k}, {times_csv}) = 1"
+                    )
+                    params.extend(cparams)
+            if len(clauses) > max_clauses:
+                break
+        if len(clauses) <= max_clauses:
+            return clauses, params
+
+    return [f"FROM {table} WHERE hu_in_window(?, ?, ?, {times_csv}) = 1"], [
+        anchor_now,
+        today_start,
+        tomorrow_start,
+    ]
 
 
 def _select_window_indexes(
@@ -1734,6 +1841,526 @@ def _recent_days_in_span(first: dt.date, last: dt.date, recent_start: dt.date, t
     return out
 
 
+def _apply_span_fallback(
+    stage: Accumulator,
+    model: str,
+    total_int: int,
+    row_has_missing_component: bool,
+    span_start: float,
+    span_end: float,
+    row_first_day: dt.date,
+    row_last_day: dt.date,
+    recent_start: dt.date,
+    anchor_today: dt.date,
+    recent_bounds_info: tuple[
+        tuple[tuple[dt.date, float, float, int, int, int, int], ...], int
+    ],
+) -> None:
+    """Attribute a dated token-bearing row via bounded span overlap without
+    inflating activeDays across idle gaps or counting zero-token rows (#6.11)."""
+    if total_int > 0:
+        stage.add_active_interval(row_first_day, row_first_day)
+        if row_last_day != row_first_day:
+            stage.add_active_interval(row_last_day, row_last_day)
+    for day, scaled_share, floor_share in _attribute_row_span_recent(
+        span_start,
+        span_end,
+        row_first_day,
+        row_last_day,
+        total_int,
+        recent_start,
+        anchor_today,
+        recent_bounds_info=recent_bounds_info,
+    ):
+        stage.days_with_observed_tokens.add(day)
+        if row_has_missing_component:
+            stage.days_with_missing_tokens.add(day)
+        if scaled_share > 0 or floor_share > 0:
+            stage.add_day(day, scaled_share, floor_scaled_tokens=floor_share)
+            if day == anchor_today:
+                stage.add_today_model(model, scaled_share, floor_scaled_tokens=floor_share)
+
+
+def _scan_usage_source(
+    conn: sqlite3.Connection,
+    acc: Accumulator,
+    stage: Accumulator,
+    *,
+    table: str,
+    source_cols: set[str],
+    legacy_sessions: bool,
+    can_use_message_weights: bool,
+    anchor_today: dt.date,
+    anchor_now: float,
+    recent_start: dt.date,
+    recent_bounds_info: tuple[
+        tuple[tuple[dt.date, float, float, int, int, int, int], ...], int
+    ],
+) -> bool:
+    """Stream usage rows sequentially without SQL ORDER BY (#6.2), aggregating
+    all-time totals in-flight and buffering only multi-day rows overlapping
+    [recent_start, anchor_today] (plus compact undated summaries) for
+    message_day_weights() (#6.14, #6.11, #6.6, #6.3)."""
+    if legacy_sessions:
+        col_exprs = [
+            "id AS session_id" if "id" in source_cols else "NULL AS session_id",
+            "model" if "model" in source_cols else "NULL AS model",
+            (
+                "billing_provider"
+                if "billing_provider" in source_cols
+                else ("provider AS billing_provider" if "provider" in source_cols else "NULL AS billing_provider")
+            ),
+            "billing_mode" if "billing_mode" in source_cols else "NULL AS billing_mode",
+            "input_tokens" if "input_tokens" in source_cols else "NULL AS input_tokens",
+            "output_tokens" if "output_tokens" in source_cols else "NULL AS output_tokens",
+            "cache_read_tokens" if "cache_read_tokens" in source_cols else "NULL AS cache_read_tokens",
+            "cache_write_tokens" if "cache_write_tokens" in source_cols else "NULL AS cache_write_tokens",
+            "reasoning_tokens" if "reasoning_tokens" in source_cols else "NULL AS reasoning_tokens",
+            "estimated_cost_usd" if "estimated_cost_usd" in source_cols else "NULL AS estimated_cost_usd",
+            "actual_cost_usd" if "actual_cost_usd" in source_cols else "NULL AS actual_cost_usd",
+            "cost_status" if "cost_status" in source_cols else "NULL AS cost_status",
+            "started_at AS first_seen" if "started_at" in source_cols else "NULL AS first_seen",
+            "last_activity_at AS _last_act" if "last_activity_at" in source_cols else "NULL AS _last_act",
+            "ended_at AS _ended_at" if "ended_at" in source_cols else "NULL AS _ended_at",
+            "api_call_count" if "api_call_count" in source_cols else "NULL AS api_call_count",
+            "task" if "task" in source_cols else "NULL AS task",
+        ]
+    else:
+        fields = (
+            "session_id",
+            "model",
+            "billing_provider",
+            "billing_mode",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "reasoning_tokens",
+            "estimated_cost_usd",
+            "actual_cost_usd",
+            "cost_status",
+            "first_seen",
+            "last_seen",
+            "api_call_count",
+            "task",
+        )
+        col_exprs = [k if k in source_cols else "NULL AS " + k for k in fields]
+
+    selection = ", ".join(col_exprs)
+    has_token_cols = bool(
+        source_cols
+        & {"input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"}
+    )
+    has_reasoning_col = "reasoning_tokens" in source_cols
+    has_cache_read_col = "cache_read_tokens" in source_cols
+    has_cache_write_col = "cache_write_tokens" in source_cols
+
+    sessions_needing_weights: dict[str, None] = {}
+    sessions_capped = False
+
+    def _need_session_weights(sid: str) -> None:
+        nonlocal sessions_capped
+        if not sid or sid in sessions_needing_weights:
+            return
+        if len(sessions_needing_weights) < MAX_SESSION_IDS:
+            sessions_needing_weights[sid] = None
+        else:
+            sessions_capped = True
+
+    # Lightweight buffer ONLY for multi-day token rows overlapping [recent_start, anchor_today]
+    # when `messages` is available to supply message_day_weights().
+    buffered_multiday: list[
+        tuple[str, str, int, bool, float, float, dt.date, dt.date]
+    ] = []
+    # Compact in-flight aggregation for undated rows (O(sessions * models), never buffers raw rows).
+    pending_undated_tokens: dict[str, dict[str, int]] = {}
+    pending_undated_observed_sessions: set[str] = set()
+    pending_undated_missing_sessions: set[str] = set()
+
+    seen = 0
+    usage_capped = False
+    error_context = "sessions legacy usage" if legacy_sessions else "session_model_usage"
+    try:
+        cursor = conn.execute(
+            f"SELECT {selection} FROM {table} LIMIT {MAX_USAGE_ROWS + 1}"
+        )
+        for row in cursor:
+            seen += 1
+            if seen > MAX_USAGE_ROWS:
+                usage_capped = True
+                seen = MAX_USAGE_ROWS
+                break
+
+            model = clean_model_name(row["model"])
+            input_tokens = optional_token(row, "input_tokens", source_cols, stage)
+            output_tokens = optional_token(row, "output_tokens", source_cols, stage)
+            cache_read = optional_token(row, "cache_read_tokens", source_cols, stage)
+            cache_write = optional_token(row, "cache_write_tokens", source_cols, stage)
+            reasoning_tokens = (
+                optional_token(row, "reasoning_tokens", source_cols, stage)
+                if has_reasoning_col
+                else None
+            )
+            raw_calls = row["api_call_count"]
+            parsed_calls = None if raw_calls is None else clamp_token(raw_calls, stage)
+            parsed_est_cost = finite_cost(row["estimated_cost_usd"], stage)
+            parsed_act_cost = finite_cost(row["actual_cost_usd"], stage)
+
+            core_cache = (input_tokens, output_tokens, cache_read, cache_write)
+            bucket: dict[str, int | None] = {
+                "inputTokens": input_tokens,
+                "outputTokens": output_tokens,
+                "cacheReadInputTokens": cache_read,
+                "cacheCreationInputTokens": cache_write,
+                "reasoningTokens": reasoning_tokens,
+            }
+            row_has_tokens = any(v is not None for v in core_cache)
+            row_has_missing_component = any(v is None for v in core_cache)
+            total_int = sum(v for v in core_cache if v is not None)
+            if row_has_tokens:
+                stage.has_observed_tokens = True
+
+            raw_in_missing = ("input_tokens" not in source_cols) or (row["input_tokens"] is None)
+            raw_out_missing = ("output_tokens" not in source_cols) or (row["output_tokens"] is None)
+            raw_cr_missing = ("cache_read_tokens" not in source_cols) or (row["cache_read_tokens"] is None)
+            raw_cw_missing = ("cache_write_tokens" not in source_cols) or (row["cache_write_tokens"] is None)
+            raw_reas_missing = (not has_reasoning_col) or (row["reasoning_tokens"] is None)
+            if raw_in_missing or raw_out_missing:
+                stage.truncated = True
+                stage.add_warning("missing_core_tokens")
+            if raw_cr_missing or raw_cw_missing or raw_reas_missing:
+                stage.add_warning("missing_optional_tokens")
+
+            stage.add_tokens(model, bucket)
+            detail_kwargs = dict(
+                row_has_tokens=row_has_tokens,
+                row_has_missing_component=row_has_missing_component,
+                has_reasoning_col=has_reasoning_col,
+                has_cache_read_col=has_cache_read_col,
+                has_cache_write_col=has_cache_write_col,
+                acc=stage,
+                parsed_calls=parsed_calls,
+                calls_parsed=True,
+                parsed_reasoning=reasoning_tokens,
+                reasoning_parsed=True,
+                parsed_cache_read=cache_read,
+                cache_read_parsed=True,
+                parsed_cache_write=cache_write,
+                cache_write_parsed=True,
+                parsed_est_cost=parsed_est_cost,
+                parsed_act_cost=parsed_act_cost,
+                costs_parsed=True,
+            )
+            add_detail(stage.details, row, total_int, **detail_kwargs)
+            add_task_group(
+                stage.task_details,
+                "unknown" if row["task"] is None else (row["task"] or "ordinary"),
+                row,
+                total_int,
+                **detail_kwargs,
+            )
+
+            # Unified canonical provider key for BOTH providerUsage and details.providers.
+            provider = stage.resolve_provider_key(row["billing_provider"])
+            add_detail(
+                stage.provider_details.setdefault(provider, new_detail_bucket()),
+                row,
+                total_int,
+                **detail_kwargs,
+            )
+            if row_has_tokens:
+                stage.provider_has_tokens.add(provider)
+                stage.provider_tokens[provider] = stage.provider_tokens.get(provider, 0) + total_int
+            else:
+                stage.provider_tokens.setdefault(provider, 0)
+            if row_has_missing_component:
+                stage.provider_missing_tokens.add(provider)
+            mode = str(row["billing_mode"] or "")
+            if mode == "subscription_included" and row_has_tokens:
+                stage.provider_sub_tokens[provider] = stage.provider_sub_tokens.get(provider, 0) + total_int
+
+            # Resolve row timestamps.
+            if legacy_sessions:
+                raw_first = row["first_seen"]
+                first_seen = clean_epoch(raw_first, anchor_now)
+                if raw_first is not None and first_seen is None:
+                    stage.truncated = True
+                    stage.add_warning("invalid_timestamp")
+                last_seen = None
+                for raw_ts in (row["_last_act"], row["_ended_at"]):
+                    if raw_ts is None:
+                        continue
+                    parsed_ts = clean_epoch(raw_ts, anchor_now)
+                    if parsed_ts is None:
+                        stage.truncated = True
+                        stage.add_warning("invalid_timestamp")
+                    elif last_seen is None:
+                        last_seen = parsed_ts
+                if last_seen is None:
+                    last_seen = first_seen
+            else:
+                raw_first = row["first_seen"]
+                raw_last = row["last_seen"]
+                first_seen = clean_epoch(raw_first, anchor_now)
+                last_seen = clean_epoch(raw_last, anchor_now)
+                if (raw_first is not None and first_seen is None) or (
+                    raw_last is not None and last_seen is None
+                ):
+                    stage.truncated = True
+                    stage.add_warning("invalid_timestamp")
+
+            span_start: float | None = None
+            span_end: float | None = None
+            row_first_day: dt.date | None = None
+            row_last_day: dt.date | None = None
+            if first_seen is not None and last_seen is not None:
+                span_start = first_seen
+                span_end = last_seen if last_seen >= first_seen else first_seen
+                row_first_day = dt.date.fromtimestamp(span_start)
+                row_last_day = dt.date.fromtimestamp(span_end)
+            elif first_seen is not None:
+                span_start = span_end = first_seen
+                row_first_day = row_last_day = dt.date.fromtimestamp(first_seen)
+            elif last_seen is not None:
+                span_start = span_end = last_seen
+                row_first_day = row_last_day = dt.date.fromtimestamp(last_seen)
+
+            session = str(row["session_id"] or "")
+
+            if not row_has_tokens:
+                # Cost-only / missing-token row (including reasoning-only with NULL core/cache):
+                # track per-day missing token coverage without fabricating zero tokens or
+                # inflating activeDays (#6.11, R3 #3).
+                if row_first_day is not None and row_last_day is not None:
+                    for d in _recent_days_in_span(row_first_day, row_last_day, recent_start, anchor_today):
+                        stage.days_with_missing_tokens.add(d)
+                elif can_use_message_weights and session:
+                    _need_session_weights(session)
+                    pending_undated_missing_sessions.add(session)
+                continue
+
+            if row_first_day is not None and row_last_day is not None:
+                if row_first_day == row_last_day:
+                    # Single-day row: 100% on that day — skip message_day_weights() (#6.14).
+                    if total_int > 0:
+                        stage.add_active_interval(row_first_day, row_first_day)
+                    if recent_start <= row_first_day <= anchor_today:
+                        stage.days_with_observed_tokens.add(row_first_day)
+                        if row_has_missing_component:
+                            stage.days_with_missing_tokens.add(row_first_day)
+                        if total_int > 0:
+                            exact = total_int * SHARE_SCALE
+                            stage.add_day(row_first_day, exact, floor_scaled_tokens=exact)
+                            if row_first_day == anchor_today:
+                                stage.add_today_model(model, exact, floor_scaled_tokens=exact)
+                elif row_last_day < recent_start or row_first_day > anchor_today:
+                    # Multi-day row completely outside recent 7-day window: cannot affect
+                    # today or recentDays; record only observed boundary days when total > 0 (#6.11, #6.14).
+                    if total_int > 0:
+                        stage.add_active_interval(row_first_day, row_first_day)
+                        stage.add_active_interval(row_last_day, row_last_day)
+                elif can_use_message_weights and session:
+                    # Multi-day row overlapping [recent_start, anchor_today]: defer to message_day_weights().
+                    assert span_start is not None and span_end is not None
+                    _need_session_weights(session)
+                    buffered_multiday.append(
+                        (
+                            session,
+                            model,
+                            total_int,
+                            row_has_missing_component,
+                            span_start,
+                            span_end,
+                            row_first_day,
+                            row_last_day,
+                        )
+                    )
+                else:
+                    assert span_start is not None and span_end is not None
+                    _apply_span_fallback(
+                        stage,
+                        model,
+                        total_int,
+                        row_has_missing_component,
+                        span_start,
+                        span_end,
+                        row_first_day,
+                        row_last_day,
+                        recent_start,
+                        anchor_today,
+                        recent_bounds_info,
+                    )
+            elif can_use_message_weights and session:
+                # Undated row: aggregate in-flight by (session, model) and resolve after message_day_weights().
+                _need_session_weights(session)
+                pending_undated_observed_sessions.add(session)
+                if row_has_missing_component:
+                    pending_undated_missing_sessions.add(session)
+                if total_int > 0:
+                    model_map = pending_undated_tokens.setdefault(session, {})
+                    model_map[model] = model_map.get(model, 0) + total_int
+            else:
+                # Undated usage row with no message-day evidence: retain in
+                # historical totals only and mark daily coverage incomplete.
+                stage.truncated = True
+                stage.add_warning("invalid_timestamp")
+    except sqlite3.Error as error:
+        _record_sqlite_error(acc, error, error_context)
+        return False
+
+    if usage_capped or sessions_capped:
+        stage.truncated = True
+        stage.add_warning("usage_rows_capped")
+    stage.has_usage_section = True
+    stage.usage_rows += seen
+    stage.days_scanned += 1
+    if has_token_cols and seen == 0:
+        # Genuine observed empty usage table with token schema columns.
+        stage.has_observed_tokens = True
+        if stage.details["tokens"] is None:
+            stage.details["tokens"] = 0
+
+    # Resolve deferred multi-day overlapping rows and undated rows via message_day_weights().
+    weights_by_session = (
+        message_day_weights(conn, list(sessions_needing_weights), stage, now_epoch=anchor_now)
+        if (can_use_message_weights and sessions_needing_weights)
+        else {}
+    )
+
+    session_weight_index: dict[
+        str, tuple[list[dt.date], list[int], list[tuple[dt.date, int]]]
+    ] = {}
+    for sid, day_map in weights_by_session.items():
+        items = sorted((d, c) for d, c in day_map.items() if c > 0)
+        if not items:
+            continue
+        s_days = [d for d, _ in items]
+        prefix = [0]
+        for _, c in items:
+            prefix.append(prefix[-1] + c)
+        recent_items = [(d, c) for d, c in items if recent_start <= d <= anchor_today]
+        session_weight_index[sid] = (s_days, prefix, recent_items)
+
+    session_active_spans: dict[str, list[tuple[int, int]]] = {}
+
+    for (
+        session,
+        model,
+        total_int,
+        row_has_missing_component,
+        span_start,
+        span_end,
+        row_first_day,
+        row_last_day,
+    ) in buffered_multiday:
+        idx = session_weight_index.get(session)
+        if idx is not None:
+            s_days, prefix, recent_items = idx
+            lo = bisect.bisect_left(s_days, row_first_day)
+            hi = bisect.bisect_right(s_days, row_last_day)
+            weight_total = prefix[hi] - prefix[lo]
+            # For multi-day rows (row_first_day < row_last_day), require
+            # assistant-message evidence on BOTH boundary days; otherwise
+            # fall back to span attribution so Day 2 (last_seen) is never
+            # zeroed out when messages only exist on Day 1.
+            boundary_covered = (
+                lo < hi
+                and s_days[lo] == row_first_day
+                and s_days[hi - 1] == row_last_day
+            )
+            if weight_total > 0 and boundary_covered:
+                if total_int > 0:
+                    session_active_spans.setdefault(session, []).append((lo, hi))
+                single_day = (hi - lo == 1)
+                for d, count in recent_items:
+                    if row_first_day <= d <= row_last_day:
+                        stage.days_with_observed_tokens.add(d)
+                        if row_has_missing_component:
+                            stage.days_with_missing_tokens.add(d)
+                        if total_int > 0:
+                            if single_day:
+                                scaled_share = total_int * SHARE_SCALE
+                                floor_share = scaled_share
+                            else:
+                                num = total_int * count * SHARE_SCALE
+                                scaled_share = (num + weight_total // 2) // weight_total
+                                floor_share = num // weight_total
+                            stage.add_day(
+                                d,
+                                scaled_share,
+                                keep_daily_total=True,
+                                floor_scaled_tokens=floor_share,
+                            )
+                            if d == anchor_today:
+                                stage.add_today_model(model, scaled_share, floor_scaled_tokens=floor_share)
+                continue
+        _apply_span_fallback(
+            stage,
+            model,
+            total_int,
+            row_has_missing_component,
+            span_start,
+            span_end,
+            row_first_day,
+            row_last_day,
+            recent_start,
+            anchor_today,
+            recent_bounds_info,
+        )
+
+    # Post-loop deterministic O(G) apportionment for aggregated undated rows (R3 #2, R4 #2).
+    for session in sorted(pending_undated_observed_sessions):
+        idx = session_weight_index.get(session)
+        if idx is None:
+            stage.truncated = True
+            stage.add_warning("invalid_timestamp")
+            continue
+        s_days, prefix, recent_items = idx
+        weight_total = prefix[-1]
+        single_day = (len(s_days) == 1)
+        for d, _ in recent_items:
+            stage.days_with_observed_tokens.add(d)
+        model_totals = pending_undated_tokens.get(session)
+        if model_totals:
+            session_active_spans.setdefault(session, []).append((0, len(s_days)))
+            for model_name, summed_total in sorted(model_totals.items()):
+                if summed_total <= 0:
+                    continue
+                for d, count in recent_items:
+                    if single_day:
+                        scaled_share = summed_total * SHARE_SCALE
+                        floor_share = scaled_share
+                    else:
+                        num = summed_total * count * SHARE_SCALE
+                        scaled_share = (num + weight_total // 2) // weight_total
+                        floor_share = num // weight_total
+                    stage.add_day(
+                        d,
+                        scaled_share,
+                        keep_daily_total=True,
+                        floor_scaled_tokens=floor_share,
+                    )
+                    if d == anchor_today:
+                        stage.add_today_model(model_name, scaled_share, floor_scaled_tokens=floor_share)
+
+    for session in pending_undated_missing_sessions:
+        idx = session_weight_index.get(session)
+        if idx is None:
+            continue
+        _, _, recent_items = idx
+        for d, _ in recent_items:
+            stage.days_with_missing_tokens.add(d)
+
+    # Emit deduplicated active dates per session in O(G) total time via batched compaction (R7 #1).
+    for session, spans in session_active_spans.items():
+        s_days = session_weight_index[session][0]
+        for lo, hi in _merge_index_ranges(spans):
+            for i in range(lo, hi):
+                stage.add_active_interval(s_days[i], s_days[i])
+
+    return True
+
+
 def scan_store(
     conn: sqlite3.Connection,
     acc: Accumulator,
@@ -1743,7 +2370,8 @@ def scan_store(
     """Scan one SQLite store inside a single read-only transaction snapshot.
 
     Stages all per-store mutations into an isolated Accumulator before merging
-    into `acc`, queries `session_model_usage` BEFORE expensive `messages` prompt
+    into `acc`, queries `session_model_usage` (or legacy `sessions` token columns
+    when `session_model_usage` does not exist) BEFORE expensive `messages` prompt
     counts so large message tables cannot starve token/cost collection under the
     shared 5M VM-op budget, and returns True only if at least one recognized
     Hermes section completed cleanly.
@@ -1755,7 +2383,6 @@ def scan_store(
     tomorrow_start = day_start_epoch(anchor_today + dt.timedelta(days=1))
     recent_start = anchor_today - dt.timedelta(days=WEEK_DAYS - 1)
     recent_bounds_info = _precompute_recent_bounds(recent_start, anchor_today)
-    horizon_start = day_start_epoch(anchor_today - dt.timedelta(days=DAY_MAP_HORIZON_DAYS))
 
     stage = Accumulator()
     recognized_any = False
@@ -1789,6 +2416,9 @@ def scan_store(
             session_columns & {"id", "started_at", "ended_at", "last_activity_at"}
         )
         messages_recognized = has_messages and {"role", "timestamp"}.issubset(message_columns)
+        can_use_message_weights = has_messages and {"session_id", "role", "timestamp"}.issubset(
+            message_columns
+        )
         usage_recognized = has_usage and bool(
             usage_columns
             & {
@@ -1797,368 +2427,53 @@ def scan_store(
                 "output_tokens",
                 "cache_read_tokens",
                 "cache_write_tokens",
+                "reasoning_tokens",
                 "estimated_cost_usd",
                 "actual_cost_usd",
                 "api_call_count",
             }
         )
+        legacy_sessions_usage = (
+            (not has_usage)
+            and has_sessions
+            and bool(session_columns & LEGACY_SESSION_TOKEN_COLS)
+        )
 
-        # 1. Scan `session_model_usage` FIRST so huge `messages` tables cannot starve
-        # token/cost collection under the shared 5M VM-op budget. If this primary usage
-        # query or its cursor iteration fails, abort this store cleanly without merging
-        # partial sessions/prompts into shared multi-store totals.
+        # 1. Scan `session_model_usage` (or legacy `sessions` token columns ONLY when
+        # `session_model_usage` does not exist) FIRST so huge `messages` tables cannot
+        # starve token/cost collection under the shared 5M VM-op budget.
         if usage_recognized:
-            fields = (
-                "session_id",
-                "model",
-                "billing_provider",
-                "billing_mode",
-                "input_tokens",
-                "output_tokens",
-                "cache_read_tokens",
-                "cache_write_tokens",
-                "reasoning_tokens",
-                "estimated_cost_usd",
-                "actual_cost_usd",
-                "cost_status",
-                "first_seen",
-                "last_seen",
-                "api_call_count",
-                "task",
-            )
-            selection = ", ".join(k if k in usage_columns else "NULL AS " + k for k in fields)
-            order_col = "last_seen" if "last_seen" in usage_columns else "rowid"
-            rows: list[sqlite3.Row] = []
-            seen = 0
-            usage_capped = False
-            try:
-                cursor = conn.execute(
-                    f"SELECT {selection} FROM session_model_usage"
-                    f" ORDER BY {order_col} DESC LIMIT {MAX_USAGE_ROWS + 1}"
-                )
-                for row in cursor:
-                    seen += 1
-                    if seen > MAX_USAGE_ROWS:
-                        usage_capped = True
-                        break
-                    rows.append(row)
-            except sqlite3.Error as error:
-                _record_sqlite_error(acc, error, "session_model_usage")
+            if not _scan_usage_source(
+                conn,
+                acc,
+                stage,
+                table="session_model_usage",
+                source_cols=usage_columns,
+                legacy_sessions=False,
+                can_use_message_weights=can_use_message_weights,
+                anchor_today=anchor_today,
+                anchor_now=anchor_now,
+                recent_start=recent_start,
+                recent_bounds_info=recent_bounds_info,
+            ):
                 return False
-
-            if usage_capped:
-                stage.truncated = True
-                stage.add_warning("usage_rows_capped")
-            stage.has_usage_section = True
             recognized_any = True
-            stage.usage_rows += len(rows)
-            stage.days_scanned += 1
-
-            has_token_cols = bool(
-                usage_columns
-                & {"input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"}
-            )
-            has_reasoning_col = "reasoning_tokens" in usage_columns
-            has_cache_read_col = "cache_read_tokens" in usage_columns
-            if has_token_cols and len(rows) == 0:
-                # Genuine observed empty usage table with token schema columns.
-                stage.has_observed_tokens = True
-                if stage.details["tokens"] is None:
-                    stage.details["tokens"] = 0
-
-            # Include both recent rows AND undated rows (missing first_seen & last_seen)
-            # in the bounded message-day lookup so undated rows can still use valid
-            # message-day evidence from `messages` (R2 #15).
-            recent_sessions_unique = list(
-                dict.fromkeys(
-                    str(row["session_id"])
-                    for row in rows
-                    if row["session_id"] is not None
-                    and str(row["session_id"]) != ""
-                    and (
-                        (clean_epoch(row["last_seen"], anchor_now) or 0.0) >= horizon_start
-                        or (
-                            clean_epoch(row["first_seen"], anchor_now) is None
-                            and clean_epoch(row["last_seen"], anchor_now) is None
-                        )
-                    )
-                )
-            )
-            if len(recent_sessions_unique) > MAX_SESSION_IDS:
-                stage.truncated = True
-                stage.add_warning("usage_rows_capped")
-                recent_sessions_unique = recent_sessions_unique[:MAX_SESSION_IDS]
-            weights_by_session = message_day_weights(
-                conn, recent_sessions_unique, stage, now_epoch=anchor_now
-            )
-
-            # Build per-session cached index ONCE so per-row attribution is O(log G)
-            # for dated rows and O(1) aggregated for undated rows (R3 #2).
-            session_weight_index: dict[
-                str, tuple[list[dt.date], list[int], list[tuple[dt.date, int]]]
-            ] = {}
-            for sid, day_map in weights_by_session.items():
-                items = sorted((d, c) for d, c in day_map.items() if c > 0)
-                if not items:
-                    continue
-                s_days = [d for d, _ in items]
-                prefix = [0]
-                for _, c in items:
-                    prefix.append(prefix[-1] + c)
-                recent_items = [(d, c) for d, c in items if recent_start <= d <= anchor_today]
-                session_weight_index[sid] = (s_days, prefix, recent_items)
-
-            session_active_spans: dict[str, list[tuple[int, int]]] = {}
-            undated_tokens_by_session: dict[str, dict[str, int]] = {}
-            undated_observed_sessions: set[str] = set()
-            undated_missing_sessions: set[str] = set()
-
-            for row in rows:
-                model = clean_model_name(row["model"])
-                input_tokens = optional_token(row, "input_tokens", usage_columns, stage)
-                output_tokens = optional_token(row, "output_tokens", usage_columns, stage)
-                cache_read = optional_token(row, "cache_read_tokens", usage_columns, stage)
-                cache_write = optional_token(row, "cache_write_tokens", usage_columns, stage)
-                reasoning_tokens = (
-                    optional_token(row, "reasoning_tokens", usage_columns, stage)
-                    if has_reasoning_col
-                    else None
-                )
-                raw_calls = row["api_call_count"]
-                parsed_calls = None if raw_calls is None else clamp_token(raw_calls, stage)
-                parsed_est_cost = finite_cost(row["estimated_cost_usd"], stage)
-                parsed_act_cost = finite_cost(row["actual_cost_usd"], stage)
-
-                bucket: dict[str, int | None] = {
-                    "inputTokens": input_tokens,
-                    "outputTokens": output_tokens,
-                    "cacheReadInputTokens": cache_read,
-                    "cacheCreationInputTokens": cache_write,
-                }
-                row_has_tokens = any(v is not None for v in bucket.values())
-                row_has_missing_component = any(v is None for v in bucket.values())
-                total_int = sum(v for v in bucket.values() if v is not None)
-                if row_has_tokens:
-                    stage.has_observed_tokens = True
-
-                raw_in_missing = ("input_tokens" not in usage_columns) or (row["input_tokens"] is None)
-                raw_out_missing = ("output_tokens" not in usage_columns) or (row["output_tokens"] is None)
-                raw_cr_missing = ("cache_read_tokens" not in usage_columns) or (row["cache_read_tokens"] is None)
-                raw_cw_missing = ("cache_write_tokens" not in usage_columns) or (row["cache_write_tokens"] is None)
-                raw_reas_missing = (not has_reasoning_col) or (row["reasoning_tokens"] is None)
-                if raw_in_missing or raw_out_missing:
-                    stage.truncated = True
-                    stage.add_warning("missing_core_tokens")
-                if raw_cr_missing or raw_cw_missing or raw_reas_missing:
-                    stage.add_warning("missing_optional_tokens")
-
-                stage.add_tokens(model, bucket)
-                detail_kwargs = dict(
-                    row_has_tokens=row_has_tokens,
-                    row_has_missing_component=row_has_missing_component,
-                    has_reasoning_col=has_reasoning_col,
-                    has_cache_read_col=has_cache_read_col,
-                    acc=stage,
-                    parsed_calls=parsed_calls,
-                    calls_parsed=True,
-                    parsed_reasoning=reasoning_tokens,
-                    reasoning_parsed=True,
-                    parsed_cache_read=cache_read,
-                    cache_read_parsed=True,
-                    parsed_est_cost=parsed_est_cost,
-                    parsed_act_cost=parsed_act_cost,
-                    costs_parsed=True,
-                )
-                add_detail(stage.details, row, total_int, **detail_kwargs)
-                add_task_group(
-                    stage.task_details,
-                    "unknown" if row["task"] is None else (row["task"] or "ordinary"),
-                    row,
-                    total_int,
-                    **detail_kwargs,
-                )
-
-                # Unified canonical provider key for BOTH providerUsage and details.providers.
-                provider = stage.resolve_provider_key(row["billing_provider"])
-                add_detail(
-                    stage.provider_details.setdefault(provider, new_detail_bucket()),
-                    row,
-                    total_int,
-                    **detail_kwargs,
-                )
-                if row_has_tokens:
-                    stage.provider_has_tokens.add(provider)
-                    stage.provider_tokens[provider] = stage.provider_tokens.get(provider, 0) + total_int
-                else:
-                    stage.provider_tokens.setdefault(provider, 0)
-                if row_has_missing_component:
-                    stage.provider_missing_tokens.add(provider)
-                mode = str(row["billing_mode"] or "")
-                if mode == "subscription_included" and row_has_tokens:
-                    stage.provider_sub_tokens[provider] = stage.provider_sub_tokens.get(provider, 0) + total_int
-
-                # Daily attribution: intersect session message-day weights with this
-                # row's observed lifetime span; fall back to bounded span overlap;
-                # aggregate undated rows per session before apportionment (R3 #2).
-                raw_first = row["first_seen"]
-                raw_last = row["last_seen"]
-                first_seen = clean_epoch(raw_first, anchor_now)
-                last_seen = clean_epoch(raw_last, anchor_now)
-                if (raw_first is not None and first_seen is None) or (
-                    raw_last is not None and last_seen is None
-                ):
-                    stage.truncated = True
-                    stage.add_warning("invalid_timestamp")
-                span_start: float | None = None
-                span_end: float | None = None
-                row_first_day: dt.date | None = None
-                row_last_day: dt.date | None = None
-                if first_seen is not None and last_seen is not None:
-                    span_start = first_seen
-                    span_end = last_seen if last_seen >= first_seen else first_seen
-                    row_first_day = dt.date.fromtimestamp(span_start)
-                    row_last_day = dt.date.fromtimestamp(span_end)
-                elif first_seen is not None:
-                    span_start = span_end = first_seen
-                    row_first_day = row_last_day = dt.date.fromtimestamp(first_seen)
-                elif last_seen is not None:
-                    span_start = span_end = last_seen
-                    row_first_day = row_last_day = dt.date.fromtimestamp(last_seen)
-
-                session = str(row["session_id"] or "")
-                idx = session_weight_index.get(session)
-
-                if not row_has_tokens:
-                    # Cost-only / missing-token row: track per-day missing token coverage
-                    # without fabricating zero tokens for those days (R3 #3).
-                    if row_first_day is not None and row_last_day is not None:
-                        stage.add_active_interval(row_first_day, row_last_day)
-                        for d in _recent_days_in_span(row_first_day, row_last_day, recent_start, anchor_today):
-                            stage.days_with_missing_tokens.add(d)
-                    elif idx is not None:
-                        undated_missing_sessions.add(session)
-                    continue
-
-                if row_first_day is not None and row_last_day is not None:
-                    if idx is not None:
-                        s_days, prefix, recent_items = idx
-                        lo = bisect.bisect_left(s_days, row_first_day)
-                        hi = bisect.bisect_right(s_days, row_last_day)
-                        weight_total = prefix[hi] - prefix[lo]
-                        # For multi-day rows (row_first_day < row_last_day), require
-                        # assistant-message evidence on BOTH boundary days; otherwise
-                        # fall back to span attribution so Day 2 (last_seen) is never
-                        # zeroed out when messages only exist on Day 1.
-                        boundary_covered = (
-                            row_first_day == row_last_day
-                            or (
-                                lo < hi
-                                and s_days[lo] == row_first_day
-                                and s_days[hi - 1] == row_last_day
-                            )
-                        )
-                        if weight_total > 0 and boundary_covered:
-                            if total_int > 0:
-                                session_active_spans.setdefault(session, []).append((lo, hi))
-                            single_day = (hi - lo == 1)
-                            for d, count in recent_items:
-                                if row_first_day <= d <= row_last_day:
-                                    stage.days_with_observed_tokens.add(d)
-                                    if row_has_missing_component:
-                                        stage.days_with_missing_tokens.add(d)
-                                    if total_int > 0:
-                                        if single_day:
-                                            scaled_share = total_int * SHARE_SCALE
-                                            floor_share = scaled_share
-                                        else:
-                                            num = total_int * count * SHARE_SCALE
-                                            scaled_share = (num + weight_total // 2) // weight_total
-                                            floor_share = num // weight_total
-                                        stage.add_day(
-                                            d,
-                                            scaled_share,
-                                            keep_daily_total=True,
-                                            floor_scaled_tokens=floor_share,
-                                        )
-                                        if d == anchor_today:
-                                            stage.add_today_model(model, scaled_share, floor_scaled_tokens=floor_share)
-                            continue
-                    # Fallback to bounded span overlap (O(1) over recent 7-day window).
-                    assert span_start is not None and span_end is not None
-                    stage.add_active_interval(row_first_day, row_last_day)
-                    for day, scaled_share, floor_share in _attribute_row_span_recent(
-                        span_start,
-                        span_end,
-                        row_first_day,
-                        row_last_day,
-                        total_int,
-                        recent_start,
-                        anchor_today,
-                        recent_bounds_info=recent_bounds_info,
-                    ):
-                        stage.days_with_observed_tokens.add(day)
-                        if row_has_missing_component:
-                            stage.days_with_missing_tokens.add(day)
-                        if scaled_share > 0 or floor_share > 0:
-                            stage.add_day(day, scaled_share, floor_scaled_tokens=floor_share)
-                            if day == anchor_today:
-                                stage.add_today_model(model, scaled_share, floor_scaled_tokens=floor_share)
-                elif idx is not None:
-                    # Undated row with valid session message weights: aggregate by
-                    # (session, model) and apportion ONCE after the row loop (R3 #2).
-                    undated_observed_sessions.add(session)
-                    if row_has_missing_component:
-                        undated_missing_sessions.add(session)
-                    if total_int > 0:
-                        model_map = undated_tokens_by_session.setdefault(session, {})
-                        model_map[model] = model_map.get(model, 0) + total_int
-                else:
-                    # Undated usage row with no message-day evidence: retain in
-                    # historical totals only and mark daily coverage incomplete.
-                    stage.truncated = True
-                    stage.add_warning("invalid_timestamp")
-
-            # Post-loop deterministic O(G) apportionment for aggregated undated rows (R3 #2, R4 #2).
-            for session in sorted(undated_observed_sessions):
-                s_days, prefix, recent_items = session_weight_index[session]
-                weight_total = prefix[-1]
-                single_day = (len(s_days) == 1)
-                for d, _ in recent_items:
-                    stage.days_with_observed_tokens.add(d)
-                model_totals = undated_tokens_by_session.get(session)
-                if model_totals:
-                    session_active_spans.setdefault(session, []).append((0, len(s_days)))
-                    for model_name, summed_total in sorted(model_totals.items()):
-                        if summed_total <= 0:
-                            continue
-                        for d, count in recent_items:
-                            if single_day:
-                                scaled_share = summed_total * SHARE_SCALE
-                                floor_share = scaled_share
-                            else:
-                                num = summed_total * count * SHARE_SCALE
-                                scaled_share = (num + weight_total // 2) // weight_total
-                                floor_share = num // weight_total
-                            stage.add_day(
-                                d,
-                                scaled_share,
-                                keep_daily_total=True,
-                                floor_scaled_tokens=floor_share,
-                            )
-                            if d == anchor_today:
-                                stage.add_today_model(model_name, scaled_share, floor_scaled_tokens=floor_share)
-
-            for session in undated_missing_sessions:
-                _, _, recent_items = session_weight_index[session]
-                for d, _ in recent_items:
-                    stage.days_with_missing_tokens.add(d)
-
-            # Emit deduplicated active dates per session in O(G) total time via batched compaction (R7 #1).
-            for session, spans in session_active_spans.items():
-                s_days = session_weight_index[session][0]
-                for lo, hi in _merge_index_ranges(spans):
-                    for i in range(lo, hi):
-                        stage.add_active_interval(s_days[i], s_days[i])
+        elif legacy_sessions_usage:
+            if not _scan_usage_source(
+                conn,
+                acc,
+                stage,
+                table="sessions",
+                source_cols=session_columns,
+                legacy_sessions=True,
+                can_use_message_weights=can_use_message_weights,
+                anchor_today=anchor_today,
+                anchor_now=anchor_now,
+                recent_start=recent_start,
+                recent_bounds_info=recent_bounds_info,
+            ):
+                return False
+            recognized_any = True
 
         # 2. Scan `sessions` (total sessions + newest 730 active days).
         times = [k for k in ("last_activity_at", "ended_at", "started_at") if k in session_columns]
@@ -2210,28 +2525,14 @@ def scan_store(
                 _record_sqlite_error(stage, error, "sessions")
 
         # 3. Count today's active sessions and prompts across BOTH sessions metadata and in-day
-        # messages (R6 #1-R14 #3). In-window rows come from _window_rows(); sessions and prompts
-        # share one scan per table, and the all-time prompt count is free to use the role index.
-        sess_is_text = (
-            sessions_recognized
-            and len(times) == 1
-            and _is_text_affinity_column(conn, "sessions", times[0])
-        )
+        # messages (R6 #1-R14 #3, #6.14). In-window rows come from _window_rows_multi() / _window_rows();
+        # sessions and prompts share one scan per table, and the all-time prompt count is free to use
+        # the role index.
         msg_is_text = messages_recognized and _is_text_affinity_column(conn, "messages", "timestamp")
-        sess_ts_index = (
-            _select_window_indexes(conn, "sessions", times[0])[0]
-            if sessions_recognized and len(times) == 1 and not sess_is_text
-            else None
-        )
         msg_ts_index, msg_prompt_index = (
             _select_window_indexes(conn, "messages", "timestamp", include_role_composite=True)
             if messages_recognized and not msg_is_text
             else (None, None)
-        )
-        sess_text_index = (
-            _select_text_index(conn, "sessions", times[0])
-            if sessions_recognized and len(times) == 1 and sess_is_text
-            else None
         )
         msg_text_index = (
             _select_text_index(conn, "messages", "timestamp")
@@ -2251,13 +2552,14 @@ def scan_store(
         store_today_prompts: int | None = None
         if can_session_today and can_message_today:
             try:
-                sess_from, sess_params = _window_rows(
-                    "sessions", ", ".join(times), sess_ts_index, sess_text_index,
-                    anchor_now, today_start, tomorrow_start,
-                )
                 msg_from, msg_params = _window_rows(
                     "messages", "timestamp", msg_ts_index, msg_text_index,
                     anchor_now, today_start, tomorrow_start,
+                )
+                sess_max_clauses = max(1, 450 - len(msg_from))
+                sess_from, sess_params = _window_rows_multi(
+                    conn, "sessions", times, anchor_now, today_start, tomorrow_start,
+                    max_clauses=sess_max_clauses,
                 )
                 # UNION ALL keeps every in-window message so SUM(p) counts prompts, while
                 # COUNT(DISTINCT sid) deduplicates session ids across both tables (R12 #1).
@@ -2280,9 +2582,9 @@ def scan_store(
                 _record_sqlite_error(stage, error, "today sessions/messages")
         elif can_session_today:
             try:
-                sess_from, sess_params = _window_rows(
-                    "sessions", ", ".join(times), sess_ts_index, sess_text_index,
-                    anchor_now, today_start, tomorrow_start,
+                sess_from, sess_params = _window_rows_multi(
+                    conn, "sessions", times, anchor_now, today_start, tomorrow_start,
+                    max_clauses=450,
                 )
                 if len(sess_from) == 1:
                     sql = f"SELECT COUNT(*) AS n {sess_from[0]}"
@@ -2414,14 +2716,49 @@ def account_snapshots(now: float) -> list[dict[str, Any]]:
     ]
 
 
-def build_record(now: dt.datetime | None = None) -> dict[str, Any] | None:
+def build_record(
+    now: dt.datetime | None = None,
+    *,
+    limits_only: bool = False,
+) -> dict[str, Any] | None:
     run_now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     run_now_epoch = run_now.timestamp()
     accounting_day = run_now.astimezone().date()
 
+    accounts = account_snapshots(run_now_epoch)
+    if limits_only:
+        return {
+            "schemaVersion": 1,
+            "id": AGENT_ID,
+            "name": AGENT_NAME,
+            "updatedAt": run_now.isoformat(),
+            "accountingDate": day_string(accounting_day),
+            "ready": True,
+            "hasLocalStats": False,
+            "hasPromptStats": False,
+            "tierLabel": HERO_LABEL,
+            "limits": [],
+            "usageStatusText": "",
+            "authHelpText": "",
+            "scope": "device",
+            "accounts": accounts,
+            "details": {
+                "scope": "device",
+                "coverage": "quota snapshots only",
+                "dailyAttribution": "skipped (--limits-only)",
+                "providerKeySpace": "canonical",
+                "truncated": False,
+                "saturated": False,
+                "warnings": [],
+                "stores": {"found": 0, "scanned": 0, "failed": 0},
+                "totals": {},
+                "tasks": {},
+                "providers": {},
+            },
+        }
+
     acc = Accumulator()
     stores = store_paths(acc)
-    accounts = account_snapshots(run_now_epoch)
     if not stores and not accounts and not acc.truncated:
         return None
 
@@ -2635,12 +2972,16 @@ def build_record(now: dt.datetime | None = None) -> dict[str, Any] | None:
     return record
 
 
-def _model_bucket_sort_key(item: tuple[str, dict[str, Any]]) -> tuple[int, str]:
+def _model_bucket_sort_key(item: tuple[str, dict[str, Any]]) -> tuple[int, int, str]:
     name, bucket = item
-    return (
-        -sum(v for v in bucket.values() if isinstance(v, int) and not isinstance(v, bool)),
-        name,
+    primary = sum(
+        v
+        for k in TOKEN_COMPONENT_KEYS
+        if isinstance((v := bucket.get(k)), int) and not isinstance(v, bool)
     )
+    reasoning = bucket.get("reasoningTokens")
+    r_val = reasoning if isinstance(reasoning, int) and not isinstance(reasoning, bool) else 0
+    return (-primary, -r_val, name)
 
 
 def _add_record_warning(record: dict[str, Any], code: str) -> None:
@@ -2678,10 +3019,12 @@ def _fold_model_usage(
     sources = ([models["other"]] if "other" in models and isinstance(models["other"], dict) else []) + [
         b for _, b in overflow if isinstance(b, dict)
     ]
+    has_reasoning_field = any("reasoningTokens" in b for b in sources)
+    fold_keys = MODEL_BUCKET_KEYS if has_reasoning_field else TOKEN_COMPONENT_KEYS
     saturated_keys: set[str] = set()
     for b in sources:
         b_partial = set(b.get("partialComponents") or ())
-        for k in TOKEN_COMPONENT_KEYS:
+        for k in fold_keys:
             if k in saturated_keys:
                 continue
             val = b.get(k)
@@ -2697,7 +3040,7 @@ def _fold_model_usage(
             else:
                 missing.add(k)
 
-    other_entry: dict[str, Any] = dict(merged)
+    other_entry: dict[str, Any] = {k: merged[k] for k in fold_keys}
     partial_keys = sorted(k for k in missing if other_entry.get(k) is not None)
     if partial_keys:
         other_entry["partialComponents"] = partial_keys
@@ -2779,11 +3122,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--write", action="store_true", help="Write the record into the agents usage directory")
     parser.add_argument("--force", action="store_true", help="Accepted for omarchy-agent-usage-* compatibility")
-    parser.add_argument("--limits-only", action="store_true", help="Accepted for omarchy-agent-usage-* compatibility")
+    parser.add_argument("--limits-only", action="store_true", help="Skip SQLite store scanning and emit fresh account quota snapshots only")
     args = parser.parse_args(argv)
 
     # Cross-instance lifecycle lock is owned by the supervisor, not this worker.
-    record = build_record()
+    record = build_record(limits_only=args.limits_only)
     if record is None:
         print(
             "hermes-usage: no Hermes Agent session store found "
