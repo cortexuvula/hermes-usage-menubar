@@ -195,6 +195,8 @@ struct ModelUsage: Codable {
     let outputTokens: Int?
     let cacheReadInputTokens: Int?
     let cacheCreationInputTokens: Int?
+    /// Additive per-model reasoning tokens from collector (#6.6 / #5.8).
+    let reasoningTokens: Int?
     /// Keys of components that had at least one NULL row alongside observed
     /// rows when aggregated across rows/stores (R2 #8).
     let partialComponents: [String]?
@@ -203,11 +205,13 @@ struct ModelUsage: Codable {
          outputTokens: Int?,
          cacheReadInputTokens: Int?,
          cacheCreationInputTokens: Int?,
+         reasoningTokens: Int? = nil,
          partialComponents: [String]? = nil) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.cacheReadInputTokens = cacheReadInputTokens
         self.cacheCreationInputTokens = cacheCreationInputTokens
+        self.reasoningTokens = reasoningTokens
         self.partialComponents = partialComponents
     }
 }
@@ -310,6 +314,7 @@ struct ProviderDetail: Codable {
     let partialTokens: Bool?
     let reasoning: Int?
     let cacheRead: Int?
+    let cacheWrite: Int?
     let estimatedUsd: Double?
     let actualUsd: Double?
     let latestStatusRows: [String: Int]?
@@ -324,6 +329,8 @@ struct Totals: Codable {
     let partialTokens: Bool?
     let reasoning: Int?
     let cacheRead: Int?
+    /// Additive aggregate cache-write token count from collector (#6.6 / #5.8).
+    let cacheWrite: Int?
     let estimatedUsd: Double?
     let actualUsd: Double?
     /// B3: Row-status breakdown for accounting evidence.
@@ -335,43 +342,43 @@ struct Totals: Codable {
 
 /// A8: compact token figure for space-constrained surfaces (menu bar,
 /// chips, table rows). MEASURED contract — probes recorded on audit card
-/// t_d11f2784, pinned by the A8 contract tests in Tests/I2ContractTests.swift.
+/// t_d11f2784, extended with the B (billion) band in Tier 3 (#5.16), pinned
+/// by the A8 contract tests in Tests/I2ContractTests.swift.
 ///
-/// - Bands, selected on the raw value: ≥1e6 → "%.1fM", ≥1e4 → "%.0fk",
-///   ≥1e3 → "%.1fk", else "%.0f".
+/// - Bands, selected on the raw value: ≥1e9 → "%.1fB", ≥1e6 → "%.1fM",
+///   ≥1e4 → "%.0fk", ≥1e3 → "%.1fk", else "%.0f".
 /// - Tie rule: ties-to-even (printf semantics), observable because scaled
 ///   counts land exactly on display midpoints when n = 250×odd in the k
-///   bands or 250,000×odd in the M band: 1,250 → "1.2k", 2,250 → "2.2k",
-///   1,250,000 → "1.2M", 2,250,000 → "2.2M" (half-away-from-zero would
-///   give .3 in each case).
+///   bands, 250,000×odd in the M band, or 250,000,000×odd in the B band:
+///   1,250 → "1.2k", 2,250 → "2.2k", 1,250,000 → "1.2M", 2,250,000 → "2.2M",
+///   1,250,000,000 → "1.2B", 2,250,000,000 → "2.2B".
 /// - Error bound: nominal half-step rounding — ±50 in 1k–9,999, ±500 in
-///   10k–999,999, ±50,000 in the M band — with possible additional
-///   floating-point error at extreme counts. Verified at every tested
-///   point up to 2^53 (the collector's cap); at ~1e16 the Int→Double
-///   conversion alone can push the error one unit past the nominal
-///   half-step. The bound is intended-and-verified-at-tested-points,
-///   not exhaustively proven.
-/// - Known seam, intentionally unchanged (presentation refinement deferred
-///   to the owner): 999,999 → "1000k" while 1,000,000 → "1.0M"; likewise
-///   9,999 → "10.0k" vs 10,000 → "10k", and 99,999 → "100k".
+///   10k–999,999, ±50,000 in 1M–999,999,999, ±50,000,000 in the B band —
+///   with possible additional floating-point error at extreme counts.
+/// - Known seams: 9,999 → "10.0k" vs 10,000 → "10k"; 999,999 → "1000k" vs
+///   1,000,000 → "1.0M"; 999,999,999 → "1000.0M" vs 1,000,000,000 → "1.0B".
 ///
 /// Every surface that renders this compact figure must offer the exact
 /// count on the same surface group — hover help, accessibility label, or
-/// the copied receipt — via `exactTokens`/`tokenCountString`. The coarse
-/// 10k–999,999 band is ±500 (up to 5% at 10,000), which is why.
+/// the copied receipt — via `exactTokens`/`tokenCountString`.
 func compactTokens(_ n: Double) -> String {
+    if n >= 1_000_000_000 { return String(format: "%.1fB", n / 1_000_000_000) }
     if n >= 1_000_000 { return String(format: "%.1fM", n / 1_000_000) }
     if n >= 10_000 { return String(format: "%.0fk", n / 1_000) }
     if n >= 1_000 { return String(format: "%.1fk", n / 1_000) }
     return String(format: "%.0f", n)
 }
 
-/// Qualified lower-bound compact token formatter (R2 #9): rounds DOWN toward
-/// negative infinity using exact integer arithmetic at the same bands as
+/// Qualified lower-bound compact token formatter (R2 #9 + #5.16): rounds DOWN
+/// toward negative infinity using exact integer arithmetic at the same bands as
 /// compactTokens so "≥ X" is always a true lower bound (e.g. 1,599 → "1.5k",
-/// never "1.6k"). Unqualified compactTokens stays unchanged.
+/// 1,599,999,999 → "1.5B", never rounding up).
 func compactTokensFloor(_ n: Int) -> String {
     if n <= 0 { return "0" }
+    if n >= 1_000_000_000 {
+        let tenths = n / 100_000_000
+        return "\(tenths / 10).\(tenths % 10)B"
+    }
     if n >= 1_000_000 {
         let tenths = n / 100_000
         return "\(tenths / 10).\(tenths % 10)M"
@@ -578,6 +585,167 @@ func recordAccountingDate(_ rec: UsageRecord, fallbackReceivedAt: Date? = nil) -
 func aggregateReasoning(_ rec: UsageRecord) -> Int? {
     guard let r = rec.details?.totals?.reasoning, r > 0 else { return nil }
     return r
+}
+
+// MARK: - Tier 3 (#5.8): Aggregate cache, subscription split, and activity context
+
+/// #5.8: Aggregate cache-read (+ hit %) and cache-write summary from `details.totals`.
+struct AggregateCacheSummary: Equatable {
+    let cacheRead: Int?
+    let cacheWrite: Int?
+    /// Rounded percentage of `totals.tokens` when both `cacheRead > 0` and
+    /// `totals.tokens >= cacheRead`, else nil.
+    let hitPercent: Double?
+    let rowLabel: String
+    let displayValue: String
+    let help: String
+    let accessibilityLabel: String
+}
+
+/// #5.8: Build aggregate cache summary when `totals.cacheRead > 0` or `totals.cacheWrite > 0`.
+func aggregateCacheSummary(_ rec: UsageRecord) -> AggregateCacheSummary? {
+    guard let totals = rec.details?.totals else { return nil }
+    let read = (totals.cacheRead ?? 0) > 0 ? totals.cacheRead : nil
+    let write = (totals.cacheWrite ?? 0) > 0 ? totals.cacheWrite : nil
+    guard read != nil || write != nil else { return nil }
+
+    let isPartialTotals = totals.partialTokens == true
+    var hitPercent: Double? = nil
+    if let r = read, let total = totals.tokens, total > 0, r <= total {
+        let pct = (Double(r) / Double(total) * 1000.0).rounded() / 10.0
+        if pct.isFinite && pct >= 0 && pct <= 100 {
+            hitPercent = pct
+        }
+    }
+
+    let rowLabel: String
+    if read != nil && write != nil {
+        rowLabel = "Cache"
+    } else if read != nil {
+        rowLabel = "Cache read"
+    } else {
+        rowLabel = "Cache write"
+    }
+
+    var displayParts: [String] = []
+    var helpParts: [String] = []
+    var axParts: [String] = []
+
+    if let r = read {
+        if let pct = hitPercent, let total = totals.tokens {
+            displayParts.append("\(compactTokens(Double(r))) (\(formatPercent(pct)))")
+            let totalPhrase = isPartialTotals
+                ? "at least \(tokenCountString(total)) recorded tokens"
+                : "\(tokenCountString(total)) recorded tokens"
+            helpParts.append("\(tokenCountString(r)) cache-read tokens (\(formatPercent(pct)) of \(totalPhrase))")
+            axParts.append("Cache read \(exactTokens(r)), \(formatPercent(pct)) of \(totalPhrase)")
+        } else {
+            displayParts.append(compactTokens(Double(r)))
+            helpParts.append("\(tokenCountString(r)) cache-read tokens")
+            axParts.append("Cache read \(exactTokens(r))")
+        }
+    }
+    if let w = write {
+        if read != nil {
+            displayParts.append("\(compactTokens(Double(w))) write")
+        } else {
+            displayParts.append(compactTokens(Double(w)))
+        }
+        helpParts.append("\(tokenCountString(w)) cache-write tokens")
+        axParts.append("Cache write \(exactTokens(w))")
+    }
+
+    return AggregateCacheSummary(
+        cacheRead: read,
+        cacheWrite: write,
+        hitPercent: hitPercent,
+        rowLabel: rowLabel,
+        displayValue: displayParts.joined(separator: " · "),
+        help: helpParts.joined(separator: "; "),
+        accessibilityLabel: axParts.joined(separator: ", ")
+    )
+}
+
+/// #5.8: Aggregate subscription-included token split across `providerUsage`.
+struct AggregateSubscriptionSummary: Equatable {
+    let subscriptionTokens: Int
+    let nonSubscriptionTokens: Int?
+    let subscriptionPercent: Double?
+    let displayValue: String
+    let help: String
+    let accessibilityLabel: String
+}
+
+/// #5.8: Compute aggregate subscription-included token split when any provider
+/// has `subscriptionTokens > 0`. Overflow-safe.
+func aggregateSubscriptionSplit(_ rec: UsageRecord) -> AggregateSubscriptionSummary? {
+    guard let providers = rec.providerUsage else { return nil }
+    var subTotal = 0
+    for usage in providers.values {
+        guard let sub = usage.subscriptionTokens, sub > 0 else { continue }
+        let (next, overflow) = subTotal.addingReportingOverflow(sub)
+        if overflow { return nil }
+        subTotal = next
+    }
+    guard subTotal > 0 else { return nil }
+
+    let totalTokens = rec.details?.totals?.tokens
+    if let total = totalTokens, total > 0, subTotal <= total {
+        let nonSub = total - subTotal
+        let pct = (Double(subTotal) / Double(total) * 1000.0).rounded() / 10.0
+        let pctStr = formatPercent(pct)
+        return AggregateSubscriptionSummary(
+            subscriptionTokens: subTotal,
+            nonSubscriptionTokens: nonSub,
+            subscriptionPercent: pct,
+            displayValue: "\(compactTokens(Double(subTotal))) (\(pctStr))",
+            help: "\(exactTokens(subTotal)) subscription-included (\(pctStr)); \(exactTokens(nonSub)) non-subscription",
+            accessibilityLabel: "Subscription tokens \(exactTokens(subTotal)), \(pctStr), \(exactTokens(nonSub)) non-subscription"
+        )
+    }
+
+    return AggregateSubscriptionSummary(
+        subscriptionTokens: subTotal,
+        nonSubscriptionTokens: nil,
+        subscriptionPercent: nil,
+        displayValue: compactTokens(Double(subTotal)),
+        help: "\(exactTokens(subTotal)) subscription-included",
+        accessibilityLabel: "Subscription tokens \(exactTokens(subTotal))"
+    )
+}
+
+/// #5.8: Collected-history activity context (`activeDays`, `totalSessions`, `totalPrompts`).
+func historyActivitySummary(_ rec: UsageRecord) -> (text: String, help: String, accessibilityLabel: String)? {
+    var parts: [String] = []
+    if let d = rec.activeDays, d > 0 {
+        parts.append("\(tokenCountString(d)) active \(d == 1 ? "day" : "days")")
+    }
+    if let s = rec.totalSessions, s > 0 {
+        parts.append("\(tokenCountString(s)) \(s == 1 ? "session" : "sessions")")
+    }
+    if let p = rec.totalPrompts, p > 0 {
+        parts.append("\(tokenCountString(p)) \(p == 1 ? "prompt" : "prompts")")
+    }
+    guard !parts.isEmpty else { return nil }
+    let joinedCommas = parts.joined(separator: ", ")
+    return (
+        text: parts.joined(separator: " · "),
+        help: "Collected history spans \(joinedCommas)",
+        accessibilityLabel: "Collected history: \(joinedCommas)"
+    )
+}
+
+/// #5.8: Per-provider subscription-token split badge and exact tooltip/AX wording.
+func providerSubscriptionDisplay(_ usage: ProviderUsage) -> (sublabel: String, helpSuffix: String, accessibilitySuffix: String)? {
+    guard let sub = usage.subscriptionTokens, sub > 0 else { return nil }
+    let sublabel = "\(compactTokens(Double(sub))) sub"
+    if let total = usage.tokens, total >= sub {
+        let nonSub = total - sub
+        let detail = "Includes \(exactTokens(sub)) subscription-included (\(exactTokens(nonSub)) non-subscription)"
+        return (sublabel, detail, detail)
+    }
+    let detail = "Includes \(exactTokens(sub)) subscription-included"
+    return (sublabel, detail, detail)
 }
 
 // MARK: - B6: Account quota helpers
@@ -1266,6 +1434,14 @@ func formatUsageReceipt(_ rec: UsageRecord, loadState: UsageModel.LoadState,
         if let actualUsd = totals.actualUsd {
             lines.append("Actual cost: \(compactCost(actualUsd)) (database observation)")
         }
+
+        if let reasoning = aggregateReasoning(rec) {
+            lines.append("Total reasoning: \(exactTokens(reasoning)) (aggregate)")
+        }
+
+        if let cache = aggregateCacheSummary(rec) {
+            lines.append("Cache: \(cache.help)")
+        }
     } else {
         if isSaturated {
             lines.append("Recorded history: unavailable (counter saturated — exceeded 64-bit limit)")
@@ -1274,6 +1450,14 @@ func formatUsageReceipt(_ rec: UsageRecord, loadState: UsageModel.LoadState,
         }
         lines.append("Reported calls: unavailable")
         lines.append("Estimated cost: unavailable")
+    }
+
+    if let sub = aggregateSubscriptionSplit(rec) {
+        lines.append("Subscription tokens: \(sub.help)")
+    }
+
+    if let activity = historyActivitySummary(rec) {
+        lines.append("Activity: \(activity.text)")
     }
 
     lines.append("")
@@ -1582,6 +1766,9 @@ func formatProviderAccessibilitySummary(providerName: String,
     } else {
         parts.append("Cost unavailable; not zero")
     }
+    if let sub = providerSubscriptionDisplay(usage) {
+        parts.append(sub.accessibilitySuffix)
+    }
     return parts.joined(separator: ", ")
 }
 
@@ -1591,6 +1778,112 @@ func shortModelName(_ model: String) -> String {
         return String(model[model.index(after: slash)...])
     }
     return model
+}
+
+/// #5.17: Disambiguate colliding `shortModelName` labels across displayed model IDs.
+/// When two or more distinct model IDs share the same suffix after `/` (e.g.
+/// `anthropic/claude-sonnet-4` and `openrouter/claude-sonnet-4`), preserves the
+/// full provider-prefixed ID for colliding entries while keeping short names for
+/// unique ones.
+func disambiguatedModelNames(_ modelIDs: [String]) -> [String: String] {
+    let uniqueIDs = Set(modelIDs)
+    var counts: [String: Int] = [:]
+    for id in uniqueIDs {
+        counts[shortModelName(id), default: 0] += 1
+    }
+    var result: [String: String] = [:]
+    for id in uniqueIDs {
+        let short = shortModelName(id)
+        result[id] = (counts[short] ?? 0) > 1 ? id : short
+    }
+    return result
+}
+
+/// #5.17: Sort providers with observed tokens before nil tokens (matching
+/// `sortedModelEntries` and `sortedTaskEntries`), then tokens descending,
+/// then provider key ascending.
+func sortedProviderEntries(_ rec: UsageRecord) -> [(String, ProviderUsage)] {
+    guard let p = rec.providerUsage else { return [] }
+    return p.map { ($0.key, $0.value) }.sorted { lhs, rhs in
+        let lHas = lhs.1.tokens != nil
+        let rHas = rhs.1.tokens != nil
+        if lHas != rHas { return lHas }
+        let lTokens = lhs.1.tokens ?? 0
+        let rTokens = rhs.1.tokens ?? 0
+        if lTokens != rTokens { return lTokens > rTokens }
+        return lhs.0 < rhs.0
+    }
+}
+
+/// #5.17: Collapsed models toggle label with hidden-models token subtotal,
+/// exact-count tooltip, and VoiceOver AX label (A8).
+func collapsedModelsToggleDisplay(allRows: [(String, Int?)],
+                                  modelUsage: [String: ModelUsage]?,
+                                  visibleLimit: Int = 8,
+                                  saturated: Bool = false) -> (label: String, help: String, accessibilityLabel: String)? {
+    guard allRows.count > visibleLimit else { return nil }
+    let hiddenRows = allRows.dropFirst(visibleLimit)
+    let totalCount = allRows.count
+    let hiddenCount = hiddenRows.count
+    let hiddenWord = hiddenCount == 1 ? "model" : "models"
+
+    var sum = 0
+    var hasAnyObserved = false
+    var hasPartial = false
+    var hasUnobserved = false
+    var overflowed = false
+
+    for (name, total) in hiddenRows {
+        let mu = modelUsage?[name]
+        if mu?.didTotalOverflow == true {
+            overflowed = true
+            break
+        }
+        if let t = total {
+            let (next, ov) = sum.addingReportingOverflow(t)
+            if ov {
+                overflowed = true
+                break
+            }
+            sum = next
+            hasAnyObserved = true
+            if mu?.isPartiallyObserved == true {
+                hasPartial = true
+            }
+        } else {
+            hasUnobserved = true
+        }
+    }
+
+    if overflowed {
+        return (
+            label: "Show all models (\(totalCount)) · — hidden",
+            help: "Show \(hiddenCount) more \(hiddenWord) (hidden token subtotal exceeds display limit)",
+            accessibilityLabel: "Show all \(totalCount) models, \(hiddenCount) hidden, hidden token subtotal unavailable"
+        )
+    }
+    if !hasAnyObserved {
+        let reason = nilTokenHelpText(saturated: saturated)
+        return (
+            label: "Show all models (\(totalCount)) · — hidden",
+            help: "Show \(hiddenCount) more \(hiddenWord) (\(reason))",
+            accessibilityLabel: "Show all \(totalCount) models, \(hiddenCount) hidden, \(reason)"
+        )
+    }
+    if hasPartial || hasUnobserved {
+        let compact = "≥ \(compactTokensFloor(sum))"
+        return (
+            label: "Show all models (\(totalCount)) · \(compact) hidden",
+            help: "Show \(hiddenCount) more \(hiddenWord) totaling at least \(exactTokens(sum)) (some token counts unavailable)",
+            accessibilityLabel: "Show all \(totalCount) models, \(hiddenCount) hidden totaling at least \(exactTokens(sum))"
+        )
+    }
+    let compact = compactTokens(Double(sum))
+    return (
+        label: "Show all models (\(totalCount)) · \(compact) hidden",
+        help: "Show \(hiddenCount) more \(hiddenWord) totaling \(exactTokens(sum))",
+        accessibilityLabel: "Show all \(totalCount) models, \(hiddenCount) hidden totaling \(exactTokens(sum))"
+    )
 }
 
 /// Sort today's per-model entries by tokens descending, pinning collector's "other" bucket last.
@@ -2818,6 +3111,164 @@ func weekBarHelp(_ day: RecentDay, saturated: Bool = false) -> String {
     return "\(day.date) · Tokens unavailable"
 }
 
+/// #5.17: Distinct visual state for a WeekBars column so observed `0` never
+/// looks identical to missing `nil`.
+enum WeekBarState: Equatable {
+    case positive(Int)
+    case observedZero
+    case missing
+}
+
+func weekBarState(_ day: RecentDay) -> WeekBarState {
+    guard let count = day.messageCount else { return .missing }
+    return count > 0 ? .positive(count) : .observedZero
+}
+
+func weekBarTopLabel(_ day: RecentDay) -> String {
+    guard let count = day.messageCount else { return "—" }
+    return day.partial == true ? "≥ \(compactTokensFloor(count))" : compactTokens(Double(count))
+}
+
+/// #5.14: Qualify the 7-day section header when `isDayStale` is true instead of
+/// presenting an unqualified "Last 7 days" over a stale snapshot.
+func weekSectionHeader(days: [RecentDay]?,
+                       isDayStale: Bool,
+                       accountingDate: Date?,
+                       updatedAt: Date?) -> String {
+    guard isDayStale else {
+        return "Last 7 days — estimated tokens"
+    }
+    if let endDate = days?.map(\.date).filter({ !$0.isEmpty }).max() {
+        return "7 days ending \(endDate) — estimated tokens"
+    }
+    if let date = accountingDate ?? updatedAt {
+        return "7 days ending \(dayParser.string(from: date)) — estimated tokens"
+    }
+    return "Last 7 days (stale) — estimated tokens"
+}
+
+/// #5.14: 7-day subtotal and daily average summary.
+/// Floors with `≥` when any observed day is partial or when missing (`nil`) days
+/// are present, and divides the daily average ONLY by observed non-nil days so
+/// missing days are never treated as observed zero.
+struct WeekSummary: Equatable {
+    let totalTokens: Int?
+    let dailyAverage: Int?
+    let observedDays: Int
+    let missingDays: Int
+    let hasPartialDay: Bool
+    let displayText: String
+    let help: String
+    let accessibilityLabel: String
+}
+
+func weekSummary(days: [RecentDay], saturated: Bool = false) -> WeekSummary? {
+    guard !days.isEmpty else { return nil }
+    let observed = days.compactMap { day -> (count: Int, partial: Bool)? in
+        guard let count = day.messageCount else { return nil }
+        return (count, day.partial == true)
+    }
+    let observedCount = observed.count
+    let missingCount = days.count - observedCount
+
+    if observedCount == 0 {
+        let reason = saturated
+            ? "7-day tokens unavailable (counter saturated — exceeded 64-bit limit)"
+            : "7-day tokens unavailable for all \(days.count) \(days.count == 1 ? "day" : "days")"
+        return WeekSummary(
+            totalTokens: nil,
+            dailyAverage: nil,
+            observedDays: 0,
+            missingDays: missingCount,
+            hasPartialDay: false,
+            displayText: "7d total — · Avg —/day",
+            help: reason,
+            accessibilityLabel: reason
+        )
+    }
+
+    var sum = 0
+    for entry in observed {
+        let (next, overflow) = sum.addingReportingOverflow(entry.count)
+        if overflow {
+            let reason = "7-day total unavailable (count exceeds display limit)"
+            return WeekSummary(
+                totalTokens: nil,
+                dailyAverage: nil,
+                observedDays: observedCount,
+                missingDays: missingCount,
+                hasPartialDay: observed.contains { $0.partial },
+                displayText: "7d total — · Avg —/day",
+                help: reason,
+                accessibilityLabel: reason
+            )
+        }
+        sum = next
+    }
+
+    let hasPartial = observed.contains { $0.partial }
+    let hasMissing = missingCount > 0
+    let isTotalLowerBound = hasPartial || hasMissing
+
+    let totalCompact = isTotalLowerBound ? "≥ \(compactTokensFloor(sum))" : compactTokens(Double(sum))
+    let observedWord = observedCount == 1 ? "day" : "days"
+    let missingWord = missingCount == 1 ? "day" : "days"
+
+    // Exact integer daily average over observed non-nil days only:
+    // floor when partial (true lower bound), exact rounded integer otherwise.
+    let exactAvg: Int
+    let avgCompact: String
+    if hasPartial {
+        exactAvg = sum / observedCount
+        avgCompact = "≥ \(compactTokensFloor(exactAvg))/day"
+    } else {
+        let q = sum / observedCount
+        let rem = sum % observedCount
+        exactAvg = (rem * 2 >= observedCount) ? q + 1 : q
+        avgCompact = "\(compactTokens(Double(sum) / Double(observedCount)))/day"
+    }
+
+    let avgDisplay = hasMissing ? "\(avgCompact) (\(observedCount)d)" : avgCompact
+    let displayText = "7d total \(totalCompact) · Avg \(avgDisplay)"
+
+    let totalQualification: String
+    if hasPartial && hasMissing {
+        totalQualification = " (some days partial; \(missingCount) \(missingWord) unavailable)"
+    } else if hasPartial {
+        totalQualification = " (some days partial)"
+    } else if hasMissing {
+        totalQualification = " (\(missingCount) \(missingWord) unavailable)"
+    } else {
+        totalQualification = ""
+    }
+
+    let totalExactPhrase = isTotalLowerBound
+        ? "at least \(exactTokens(sum))\(totalQualification)"
+        : exactTokens(sum)
+
+    let avgExactPhrase: String
+    if hasPartial {
+        avgExactPhrase = "at least \(tokenCountString(exactAvg)) tokens/day across \(observedCount) observed \(observedWord)"
+    } else {
+        avgExactPhrase = "\(tokenCountString(exactAvg)) tokens/day across \(observedCount) observed \(observedWord)"
+    }
+
+    let missingNote = hasMissing ? " (\(missingCount) \(missingWord) unavailable; not counted as zero)" : ""
+    let help = "7-day total: \(totalExactPhrase) · Daily average: \(avgExactPhrase)\(missingNote)"
+    let ax = "7-day total \(totalExactPhrase), daily average \(avgExactPhrase.replacingOccurrences(of: "tokens/day", with: "tokens per day"))\(missingNote)"
+
+    return WeekSummary(
+        totalTokens: sum,
+        dailyAverage: exactAvg,
+        observedDays: observedCount,
+        missingDays: missingCount,
+        hasPartialDay: hasPartial,
+        displayText: displayText,
+        help: help,
+        accessibilityLabel: ax
+    )
+}
+
 // MARK: - Weekly bar chart
 
 struct WeekBars: View {
@@ -2838,15 +3289,13 @@ struct WeekBars: View {
         HStack(alignment: .bottom, spacing: 6) {
             ForEach(Array(days.enumerated()), id: \.element.date) { _, day in
                 VStack(spacing: 3) {
-                    Text(day.messageCount.map { day.partial == true ? "≥ \(compactTokensFloor($0))" : compactTokens(Double($0)) } ?? "—")
+                    Text(weekBarTopLabel(day))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(paletteSecondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
                         .accessibilityHidden(true)
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(fillColor(day))
-                        .frame(height: barHeight(day))
+                    barShape(day)
                         .accessibilityHidden(true)
                     Text(dayLabel(day.date))
                         .font(.caption.weight(isToday(day.date) ? .bold : .regular))
@@ -2861,20 +3310,29 @@ struct WeekBars: View {
         }
     }
 
+    @ViewBuilder
+    private func barShape(_ day: RecentDay) -> some View {
+        switch weekBarState(day) {
+        case .positive(let count):
+            RoundedRectangle(cornerRadius: 3)
+                .fill(isToday(day.date) ? Color.accentColor : Color.secondary.opacity(0.45))
+                .frame(height: max(3, 44 * Double(count) / maxTokens))
+        case .observedZero:
+            // Solid 2pt baseline tick for observed zero (distinct from missing nil)
+            RoundedRectangle(cornerRadius: 1)
+                .fill(isToday(day.date) ? Color.accentColor : Color.secondary.opacity(0.25))
+                .frame(height: 2)
+        case .missing:
+            // Hollow dashed placeholder for missing/unobserved nil days (#5.17)
+            RoundedRectangle(cornerRadius: 2)
+                .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
+                .foregroundStyle(isToday(day.date) ? Color.accentColor.opacity(0.55) : Color.secondary.opacity(0.35))
+                .frame(height: 6)
+        }
+    }
+
     private func isToday(_ dateStr: String) -> Bool {
         dateStr == todayString
-    }
-
-    /// Zero/missing days get a 2pt baseline tick so "zero" reads differently from "no bar".
-    private func barHeight(_ day: RecentDay) -> CGFloat {
-        guard let count = day.messageCount, count > 0 else { return 2 }
-        return max(3, 44 * Double(count) / maxTokens)
-    }
-
-    private func fillColor(_ day: RecentDay) -> Color {
-        if isToday(day.date) { return Color.accentColor }
-        let count = day.messageCount ?? 0
-        return count > 0 ? Color.secondary.opacity(0.45) : Color.secondary.opacity(0.15)
     }
 
     private func dayLabel(_ dateStr: String) -> String {
@@ -3275,11 +3733,15 @@ struct ContentView: View {
             let sortedByModel = sortedTodayModelEntries(rec)
             if !sortedByModel.isEmpty {
                 let isPartialToday = rec.todayTokensPartial == true
+                let todayDisplayNames = disambiguatedModelNames(sortedByModel.map(\.key).filter { $0 != "other" })
                 DisclosureGroup("By model") {
                     ForEach(sortedByModel, id: \.key) { entry in
                         let display = todayModelTokensDisplay(tokens: entry.tokens, isPartial: isPartialToday)
+                        let rowLabel = entry.key == "other"
+                            ? "Other models"
+                            : (todayDisplayNames[entry.key] ?? todayModelDisplayLabel(entry.key))
                         HStack {
-                            Text(todayModelDisplayLabel(entry.key))
+                            Text(rowLabel)
                                 .font(.caption)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -3323,8 +3785,14 @@ struct ContentView: View {
     private func weekSection(_ rec: UsageRecord) -> some View {
         _ = model.displayTick
         let warningSummary = classifyCollectionWarnings(rec)
+        let headerTitle = weekSectionHeader(
+            days: rec.recentDays,
+            isDayStale: model.isDayStale,
+            accountingDate: model.accountingDate,
+            updatedAt: model.updatedAt
+        )
         return VStack(alignment: .leading, spacing: 6) {
-            Label("Last 7 days — estimated tokens", systemImage: "calendar")
+            Label(headerTitle, systemImage: "calendar")
                 .font(.subheadline.weight(.semibold))
             if let days = rec.recentDays, !days.isEmpty {
                 WeekBars(
@@ -3333,6 +3801,16 @@ struct ContentView: View {
                     paletteSecondary: paletteSecondary,
                     saturated: warningSummary.isSaturated
                 )
+                if let summary = weekSummary(days: days, saturated: warningSummary.isSaturated) {
+                    Text(summary.displayText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(paletteSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .help(summary.help)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(summary.accessibilityLabel)
+                }
             } else {
                 Text("No data")
                     .font(.caption)
@@ -3391,6 +3869,15 @@ struct ContentView: View {
             Label(isPartial ? "Collected history (partial)" : "Collected history", systemImage: "clock")
                 .font(.subheadline.weight(.semibold))
                 .help(warningSummary.bannerText ?? "Totals from complete local collection on this Mac.")
+            if let activity = historyActivitySummary(rec) {
+                Text(activity.text)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(paletteSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(activity.help)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(activity.accessibilityLabel)
+            }
             HStack(spacing: 10) {
                 let totalsTokens = totalsTokensDisplay(rec)
                 totalChip("Tokens", totalsTokens.value, help: totalsTokens.help,
@@ -3417,6 +3904,8 @@ struct ContentView: View {
                     Text(tokenCountString(reasoning))
                         .font(.system(.callout, design: .rounded).weight(.semibold))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
@@ -3424,6 +3913,46 @@ struct ContentView: View {
                 .help("\(tokenCountString(reasoning)) reasoning tokens (aggregate, not per model)")
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("Total reasoning \(tokenCountString(reasoning))")
+            }
+            // #5.8: Aggregate cache read (+ hit %) and cache write when observed
+            if let cache = aggregateCacheSummary(rec) {
+                HStack {
+                    Text(cache.rowLabel)
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
+                    Spacer()
+                    Text(cache.displayValue)
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(palettePrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+                .help(cache.help)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(cache.accessibilityLabel)
+            }
+            // #5.8: Aggregate subscription-included token split when > 0
+            if let sub = aggregateSubscriptionSplit(rec) {
+                HStack {
+                    Text("Subscription")
+                        .font(.caption2)
+                        .foregroundStyle(paletteSecondary)
+                    Spacer()
+                    Text(sub.displayValue)
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(palettePrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+                .help(sub.help)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(sub.accessibilityLabel)
             }
             // F6: qualified call-coverage warning matching the disclosure wording
             if unknownCalls > 0 {
@@ -3538,10 +4067,18 @@ struct ContentView: View {
     }
 
     private func modelsSection(_ rec: UsageRecord) -> some View {
-        let rows = showAllModels ? allSortedModels(rec) : sortedModels(rec)
+        let allRows = allSortedModels(rec)
+        let rows = showAllModels ? allRows : Array(allRows.prefix(8))
         let total = rec.modelUsage?.count ?? rows.count
         let warningSummary = classifyCollectionWarnings(rec)
         let isSaturated = warningSummary.isSaturated
+        let displayNames = disambiguatedModelNames(rows.map(\.0))
+        let toggleDisplay = collapsedModelsToggleDisplay(
+            allRows: allRows,
+            modelUsage: rec.modelUsage,
+            visibleLimit: 8,
+            saturated: isSaturated
+        )
         return DisclosureGroup {
             if rows.isEmpty {
                 Text("No model data")
@@ -3551,9 +4088,12 @@ struct ContentView: View {
                 ForEach(rows, id: \.0) { row in
                     let (modelName, totalTokens) = row
                     let mu = rec.modelUsage?[modelName]
+                    let visibleName = (modelName == "other" && displayNames[modelName] == "other")
+                        ? "Other models"
+                        : (displayNames[modelName] ?? shortName(modelName))
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
-                            Text(shortName(modelName))
+                            Text(visibleName)
                                 .font(.caption)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -3597,6 +4137,16 @@ struct ContentView: View {
                                                     .minimumScaleFactor(0.7)
                                             }
                                         }
+                                        if let reasoning = mu.reasoningTokens, reasoning > 0 {
+                                            GridRow {
+                                                HStack(spacing: 4) {
+                                                    Text("Reasoning:")
+                                                    Text(modelComponentDisplay(reasoning, partial: mu.isComponentPartial("reasoningTokens")))
+                                                        .lineLimit(1)
+                                                        .minimumScaleFactor(0.7)
+                                                }
+                                            }
+                                        }
                                     }
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 4) {
@@ -3619,11 +4169,28 @@ struct ContentView: View {
                                             Text(modelComponentDisplay(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))
                                                 .lineLimit(1)
                                         }
+                                        if let reasoning = mu.reasoningTokens, reasoning > 0 {
+                                            HStack(spacing: 4) {
+                                                Text("Reasoning:")
+                                                Text(modelComponentDisplay(reasoning, partial: mu.isComponentPartial("reasoningTokens")))
+                                                    .lineLimit(1)
+                                            }
+                                        }
                                     }
                                 }
                                 .font(.caption2)
                                 .foregroundStyle(paletteSecondary)
-                                .help("Token components: some stores or providers may not record every component (— means unavailable, not zero)")
+                                .help(modelComponentsHelp(mu))
+                            } else if let reasoning = mu.reasoningTokens, reasoning > 0 {
+                                HStack(spacing: 4) {
+                                    Text("Reasoning:")
+                                    Text(modelComponentDisplay(reasoning, partial: mu.isComponentPartial("reasoningTokens")))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.7)
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(paletteSecondary)
+                                .help(modelComponentsHelp(mu))
                             } else {
                                 Text("Token components not observed")
                                     .font(.caption2)
@@ -3642,14 +4209,16 @@ struct ContentView: View {
                                 ?? "\(modelName), \(isSaturated ? nilTokenHelpText(saturated: true) : "tokens unavailable")")
                     )
                 }
-                if total > 8 {
-                    Button(showAllModels ? "Show fewer" : "Show all models (\(total))") {
+                if let toggle = toggleDisplay {
+                    Button(showAllModels ? "Show fewer" : toggle.label) {
                         showAllModels.toggle()
                     }
                     .buttonStyle(.plain)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Color.accentColor)
                     .padding(.top, 2)
+                    .help(showAllModels ? "Show top 8 models" : toggle.help)
+                    .accessibilityLabel(showAllModels ? "Show fewer models" : toggle.accessibilityLabel)
                 }
             }
             // R2 + #5.4 + #6.15: surface real incomplete collection even when rows.isEmpty
@@ -3674,10 +4243,6 @@ struct ContentView: View {
 
     private func allSortedModels(_ rec: UsageRecord) -> [(String, Int?)] {
         sortedModelEntries(rec)
-    }
-
-    private func sortedModels(_ rec: UsageRecord) -> [(String, Int?)] {
-        Array(allSortedModels(rec).prefix(8))
     }
 
     private func providersSection(_ rec: UsageRecord) -> some View {
@@ -3711,6 +4276,8 @@ struct ContentView: View {
                     let (providerName, providerUsage, breakdown) = row
                     let costDisp = providerCostDisplay(estimatedUsd: breakdown.estimatedUsd, actualUsd: breakdown.actualUsd)
                     let tokDisplay = providerTokensDisplay(providerUsage, saturated: isSaturated)
+                    let subDisplay = providerSubscriptionDisplay(providerUsage)
+                    let tokHelp = subDisplay.map { "\(tokDisplay.help) · \($0.helpSuffix)" } ?? tokDisplay.help
                     HStack {
                         Text(providerLabel(providerName))
                             .font(.caption)
@@ -3733,12 +4300,21 @@ struct ContentView: View {
                         }
                         .frame(width: 64, alignment: .trailing)
                         .help(costDisp.help)
-                        Text(tokDisplay.value)
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 56, alignment: .trailing)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                            .help(tokDisplay.help)
+                        VStack(alignment: .trailing, spacing: 0) {
+                            Text(tokDisplay.value)
+                                .font(.caption.monospacedDigit())
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                            if let sub = subDisplay {
+                                Text(sub.sublabel)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(paletteTertiary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+                        }
+                        .frame(width: 56, alignment: .trailing)
+                        .help(tokHelp)
                     }
                     .padding(.vertical, 1)
                     .accessibilityElement(children: .ignore)
@@ -4063,13 +4639,7 @@ struct ContentView: View {
     }
 
     private func sortedProviders(_ rec: UsageRecord) -> [(String, ProviderUsage)] {
-        guard let p = rec.providerUsage else { return [] }
-        return p.map { ($0.key, $0.value) }
-            .sorted {
-                let l = $0.1.tokens ?? 0
-                let r = $1.1.tokens ?? 0
-                return l == r ? $0.0 < $1.0 : l > r
-            }
+        sortedProviderEntries(rec)
     }
 
     private func providerLabel(_ p: String) -> String {
@@ -4208,12 +4778,16 @@ extension ContentView {
     }
 }
 
-/// Overflow-safe model sorter consumed by ContentView and tests (R2 #2).
-/// Places overflowed models first, then finite counts descending, then
-/// unobserved all-nil models last, with deterministic alphabetical tie-breaks.
+/// Overflow-safe model sorter consumed by ContentView and tests (R2 #2 + #5.17).
+/// Pins collector's folded `"other"` bucket last, places overflowed models first,
+/// then finite counts descending, then unobserved all-nil models last, with
+/// deterministic alphabetical tie-breaks.
 func sortedModelEntries(_ rec: UsageRecord) -> [(String, Int?)] {
     guard let m = rec.modelUsage else { return [] }
     return m.sorted { lhs, rhs in
+        let lOther = lhs.key == "other"
+        let rOther = rhs.key == "other"
+        if lOther != rOther { return !lOther }
         let lOverflow = lhs.value.didTotalOverflow
         let rOverflow = rhs.value.didTotalOverflow
         if lOverflow != rOverflow { return lOverflow }
@@ -4318,14 +4892,31 @@ func modelRowTotalHelp(recordedTotal: Int?, mu: ModelUsage?, saturated: Bool = f
 
 // MARK: - B4: Token makeup
 
-/// B4 + #46 + R2 #2 + R2 #8 + #5.3: Build accessibility label for a model row with
-/// token components. Handles overflow without trapping, announces unavailable
-/// components explicitly, and marks partial component subtotals.
+/// #5.8: Tooltip text for a model row's component breakdown grid, surfacing
+/// per-model `reasoningTokens` when observed alongside the component caveat.
+func modelComponentsHelp(_ mu: ModelUsage) -> String {
+    let base = "Token components: some stores or providers may not record every component (— means unavailable, not zero)"
+    if let r = mu.reasoningTokens, r > 0 {
+        let rText = modelComponentDisplay(r, partial: mu.isComponentPartial("reasoningTokens"))
+        return "Reasoning: \(rText) tokens. \(base)"
+    }
+    return base
+}
+
+/// B4 + #46 + R2 #2 + R2 #8 + #5.3 + #5.8: Build accessibility label for a model row
+/// with token components (including additive per-model `reasoningTokens`). Handles
+/// overflow without trapping, announces unavailable components explicitly, and marks
+/// partial component subtotals.
 func formatModelAccessibilityLabel(modelName: String, mu: ModelUsage, reasoning: Int? = nil, saturated: Bool = false) -> String {
+    let effectiveReasoning = reasoning ?? mu.reasoningTokens
     guard mu.hasAnyComponent else {
-        return saturated
+        var absent = saturated
             ? "\(modelName), \(nilTokenHelpText(saturated: true))"
             : "\(modelName), token components not observed"
+        if let r = effectiveReasoning, r > 0 {
+            absent += ", Reasoning \(modelComponentAccessibilityValue(r, partial: mu.isComponentPartial("reasoningTokens")))"
+        }
+        return absent
     }
     var label: String
     if let total = mu.checkedTotalTokens {
@@ -4338,8 +4929,8 @@ func formatModelAccessibilityLabel(modelName: String, mu: ModelUsage, reasoning:
         label = "\(modelName), total tokens unavailable (exceeds display limit)"
     }
     label += ". Input \(modelComponentAccessibilityValue(mu.inputTokens, partial: mu.isComponentPartial("inputTokens"))), Output \(modelComponentAccessibilityValue(mu.outputTokens, partial: mu.isComponentPartial("outputTokens"))), Cache read \(modelComponentAccessibilityValue(mu.cacheReadInputTokens, partial: mu.isComponentPartial("cacheReadInputTokens"))), Cache write \(modelComponentAccessibilityValue(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))"
-    if let r = reasoning, r > 0 {
-        label += ", Reasoning \(tokenCountString(r))"
+    if let r = effectiveReasoning, r > 0 {
+        label += ", Reasoning \(modelComponentAccessibilityValue(r, partial: mu.isComponentPartial("reasoningTokens")))"
     }
     return label
 }

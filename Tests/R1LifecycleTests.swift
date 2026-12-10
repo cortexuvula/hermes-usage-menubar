@@ -364,6 +364,176 @@ struct R1Tests {
             }
         }
 
+        print("Tier 3: end-to-end subprocess JSON contract (reasoningTokens, cacheWrite, subscriptionTokens, B-band, colliding models, openrouter USD, limits-only)")
+        do {
+            let script = writeScript("""
+            import json, time
+            now = int(time.time())
+            payload = {
+                "id": "hermes",
+                "name": "Hermes Agent",
+                "schemaVersion": 1,
+                "updatedAt": "2026-10-20T21:00:00Z",
+                "accountingDate": "2026-10-20",
+                "hasLocalStats": True,
+                "todayTotalTokens": 1250000000,
+                "todayTokensPartial": True,
+                "recentDays": [
+                    {"date": "2026-10-18", "messageCount": 0},
+                    {"date": "2026-10-19", "messageCount": None},
+                    {"date": "2026-10-20", "messageCount": 1250000000, "partial": True},
+                ],
+                "activeDays": 10,
+                "totalSessions": 25,
+                "totalPrompts": 300,
+                "modelUsage": {
+                    "anthropic/claude-sonnet-4": {
+                        "inputTokens": 400000000,
+                        "outputTokens": 100000000,
+                        "cacheReadInputTokens": 600000000,
+                        "cacheCreationInputTokens": 100000000,
+                        "reasoningTokens": 50000000,
+                    },
+                    "openrouter/claude-sonnet-4": {
+                        "inputTokens": 20000000,
+                        "outputTokens": 10000000,
+                        "cacheReadInputTokens": 10000000,
+                        "cacheCreationInputTokens": 10000000,
+                        "reasoningTokens": 5000000,
+                    },
+                    "other": {
+                        "inputTokens": 999999999,
+                        "outputTokens": 0,
+                        "cacheReadInputTokens": 0,
+                        "cacheCreationInputTokens": 0,
+                    },
+                },
+                "providerUsage": {
+                    "anthropic": {"tokens": 1200000000, "subscriptionTokens": 900000000, "estimatedCostUsd": 0.0},
+                    "nous": {"tokens": 0, "subscriptionTokens": 0, "estimatedCostUsd": 0.0},
+                    "local": {"tokens": None, "subscriptionTokens": 0, "estimatedCostUsd": None},
+                },
+                "details": {
+                    "providerKeySpace": "canonical",
+                    "truncated": False,
+                    "totals": {
+                        "tokens": 1250000000,
+                        "partialTokens": True,
+                        "calls": 400,
+                        "unknownCallRows": 0,
+                        "reasoning": 55000000,
+                        "cacheRead": 610000000,
+                        "cacheWrite": 110000000,
+                        "estimatedUsd": 0.0,
+                    },
+                },
+                "accounts": [
+                    {
+                        "schemaVersion": 1,
+                        "provider": "openrouter",
+                        "scope": "account",
+                        "accountSelection": "auto",
+                        "fetchedAt": now - 15,
+                        "expiresAt": now + 585,
+                        "source": "openrouter",
+                        "plan": "Pay-as-you-go",
+                        "windows": [],
+                        "available": True,
+                        "status": "observed",
+                        "accessStatus": "unknown",
+                        "remainingUsd": 22.50,
+                        "currency": "USD",
+                    }
+                ],
+            }
+            print(json.dumps(payload))
+            """)
+            let out = PythonCollectorExecutor(scriptPath: script)
+                .run(timeout: 10, maxOutputBytes: CollectorRunner.maxOutputBytes,
+                     maxErrorBytes: CollectorRunner.maxErrorBytes)
+            if case .success(let data) = out.kind,
+               let rec = try? JSONDecoder().decode(UsageRecord.self, from: data) {
+                expect(rec.modelUsage?["anthropic/claude-sonnet-4"]?.reasoningTokens == 50_000_000,
+                       "R1 Tier 3: modelUsage.reasoningTokens decoded over pipe")
+                expect(rec.details?.totals?.cacheWrite == 110_000_000,
+                       "R1 Tier 3: details.totals.cacheWrite decoded over pipe")
+                expect(todayTokensCellDisplay(rec).value == "≥ 1.2B",
+                       "R1 Tier 3: B-band partial floor renders '≥ 1.2B', got '\(todayTokensCellDisplay(rec).value)'")
+                let cache = aggregateCacheSummary(rec)
+                expect(cache?.cacheRead == 610_000_000 && cache?.cacheWrite == 110_000_000,
+                       "R1 Tier 3: aggregateCacheSummary decodes cacheRead + cacheWrite")
+                let sub = aggregateSubscriptionSplit(rec)
+                expect(sub?.subscriptionTokens == 900_000_000,
+                       "R1 Tier 3: aggregateSubscriptionSplit sums provider subscriptionTokens")
+                let models = sortedModelEntries(rec)
+                expect(models.last?.0 == "other", "R1 Tier 3: sortedModelEntries pins 'other' last")
+                let labels = disambiguatedModelNames(models.map(\.0))
+                expect(labels["anthropic/claude-sonnet-4"] == "anthropic/claude-sonnet-4"
+                       && labels["openrouter/claude-sonnet-4"] == "openrouter/claude-sonnet-4",
+                       "R1 Tier 3: colliding shortNames preserved with provider prefixes")
+                let provs = sortedProviderEntries(rec)
+                expect(provs.map(\.0) == ["anthropic", "nous", "local"],
+                       "R1 Tier 3: providers sorted positive -> 0 -> nil")
+                let week = weekSummary(days: rec.recentDays ?? [])
+                expect(week?.observedDays == 2 && week?.missingDays == 1,
+                       "R1 Tier 3: weekSummary separates 0, nil, and partial days")
+                let receipt = formatUsageReceipt(rec, loadState: .success, launchScope: .appDefaultRoot)
+                expect(receipt.contains("Total reasoning: 55,000,000 tokens (aggregate)")
+                       && receipt.contains("110,000,000 cache-write tokens")
+                       && receipt.contains("Activity: 10 active days"),
+                       "R1 Tier 3: receipt includes reasoning, cacheWrite, and activeDays")
+                expect(rec.accounts?.first?.provider == "openrouter" && rec.accounts?.first?.remainingUsd == 22.50,
+                       "R1 Tier 3: openrouter USD credit account decoded cleanly")
+            } else {
+                expect(false, "R1 Tier 3: subprocess payload failed to run or decode")
+            }
+
+            // Limits-only style quota payload (hasLocalStats: false + openrouter USD credit)
+            let limitsScript = writeScript("""
+            import json, time
+            now = int(time.time())
+            payload = {
+                "id": "hermes",
+                "name": "Hermes Agent",
+                "schemaVersion": 1,
+                "updatedAt": "2026-10-20T21:00:00Z",
+                "hasLocalStats": False,
+                "accounts": [
+                    {
+                        "schemaVersion": 1,
+                        "provider": "openrouter",
+                        "scope": "account",
+                        "accountSelection": "auto",
+                        "fetchedAt": now - 10,
+                        "expiresAt": now + 590,
+                        "source": "openrouter",
+                        "plan": "Credits",
+                        "windows": [],
+                        "available": True,
+                        "status": "observed",
+                        "accessStatus": "unknown",
+                        "remainingUsd": 5.25,
+                        "currency": "USD",
+                    }
+                ],
+                "details": {"truncated": False, "warnings": [], "scope": "device", "coverage": "account limits only"},
+            }
+            print(json.dumps(payload))
+            """)
+            let limitsOut = PythonCollectorExecutor(scriptPath: limitsScript)
+                .run(timeout: 10, maxOutputBytes: CollectorRunner.maxOutputBytes,
+                     maxErrorBytes: CollectorRunner.maxErrorBytes)
+            if case .success(let data) = limitsOut.kind,
+               let rec = try? JSONDecoder().decode(UsageRecord.self, from: data) {
+                expect(rec.hasLocalStats == false && rec.accounts?.count == 1 && rec.accounts?.first?.remainingUsd == 5.25,
+                       "R1 Tier 3: --limits-only style quota-only payload decodes cleanly")
+                expect(shouldShowAccountsSection(loadState: .noData, record: rec, accounts: rec.accounts ?? []),
+                       "R1 Tier 3: --limits-only quota-only payload routes to accountsSection")
+            } else {
+                expect(false, "R1 Tier 3: limits-only subprocess payload failed to run or decode")
+            }
+        }
+
         print("")
         print("\(passes) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)

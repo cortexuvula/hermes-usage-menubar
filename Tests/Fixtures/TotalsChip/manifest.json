@@ -47,6 +47,17 @@
       "expect_cost_chip_help": "Recorded estimate: $0.00; costs may be unreported by some providers",
       "expect_cost_legend": null,
       "question": "genuine $0.00 all-known -> unqualified $0.00, no legend"
+    },
+    "t9-tier3-comprehensive.json": {
+      "totals.tokens": 3600000,
+      "totals.estimatedUsd": 1.5,
+      "totals.calls": 196,
+      "expect_total_tokens_chip": "\u2265 3.6M",
+      "expect_total_cost_chip": "\u2265 $1.50",
+      "expect_cost_chip_help": "Sum of known providers; 2 usage rows with unknown cost \u2014 total may be higher",
+      "expect_cost_legend": "\u2014 Cost unavailable; not zero",
+      "expect_provider_row_cost": "$1.50",
+      "question": "Tier 3 comprehensive fixture exercising partial tokens, warnings/stores, reasoning, modelUsage.reasoningTokens, cacheRead/cacheWrite, subscriptionTokens, tasks, colliding model prefixes, 0-vs-nil recentDays, and populated accounts (anthropic, openrouter USD, nous USD)"
     }
   }
 }

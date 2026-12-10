@@ -1,0 +1,325 @@
+{
+  "id": "hermes",
+  "name": "Hermes Agent",
+  "schemaVersion": 1,
+  "updatedAt": "2026-10-20T21:00:00Z",
+  "accountingDate": "2026-10-20",
+  "hasLocalStats": true,
+  "todayPrompts": 18,
+  "todaySessions": 4,
+  "todayTotalTokens": 485999,
+  "todayTokensPartial": true,
+  "todayTokensByModel": {
+    "anthropic/claude-sonnet-4": 240000,
+    "openrouter/claude-sonnet-4": 180000,
+    "openai/gpt-5": 50000,
+    "other": 15999
+  },
+  "recentDays": [
+    {
+      "date": "2026-10-14",
+      "messageCount": 300000
+    },
+    {
+      "date": "2026-10-15",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-10-16",
+      "messageCount": null
+    },
+    {
+      "date": "2026-10-17",
+      "messageCount": 450000
+    },
+    {
+      "date": "2026-10-18",
+      "messageCount": 250000
+    },
+    {
+      "date": "2026-10-19",
+      "messageCount": 514001
+    },
+    {
+      "date": "2026-10-20",
+      "messageCount": 485999,
+      "partial": true
+    }
+  ],
+  "totalPrompts": 412,
+  "totalSessions": 32,
+  "activeDays": 14,
+  "modelUsage": {
+    "anthropic/claude-sonnet-4": {
+      "inputTokens": 400000,
+      "outputTokens": 200000,
+      "cacheReadInputTokens": 900000,
+      "cacheCreationInputTokens": 200000,
+      "reasoningTokens": 42500,
+      "partialComponents": [
+        "cacheCreationInputTokens"
+      ]
+    },
+    "openrouter/claude-sonnet-4": {
+      "inputTokens": 300000,
+      "outputTokens": 160000,
+      "cacheReadInputTokens": 540000,
+      "cacheCreationInputTokens": 160000,
+      "reasoningTokens": 12000
+    },
+    "openai/gpt-5": {
+      "inputTokens": 340000,
+      "outputTokens": 100000,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "reasoningTokens": 0
+    },
+    "other": {
+      "inputTokens": 200000,
+      "outputTokens": 100000,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0
+    }
+  },
+  "providerUsage": {
+    "anthropic": {
+      "tokens": 2400000,
+      "subscriptionTokens": 1800000,
+      "estimatedCostUsd": 1.5,
+      "actualCostUsd": null,
+      "tokensPartial": true
+    },
+    "openrouter": {
+      "tokens": 1200000,
+      "subscriptionTokens": 0,
+      "estimatedCostUsd": null,
+      "actualCostUsd": 2.35,
+      "tokensPartial": false
+    },
+    "nous": {
+      "tokens": 0,
+      "subscriptionTokens": 0,
+      "estimatedCostUsd": 0.0,
+      "actualCostUsd": null,
+      "tokensPartial": false
+    },
+    "local": {
+      "tokens": null,
+      "subscriptionTokens": 0,
+      "estimatedCostUsd": null,
+      "actualCostUsd": null,
+      "tokensPartial": false
+    }
+  },
+  "accounts": [
+    {
+      "schemaVersion": 1,
+      "provider": "anthropic",
+      "scope": "account",
+      "accountSelection": "Hermes-resolved credential; may differ from this conversation; not a pool total",
+      "fetchedAt": 1792530000,
+      "expiresAt": 1792530600,
+      "source": "claude-code",
+      "plan": "Max",
+      "windows": [
+        {
+          "label": "5h",
+          "usedPercent": 28.5,
+          "remainingPercent": 71.5,
+          "resetAt": 1792537200
+        },
+        {
+          "label": "weekly",
+          "usedPercent": 15.0,
+          "remainingPercent": 85.0,
+          "resetAt": null
+        }
+      ],
+      "available": true,
+      "status": "observed",
+      "accessStatus": "unknown",
+      "remainingUsd": null,
+      "currency": null
+    },
+    {
+      "schemaVersion": 1,
+      "provider": "openrouter",
+      "scope": "account",
+      "accountSelection": "Hermes-resolved credential; may differ from this conversation; not a pool total",
+      "fetchedAt": 1792530000,
+      "expiresAt": 1792530600,
+      "source": "openrouter",
+      "plan": "Pay-as-you-go",
+      "windows": [],
+      "available": true,
+      "status": "observed",
+      "accessStatus": "unknown",
+      "remainingUsd": 14.75,
+      "currency": "USD"
+    },
+    {
+      "schemaVersion": 1,
+      "provider": "nous",
+      "scope": "account",
+      "accountSelection": "Hermes-resolved credential; may differ from this conversation; not a pool total",
+      "fetchedAt": 1792530000,
+      "expiresAt": 1792530600,
+      "source": "hermes-account-usage",
+      "plan": "Pro",
+      "windows": [],
+      "available": true,
+      "status": "observed",
+      "accessStatus": "allowed",
+      "remainingUsd": 8.5,
+      "currency": "USD"
+    }
+  ],
+  "details": {
+    "providerKeySpace": "canonical",
+    "truncated": true,
+    "saturated": false,
+    "warnings": [
+      "store_unreadable",
+      "missing_core_tokens",
+      "missing_optional_tokens"
+    ],
+    "stores": {
+      "found": 3,
+      "scanned": 2,
+      "failed": 1
+    },
+    "totals": {
+      "rows": 48,
+      "calls": 196,
+      "unknownCallRows": 2,
+      "tokens": 3600000,
+      "partialTokens": true,
+      "reasoning": 54500,
+      "cacheRead": 1440000,
+      "cacheWrite": 360000,
+      "estimatedUsd": 1.5,
+      "actualUsd": 2.35,
+      "latestStatusRows": {
+        "estimated": 20,
+        "actual": 18,
+        "included": 8,
+        "unknown": 2
+      }
+    },
+    "providers": {
+      "anthropic": {
+        "rows": 24,
+        "calls": 100,
+        "unknownCallRows": 1,
+        "tokens": 2400000,
+        "partialTokens": true,
+        "reasoning": 42500,
+        "cacheRead": 900000,
+        "cacheWrite": 200000,
+        "estimatedUsd": 1.5,
+        "actualUsd": null,
+        "latestStatusRows": {
+          "estimated": 16,
+          "actual": 0,
+          "included": 8,
+          "unknown": 0
+        }
+      },
+      "openrouter": {
+        "rows": 20,
+        "calls": 90,
+        "unknownCallRows": 1,
+        "tokens": 1200000,
+        "partialTokens": false,
+        "reasoning": 12000,
+        "cacheRead": 540000,
+        "cacheWrite": 160000,
+        "estimatedUsd": null,
+        "actualUsd": 2.35,
+        "latestStatusRows": {
+          "estimated": 0,
+          "actual": 18,
+          "included": 0,
+          "unknown": 2
+        }
+      },
+      "nous": {
+        "rows": 2,
+        "calls": 4,
+        "unknownCallRows": 0,
+        "tokens": 0,
+        "partialTokens": false,
+        "reasoning": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "estimatedUsd": 0.0,
+        "actualUsd": null,
+        "latestStatusRows": {
+          "estimated": 2,
+          "actual": 0,
+          "included": 0,
+          "unknown": 0
+        }
+      },
+      "local": {
+        "rows": 2,
+        "calls": 2,
+        "unknownCallRows": 0,
+        "tokens": null,
+        "partialTokens": false,
+        "reasoning": null,
+        "cacheRead": null,
+        "cacheWrite": null,
+        "estimatedUsd": null,
+        "actualUsd": null,
+        "latestStatusRows": {
+          "estimated": 2,
+          "actual": 0,
+          "included": 0,
+          "unknown": 0
+        }
+      }
+    },
+    "tasks": {
+      "code-review": {
+        "rows": 20,
+        "calls": 80,
+        "unknownCallRows": 1,
+        "tokens": 1500000,
+        "partialTokens": true,
+        "reasoning": 30000,
+        "cacheRead": 700000,
+        "cacheWrite": 180000,
+        "estimatedUsd": 0.9,
+        "actualUsd": 1.25
+      },
+      "ordinary": {
+        "rows": 26,
+        "calls": 116,
+        "unknownCallRows": 1,
+        "tokens": 2100000,
+        "partialTokens": false,
+        "reasoning": 24500,
+        "cacheRead": 740000,
+        "cacheWrite": 180000,
+        "estimatedUsd": 0.6,
+        "actualUsd": 1.1
+      },
+      "unknown": {
+        "rows": 2,
+        "calls": null,
+        "unknownCallRows": 0,
+        "tokens": null,
+        "partialTokens": false,
+        "reasoning": null,
+        "cacheRead": null,
+        "cacheWrite": null,
+        "estimatedUsd": null,
+        "actualUsd": null
+      }
+    },
+    "scope": "device",
+    "coverage": "bounded local history",
+    "dailyAttribution": "calendar days in local timezone"
+  }
+}

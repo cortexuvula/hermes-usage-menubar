@@ -277,8 +277,15 @@ struct I2Tests {
             var scale = 1
             if str.hasSuffix("k") { scale = 1_000; str.removeLast() }
             else if str.hasSuffix("M") { scale = 1_000_000; str.removeLast() }
-            guard let value = Double(str) else { return nil }
-            return Int((value * Double(scale)).rounded())
+            else if str.hasSuffix("B") { scale = 1_000_000_000; str.removeLast() }
+            let parts = str.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 1 || parts.count == 2,
+                  let whole = Int(parts[0]) else { return nil }
+            if parts.count == 1 {
+                return whole * scale
+            }
+            guard parts[1].count == 1, let tenths = Int(parts[1]) else { return nil }
+            return whole * scale + tenths * (scale / 10)
         }
         // Band boundaries (selected on the raw value).
         print("A8: compactTokens band boundaries")
@@ -288,6 +295,8 @@ struct I2Tests {
         expect(compactTokens(10_000) == "10k", "10,000 → 10k, got \(compactTokens(10_000))")
         expect(compactTokens(999_999) == "1000k", "999,999 → 1000k (known seam), got \(compactTokens(999_999))")
         expect(compactTokens(1_000_000) == "1.0M", "1,000,000 → 1.0M, got \(compactTokens(1_000_000))")
+        expect(compactTokens(999_999_999) == "1000.0M", "999,999,999 → 1000.0M (known seam), got \(compactTokens(999_999_999))")
+        expect(compactTokens(1_000_000_000) == "1.0B", "1,000,000,000 → 1.0B, got \(compactTokens(1_000_000_000))")
         // Ties-to-even at discriminating midpoints where the candidate rules
         // differ (half-away-from-zero would give .3 in each case).
         print("A8: compactTokens ties-to-even at midpoints")
@@ -295,6 +304,8 @@ struct I2Tests {
         expect(compactTokens(2_250) == "2.2k", "2,250 → 2.2k (ties-to-even), got \(compactTokens(2_250))")
         expect(compactTokens(1_250_000) == "1.2M", "1,250,000 → 1.2M (ties-to-even), got \(compactTokens(1_250_000))")
         expect(compactTokens(2_250_000) == "2.2M", "2,250,000 → 2.2M (ties-to-even), got \(compactTokens(2_250_000))")
+        expect(compactTokens(1_250_000_000) == "1.2B", "1,250,000,000 → 1.2B (ties-to-even), got \(compactTokens(1_250_000_000))")
+        expect(compactTokens(2_250_000_000) == "2.2B", "2,250,000,000 → 2.2B (ties-to-even), got \(compactTokens(2_250_000_000))")
         // Midpoint neighbours flip at the midpoint in every band, and the
         // error vs the original integer never exceeds the half-step.
         print("A8: compactTokens half-step error bound at midpoint neighbours")
@@ -325,8 +336,8 @@ struct I2Tests {
             expect(compactTokens(10_501) == "11k", "10,501 → 11k, got \(compactTokens(10_501))")
             expect(compactTokens(145_500) == "146k", "145,500 → 146k (midpoint rounds up), got \(compactTokens(145_500))")
             let mBandCases: [(Int, Int)] = [
-                (5_000_000_249_999, 50_000), (5_000_000_250_000, 50_000), (5_000_000_250_001, 50_000),
-                (9_007_199_254_250_000, 50_000),
+                (5_249_999, 50_000), (5_250_000, 50_000), (5_250_001, 50_000),
+                (999_250_000, 50_000),
             ]
             for (n, halfStep) in mBandCases {
                 let s = compactTokens(Double(n))
@@ -337,9 +348,27 @@ struct I2Tests {
                            "M band |\(claimed) − \(n)| ≤ \(halfStep), display \(s)")
                 }
             }
-            expect(compactTokens(5_000_000_249_999) == "5000000.2M", "5,000,000,249,999 → .2, got \(compactTokens(5_000_000_249_999))")
-            expect(compactTokens(5_000_000_250_001) == "5000000.3M", "5,000,000,250,001 → .3, got \(compactTokens(5_000_000_250_001))")
-            expect(compactTokens(9_007_199_254_250_000) == "9007199254.2M", "2^53-band midpoint → 9007199254.2M, got \(compactTokens(9_007_199_254_250_000))")
+            expect(compactTokens(5_249_999) == "5.2M", "5,249,999 → 5.2M, got \(compactTokens(5_249_999))")
+            expect(compactTokens(5_250_001) == "5.3M", "5,250,001 → 5.3M, got \(compactTokens(5_250_001))")
+            let bBandCases: [(Int, Int)] = [
+                (1_249_999_999, 50_000_000), (1_250_000_000, 50_000_000), (1_250_000_001, 50_000_000),
+                (5_000_249_999_999, 50_000_000), (5_000_250_000_000, 50_000_000), (5_000_250_000_001, 50_000_000),
+                (9_007_199_250_000_000, 50_000_000),
+            ]
+            for (n, halfStep) in bBandCases {
+                let s = compactTokens(Double(n))
+                let claimed = displayedInt(s)
+                expect(claimed != nil, "parseable display for \(n): \(s)")
+                if let claimed = claimed {
+                    expect(abs(claimed - n) <= halfStep,
+                           "B band |\(claimed) − \(n)| ≤ \(halfStep), display \(s)")
+                }
+            }
+            expect(compactTokens(1_249_999_999) == "1.2B", "1,249,999,999 → 1.2B, got \(compactTokens(1_249_999_999))")
+            expect(compactTokens(1_250_000_001) == "1.3B", "1,250,000,001 → 1.3B, got \(compactTokens(1_250_000_001))")
+            expect(compactTokens(5_000_249_999_999) == "5000.2B", "5,000,249,999,999 → 5000.2B, got \(compactTokens(5_000_249_999_999))")
+            expect(compactTokens(5_000_250_000_001) == "5000.3B", "5,000,250,000,001 → 5000.3B, got \(compactTokens(5_000_250_000_001))")
+            expect(compactTokens(9_007_199_250_000_000) == "9007199.2B", "2^53-band midpoint → 9007199.2B, got \(compactTokens(9_007_199_250_000_000))")
         }
 
         // ---- CollectorRunner.classify contract (shared with real executor) ----
@@ -1019,17 +1048,30 @@ struct I2Tests {
             let zeroStatus = record(#"{"id":"hermes","name":"Hermes Agent","details":{"totals":{"estimatedUsd":0.01,"latestStatusRows":{"unknown":0}},"providers":{"known":{"estimatedUsd":0.01}}},"providerUsage":{"known":{"estimatedCostUsd":0.01},"ghost":{"estimatedCostUsd":null}}}"#)
             expect(totalsCostChipHelp(zeroStatus) == "Sum of known providers; 1 provider with unknown cost — total may be higher", "zero unknown observations uses singular provider fallback")
 
-            // Keep the imported native-capture manifest tied to rendered helpers (#22).
+            // Keep the imported native-capture manifest tied to rendered helpers (#22 + Tier 3).
             let fixtureRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
                 .appendingPathComponent("Fixtures/TotalsChip")
             let manifest = try! JSONSerialization.jsonObject(with: Data(contentsOf: fixtureRoot.appendingPathComponent("manifest.json"))) as! [String: Any]
             let expectations = manifest["totals_expectations"] as! [String: [String: Any]]
-            expect(expectations.count == 5, "all four historical controls plus current-collector fixture retained")
+            let expectedFixtureNames = Set([
+                "t9-qualified-chip.json",
+                "t9-widest-qualified.json",
+                "t9-collector-realistic.json",
+                "t9-current-collector.json",
+                "t9-zero-known.json",
+                "t9-tier3-comprehensive.json",
+            ])
+            expect(expectations.count == 6 && Set(expectations.keys) == expectedFixtureNames,
+                   "all five pinned fixtures plus t9-tier3-comprehensive retained in manifest")
             for name in expectations.keys.sorted() {
                 let fixture = try! JSONDecoder().decode(UsageRecord.self, from: Data(contentsOf: fixtureRoot.appendingPathComponent(name)))
                 let exp = expectations[name]!
                 expect(totalsCostChipHelp(fixture) == exp["expect_cost_chip_help"] as? String, "\(name): current capture help expectation")
                 expect(totalsCostChipText(fixture) == exp["expect_total_cost_chip"] as? String, "\(name): capture glyph/value unchanged")
+                if let expectedTokensChip = exp["expect_total_tokens_chip"] as? String {
+                    expect(totalsTokensDisplay(fixture).value == expectedTokensChip,
+                           "\(name): total tokens chip == '\(expectedTokensChip)', got '\(totalsTokensDisplay(fixture).value)'")
+                }
                 if exp.keys.contains("expect_cost_legend") {
                     let expectLegend = (exp["expect_cost_legend"] as? String) != nil
                     let actualLegend = (fixture.details?.totals?.estimatedUsd == nil) || hasNilProviderCost(fixture)
@@ -3279,6 +3321,398 @@ struct I2Tests {
                    "skipped account diagnostic is non-blocking (keeps chart icon when local stats are healthy)")
             expect(skipPres.help.contains("Skipped 1 unreadable quota snapshot") && skipPres.accessibilityLabel.contains("skipped 1 unreadable quota snapshot"),
                    "menubar help and AX surface non-blocking skipped-snapshot note, got '\(skipPres.help)'")
+        }
+
+        // ---- Tier 3 Swift UI, Formatting, Sorting, Trend, Signals & Comprehensive Fixture Tests ----
+
+        print("Tier 3 (#5.16): compactTokensFloor B band boundaries and Int.max safety")
+        do {
+            expect(compactTokensFloor(999_999_999) == "999.9M",
+                   "floor(999,999,999) → 999.9M, got '\(compactTokensFloor(999_999_999))'")
+            expect(compactTokensFloor(1_000_000_000) == "1.0B",
+                   "floor(1,000,000,000) → 1.0B, got '\(compactTokensFloor(1_000_000_000))'")
+            expect(compactTokensFloor(1_599_999_999) == "1.5B",
+                   "floor(1,599,999,999) → 1.5B (true lower bound, never 1.6B), got '\(compactTokensFloor(1_599_999_999))'")
+            expect(compactTokensFloor(Int.max) == "9223372036.8B",
+                   "floor(Int.max) never overflows, got '\(compactTokensFloor(Int.max))'")
+            let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
+            let bRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"todayTotalTokens\":1599999999,\"todayTokensPartial\":true}"
+            ))
+            let bPres = menuBarPresentation(
+                record: bRec, loadState: .success, isStale: false, isDayStale: false,
+                accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot, now: fixedNow
+            )
+            expect(bPres.statusText == "≥ 1.5B" && bPres.accessibilityLabel.contains("1,599,999,999 tokens"),
+                   "menubar uses B band floor with exact AX count, got '\(bPres.statusText)' / '\(bPres.accessibilityLabel)'")
+        }
+
+        print("Tier 3 (#5.17): shortName collision disambiguation")
+        do {
+            let names = disambiguatedModelNames([
+                "anthropic/claude-sonnet-4",
+                "openrouter/claude-sonnet-4",
+                "openai/gpt-5",
+                "deepseek/deepseek-r1",
+            ])
+            expect(names["anthropic/claude-sonnet-4"] == "anthropic/claude-sonnet-4",
+                   "colliding anthropic prefix preserved, got '\(names["anthropic/claude-sonnet-4"] ?? "nil")'")
+            expect(names["openrouter/claude-sonnet-4"] == "openrouter/claude-sonnet-4",
+                   "colliding openrouter prefix preserved, got '\(names["openrouter/claude-sonnet-4"] ?? "nil")'")
+            expect(names["openai/gpt-5"] == "gpt-5",
+                   "unique openai model keeps short name, got '\(names["openai/gpt-5"] ?? "nil")'")
+            expect(names["deepseek/deepseek-r1"] == "deepseek-r1",
+                   "unique deepseek model keeps short name, got '\(names["deepseek/deepseek-r1"] ?? "nil")'")
+
+            // Bare ID colliding with prefixed ID
+            let bareCollision = disambiguatedModelNames(["claude-sonnet-4", "anthropic/claude-sonnet-4"])
+            expect(bareCollision["claude-sonnet-4"] == "claude-sonnet-4" && bareCollision["anthropic/claude-sonnet-4"] == "anthropic/claude-sonnet-4",
+                   "bare vs prefixed collision preserves prefix on prefixed entry")
+
+            // Duplicate identical IDs do NOT false-collide
+            let dupSame = disambiguatedModelNames(["openai/gpt-5", "openai/gpt-5"])
+            expect(dupSame["openai/gpt-5"] == "gpt-5", "duplicate identical IDs stay shortened")
+        }
+
+        print("Tier 3 (#5.17): sortedModelEntries pins 'other' last + collapsed hidden-models subtotal + sortedProviderEntries nil-after-0")
+        do {
+            let modelRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"modelUsage\":{" +
+                "\"other\":{\"inputTokens\":9999999,\"outputTokens\":1,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0}," +
+                "\"m1\":{\"inputTokens\":1000,\"outputTokens\":0,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0}," +
+                "\"m2\":{\"inputTokens\":500,\"outputTokens\":0,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0}," +
+                "\"mNil\":{}" +
+                "}}"
+            ))
+            let sorted = sortedModelEntries(modelRec)
+            expect(sorted.map(\.0) == ["m1", "m2", "mNil", "other"],
+                   "sortedModelEntries pins 'other' last even when largest and behind all-nil model, got \(sorted.map(\.0))")
+
+            // Collapsed toggle: <= 8 models returns nil
+            expect(collapsedModelsToggleDisplay(allRows: sorted, modelUsage: modelRec.modelUsage) == nil,
+                   "collapsedModelsToggleDisplay returns nil when total <= 8")
+
+            // Collapsed toggle: 10 models (2 hidden) — exact hidden sum
+            var tenModels: [String: ModelUsage] = [:]
+            for i in 1...10 {
+                let tok = (11 - i) * 1000
+                tenModels["m\(String(format: "%02d", i))"] = ModelUsage(
+                    inputTokens: tok, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0
+                )
+            }
+            let tenRec = try! JSONDecoder().decode(UsageRecord.self, from: JSONEncoder().encode(
+                ["modelUsage": tenModels]
+            ))
+            let tenSorted = sortedModelEntries(tenRec)
+            let toggleExact = collapsedModelsToggleDisplay(allRows: tenSorted, modelUsage: tenRec.modelUsage)
+            // Hidden are m09 (2000) + m10 (1000) = 3000 -> "3.0k"
+            expect(toggleExact?.label == "Show all models (10) · 3.0k hidden",
+                   "collapsed toggle shows exact hidden subtotal, got '\(toggleExact?.label ?? "nil")'")
+            expect(toggleExact?.help.contains("3,000 tokens") == true && toggleExact?.accessibilityLabel.contains("3,000 tokens") == true,
+                   "collapsed toggle help and AX carry exact hidden count")
+
+            // Collapsed toggle: partial hidden model uses floor + ≥
+            tenModels["m09"] = ModelUsage(inputTokens: 1599, outputTokens: nil, cacheReadInputTokens: nil, cacheCreationInputTokens: nil)
+            tenModels["m10"] = ModelUsage(inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0)
+            let partialTenRec = try! JSONDecoder().decode(UsageRecord.self, from: JSONEncoder().encode(
+                ["modelUsage": tenModels]
+            ))
+            let partialToggle = collapsedModelsToggleDisplay(allRows: sortedModelEntries(partialTenRec), modelUsage: partialTenRec.modelUsage)
+            expect(partialToggle?.label == "Show all models (10) · ≥ 1.5k hidden",
+                   "partial hidden models floor with ≥, got '\(partialToggle?.label ?? "nil")'")
+            expect(partialToggle?.help.contains("at least 1,599 tokens") == true,
+                   "partial hidden toggle help carries exact floor")
+
+            // Collapsed toggle: all hidden unobserved (nil) -> "— hidden" with saturated vs non-saturated help
+            tenModels["m09"] = ModelUsage(inputTokens: nil, outputTokens: nil, cacheReadInputTokens: nil, cacheCreationInputTokens: nil)
+            tenModels["m10"] = ModelUsage(inputTokens: nil, outputTokens: nil, cacheReadInputTokens: nil, cacheCreationInputTokens: nil)
+            let nilTenRec = try! JSONDecoder().decode(UsageRecord.self, from: JSONEncoder().encode(
+                ["modelUsage": tenModels]
+            ))
+            let nilToggle = collapsedModelsToggleDisplay(allRows: sortedModelEntries(nilTenRec), modelUsage: nilTenRec.modelUsage, saturated: false)
+            expect(nilToggle?.label == "Show all models (10) · — hidden" && nilToggle?.help.contains("not zero") == true,
+                   "all-nil hidden models render '— hidden' with not-zero help, got '\(nilToggle?.label ?? "nil")'")
+            let satNilToggle = collapsedModelsToggleDisplay(allRows: sortedModelEntries(nilTenRec), modelUsage: nilTenRec.modelUsage, saturated: true)
+            expect(satNilToggle?.help.contains("64-bit") == true, "saturated all-nil hidden toggle notes 64-bit limit")
+
+            // sortedProviderEntries: observed positive -> observed 0 -> nil tokens
+            let provRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"providerUsage\":{" +
+                "\"aaa-nil\":{\"tokens\":null}," +
+                "\"zzz-zero\":{\"tokens\":0}," +
+                "\"bbb-zero\":{\"tokens\":0}," +
+                "\"ccc-pos\":{\"tokens\":500}" +
+                "}}"
+            ))
+            let sortedProvs = sortedProviderEntries(provRec)
+            expect(sortedProvs.map(\.0) == ["ccc-pos", "bbb-zero", "zzz-zero", "aaa-nil"],
+                   "sortedProviderEntries sorts nil tokens AFTER observed 0, got \(sortedProvs.map(\.0))")
+        }
+
+        print("Tier 3 (#5.17): WeekBars 0 vs nil vs positive state")
+        do {
+            let posDay = RecentDay(date: "2026-10-19", messageCount: 1599, partial: false)
+            let partialDay = RecentDay(date: "2026-10-20", messageCount: 1599, partial: true)
+            let zeroDay = RecentDay(date: "2026-10-15", messageCount: 0, partial: false)
+            let nilDay = RecentDay(date: "2026-10-16", messageCount: nil, partial: nil)
+            expect(weekBarState(posDay) == .positive(1599), "positive day → .positive(1599)")
+            expect(weekBarState(zeroDay) == .observedZero, "observed 0 day → .observedZero")
+            expect(weekBarState(nilDay) == .missing, "missing nil day → .missing")
+            expect(weekBarState(zeroDay) != weekBarState(nilDay), "0 and nil have distinct WeekBarState")
+            expect(weekBarTopLabel(posDay) == "1.6k", "positive day top label uses compactTokens")
+            expect(weekBarTopLabel(partialDay) == "≥ 1.5k", "partial day top label uses floor + ≥")
+            expect(weekBarTopLabel(zeroDay) == "0", "observed 0 top label is '0'")
+            expect(weekBarTopLabel(nilDay) == "—", "missing nil top label is '—'")
+        }
+
+        print("Tier 3 (#5.14): 7-day subtotal + daily average and stale weekSectionHeader")
+        do {
+            let cal = Calendar.current
+            var comps = DateComponents(); comps.year = 2026; comps.month = 10; comps.day = 20; comps.hour = 12
+            let oct20 = cal.date(from: comps)!
+
+            let exactDays = [
+                RecentDay(date: "2026-10-14", messageCount: 1000),
+                RecentDay(date: "2026-10-15", messageCount: 2000),
+                RecentDay(date: "2026-10-16", messageCount: 0),
+                RecentDay(date: "2026-10-17", messageCount: 3000),
+                RecentDay(date: "2026-10-18", messageCount: 4000),
+                RecentDay(date: "2026-10-19", messageCount: 1000),
+                RecentDay(date: "2026-10-20", messageCount: 3000),
+            ]
+            // Sum = 14,000 across 7 observed days -> avg = 2,000/day
+            let exactSum = weekSummary(days: exactDays)!
+            expect(exactSum.totalTokens == 14_000 && exactSum.dailyAverage == 2_000 && exactSum.observedDays == 7 && exactSum.missingDays == 0,
+                   "exact 7-day summary computes total 14,000 and avg 2,000")
+            expect(exactSum.displayText == "7d total 14k · Avg 2.0k/day",
+                   "exact displayText, got '\(exactSum.displayText)'")
+            expect(exactSum.help.contains("14,000 tokens") && exactSum.help.contains("2,000 tokens/day across 7 observed days"),
+                   "exact help carries exact counts, got '\(exactSum.help)'")
+
+            // Missing nil days: NEVER counted as zero in average denominator; subtotal floored with ≥
+            let withNilDays = [
+                RecentDay(date: "2026-10-14", messageCount: 1000),
+                RecentDay(date: "2026-10-15", messageCount: nil),
+                RecentDay(date: "2026-10-16", messageCount: 2000),
+                RecentDay(date: "2026-10-17", messageCount: nil),
+                RecentDay(date: "2026-10-18", messageCount: 3000),
+                RecentDay(date: "2026-10-19", messageCount: 4000),
+                RecentDay(date: "2026-10-20", messageCount: 5000),
+            ]
+            // 5 observed days sum = 15,000 -> avg = 3,000/day (NOT 15,000/7 = 2,143!)
+            let nilSum = weekSummary(days: withNilDays)!
+            expect(nilSum.totalTokens == 15_000 && nilSum.dailyAverage == 3_000 && nilSum.observedDays == 5 && nilSum.missingDays == 2,
+                   "nil days excluded from average denominator (avg=3,000 across 5d, not 7d)")
+            expect(nilSum.displayText == "7d total ≥ 15k · Avg 3.0k/day (5d)",
+                   "missing-day summary qualifies total with ≥ and labels (5d), got '\(nilSum.displayText)'")
+            expect(nilSum.help.contains("not counted as zero") && nilSum.accessibilityLabel.contains("not counted as zero"),
+                   "missing-day help and AX explain nil days are not counted as zero")
+
+            // Partial observed day: floors both total and daily average with ≥
+            let partialDays = [
+                RecentDay(date: "2026-10-19", messageCount: 0),
+                RecentDay(date: "2026-10-20", messageCount: 1599, partial: true),
+            ]
+            let partSum = weekSummary(days: partialDays)!
+            expect(partSum.hasPartialDay && partSum.dailyAverage == 799,
+                   "partial day floors avg to 799 (1599 / 2), got \(partSum.dailyAverage ?? -1)")
+            expect(partSum.displayText == "7d total ≥ 1.5k · Avg ≥ 799/day",
+                   "partial day floors both subtotal and avg with ≥, got '\(partSum.displayText)'")
+            expect(partSum.help.contains("at least 1,599 tokens") && partSum.help.contains("at least 799 tokens/day"),
+                   "partial help carries exact floored counts, got '\(partSum.help)'")
+
+            // All-nil days (saturated vs non-saturated) + empty array
+            let allNilDays = [RecentDay(date: "2026-10-19", messageCount: nil), RecentDay(date: "2026-10-20", messageCount: nil)]
+            let allNilSum = weekSummary(days: allNilDays, saturated: false)!
+            expect(allNilSum.totalTokens == nil && allNilSum.displayText == "7d total — · Avg —/day" && allNilSum.help.contains("unavailable"),
+                   "all-nil days render em dashes without fabricating zero")
+            let satAllNilSum = weekSummary(days: allNilDays, saturated: true)!
+            expect(satAllNilSum.help.contains("64-bit"), "saturated all-nil week summary notes 64-bit limit")
+            expect(weekSummary(days: []) == nil, "empty recentDays → nil summary")
+
+            // Stale weekSectionHeader
+            expect(weekSectionHeader(days: exactDays, isDayStale: false, accountingDate: oct20, updatedAt: oct20) == "Last 7 days — estimated tokens",
+                   "fresh weekSectionHeader stays 'Last 7 days — estimated tokens'")
+            expect(weekSectionHeader(days: exactDays, isDayStale: true, accountingDate: oct20, updatedAt: oct20) == "7 days ending 2026-10-20 — estimated tokens",
+                   "stale weekSectionHeader qualifies with latest recentDay date")
+            expect(weekSectionHeader(days: nil, isDayStale: true, accountingDate: oct20, updatedAt: nil) == "7 days ending 2026-10-20 — estimated tokens",
+                   "stale weekSectionHeader falls back to accountingDate when days absent")
+            expect(weekSectionHeader(days: nil, isDayStale: true, accountingDate: nil, updatedAt: nil) == "Last 7 days (stale) — estimated tokens",
+                   "stale weekSectionHeader falls back to '(stale)' when no date available")
+        }
+
+        print("Tier 3 (#5.8): cacheRead/cacheWrite + hit %, subscriptionTokens, activeDays, Totals.reasoning in receipt, ModelUsage.reasoningTokens")
+        do {
+            // Cache read + write + hit %
+            let cacheRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"activeDays\":14,\"totalSessions\":32,\"totalPrompts\":412," +
+                "\"providerUsage\":{\"anthropic\":{\"tokens\":1000000,\"subscriptionTokens\":750000,\"estimatedCostUsd\":0.0}}," +
+                "\"details\":{\"totals\":{\"tokens\":1000000,\"calls\":50,\"reasoning\":25000,\"cacheRead\":450000,\"cacheWrite\":120000,\"estimatedUsd\":0.0}}}"
+            ))
+            expect(cacheRec.details?.totals?.cacheWrite == 120_000, "Totals.cacheWrite decoded")
+            let cacheSum = aggregateCacheSummary(cacheRec)!
+            expect(cacheSum.cacheRead == 450_000 && cacheSum.cacheWrite == 120_000 && cacheSum.hitPercent == 45.0,
+                   "aggregateCacheSummary computes 45% hit rate and preserves cacheWrite")
+            expect(cacheSum.rowLabel == "Cache" && cacheSum.displayValue == "450k (45%) · 120k write",
+                   "cache displayValue combines read + hit% + write, got '\(cacheSum.displayValue)'")
+            expect(cacheSum.help.contains("450,000 cache-read tokens") && cacheSum.help.contains("120,000 cache-write tokens"),
+                   "cache help carries exact counts (A8), got '\(cacheSum.help)'")
+
+            // Cache write only, cache read > total guard, zero cache returns nil
+            let writeOnlyRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"totals\":{\"tokens\":500000,\"cacheRead\":0,\"cacheWrite\":50000}}}"
+            ))
+            let writeOnly = aggregateCacheSummary(writeOnlyRec)!
+            expect(writeOnly.rowLabel == "Cache write" && writeOnly.displayValue == "50k" && writeOnly.hitPercent == nil,
+                   "write-only cache summary renders cleanly, got '\(writeOnly.rowLabel): \(writeOnly.displayValue)'")
+            let bogusRatioRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"totals\":{\"tokens\":100,\"cacheRead\":500}}}"
+            ))
+            expect(aggregateCacheSummary(bogusRatioRec)?.hitPercent == nil,
+                   "cacheRead > totals.tokens omits impossible >100% hit ratio")
+            let zeroCacheRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"details\":{\"totals\":{\"tokens\":100,\"cacheRead\":0,\"cacheWrite\":0}}}"
+            ))
+            expect(aggregateCacheSummary(zeroCacheRec) == nil, "zero cacheRead and cacheWrite → nil")
+
+            // Subscription split (aggregate + per-provider + AX)
+            let subSum = aggregateSubscriptionSplit(cacheRec)!
+            expect(subSum.subscriptionTokens == 750_000 && subSum.nonSubscriptionTokens == 250_000 && subSum.subscriptionPercent == 75.0,
+                   "aggregateSubscriptionSplit computes 750k (75%) + 250k non-sub")
+            expect(subSum.displayValue == "750k (75%)", "sub displayValue = '750k (75%)', got '\(subSum.displayValue)'")
+            let provSub = providerSubscriptionDisplay(cacheRec.providerUsage!["anthropic"]!)!
+            expect(provSub.sublabel == "750k sub" && provSub.helpSuffix.contains("750,000 tokens subscription-included") && provSub.helpSuffix.contains("250,000 tokens non-subscription"),
+                   "providerSubscriptionDisplay formats badge and exact split, got '\(provSub)'")
+            let provSubAx = formatProviderAccessibilitySummary(
+                providerName: "anthropic", usage: cacheRec.providerUsage!["anthropic"]!, costUsd: 0.0
+            )
+            expect(provSubAx.contains("750,000 tokens subscription-included"),
+                   "provider AX includes subscription token split, got '\(provSubAx)'")
+
+            // Activity summary (activeDays / totalSessions / totalPrompts)
+            let act = historyActivitySummary(cacheRec)!
+            expect(act.text == "14 active days · 32 sessions · 412 prompts",
+                   "historyActivitySummary formats plural counts, got '\(act.text)'")
+            let singleActRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"activeDays\":1,\"totalSessions\":1,\"totalPrompts\":1}"
+            ))
+            expect(historyActivitySummary(singleActRec)?.text == "1 active day · 1 session · 1 prompt",
+                   "historyActivitySummary handles singular counts")
+
+            // Receipt surfaces Totals.reasoning, Cache, Subscription tokens, and Activity
+            let richReceipt = formatUsageReceipt(cacheRec, loadState: .success, launchScope: .appDefaultRoot)
+            expect(richReceipt.contains("Total reasoning: 25,000 tokens (aggregate)"),
+                   "receipt surfaces Totals.reasoning, got '\(richReceipt)'")
+            expect(richReceipt.contains("Cache: 450,000 cache-read tokens (45% of 1,000,000 recorded tokens); 120,000 cache-write tokens"),
+                   "receipt surfaces aggregate cache read + hit % + write")
+            expect(richReceipt.contains("Subscription tokens: 750,000 tokens subscription-included (75%); 250,000 tokens non-subscription"),
+                   "receipt surfaces subscription token split")
+            expect(richReceipt.contains("Activity: 14 active days · 32 sessions · 412 prompts"),
+                   "receipt surfaces activeDays / sessions / prompts")
+
+            // ModelUsage.reasoningTokens decoding, backwards compat, tooltip, AX
+            let muWithReas = try! JSONDecoder().decode(ModelUsage.self, from: jsonData(
+                "{\"inputTokens\":1000,\"outputTokens\":500,\"cacheReadInputTokens\":200,\"cacheCreationInputTokens\":100,\"reasoningTokens\":350}"
+            ))
+            expect(muWithReas.reasoningTokens == 350, "ModelUsage.reasoningTokens decodes")
+            expect(muWithReas.checkedTotalTokens == 1800 && !muWithReas.isPartiallyObserved,
+                   "reasoningTokens stays additive and does not break checkedTotalTokens or partial status")
+            expect(modelComponentsHelp(muWithReas).contains("Reasoning: 350 tokens"),
+                   "modelComponentsHelp surfaces reasoningTokens when > 0, got '\(modelComponentsHelp(muWithReas))'")
+            let muAx = formatModelAccessibilityLabel(modelName: "claude-sonnet-4", mu: muWithReas)
+            expect(muAx.contains(", Reasoning 350"), "formatModelAccessibilityLabel reads mu.reasoningTokens automatically, got '\(muAx)'")
+
+            let muNoReas = try! JSONDecoder().decode(ModelUsage.self, from: jsonData(
+                "{\"inputTokens\":1000,\"outputTokens\":500,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0}"
+            ))
+            expect(muNoReas.reasoningTokens == nil && !modelComponentsHelp(muNoReas).contains("Reasoning:"),
+                   "omitted reasoningTokens stays nil and clean (backwards compatible)")
+            expect(!formatModelAccessibilityLabel(modelName: "m", mu: muNoReas).contains("Reasoning"),
+                   "omitted reasoningTokens omitted from model AX")
+
+            let muPartialReas = ModelUsage(
+                inputTokens: 1000, outputTokens: 500, cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
+                reasoningTokens: 400, partialComponents: ["reasoningTokens"]
+            )
+            expect(modelComponentsHelp(muPartialReas).contains("Reasoning: ≥ 400 tokens"),
+                   "partial reasoningTokens qualified in tooltip")
+            expect(formatModelAccessibilityLabel(modelName: "m", mu: muPartialReas).contains("Reasoning at least 400 (partial)"),
+                   "partial reasoningTokens qualified in model AX")
+        }
+
+        print("Tier 3 (Fixture): decode and render t9-tier3-comprehensive.json end-to-end")
+        do {
+            let fixturePath = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .appendingPathComponent("Fixtures/TotalsChip/t9-tier3-comprehensive.json")
+            let comp = try! JSONDecoder().decode(UsageRecord.self, from: Data(contentsOf: fixturePath))
+            expect(comp.todayTokensPartial == true && comp.todayTotalTokens == 485_999,
+                   "comprehensive fixture decodes partial today tokens")
+            expect(todayTokensCellDisplay(comp).value == "≥ 485k",
+                   "comprehensive today tile floors to ≥ 485k, got '\(todayTokensCellDisplay(comp).value)'")
+            expect(totalsTokensDisplay(comp).value == "≥ 3.6M" && totalsCostChipText(comp) == "≥ $1.50",
+                   "comprehensive totals chips floor tokens and cost")
+
+            let warnings = classifyCollectionWarnings(comp)
+            expect(warnings.isPartialCollection && comp.details?.stores == StoreCounts(found: 3, scanned: 2, failed: 1),
+                   "comprehensive fixture exercises typed warnings + stores")
+
+            let compCache = aggregateCacheSummary(comp)!
+            expect(compCache.cacheRead == 1_440_000 && compCache.cacheWrite == 360_000 && compCache.hitPercent == 40.0,
+                   "comprehensive fixture cache: 1.44M read (40%) + 360k write")
+            let compSub = aggregateSubscriptionSplit(comp)!
+            expect(compSub.subscriptionTokens == 1_800_000 && compSub.subscriptionPercent == 50.0,
+                   "comprehensive fixture subscription split: 1.8M (50%)")
+            expect(aggregateReasoning(comp) == 54_500, "comprehensive fixture aggregate reasoning = 54,500")
+            expect(comp.modelUsage?["anthropic/claude-sonnet-4"]?.reasoningTokens == 42_500,
+                   "comprehensive fixture per-model reasoningTokens decoded")
+            expect(historyActivitySummary(comp)?.text == "14 active days · 32 sessions · 412 prompts",
+                   "comprehensive fixture activity summary decoded")
+
+            let compWeek = weekSummary(days: comp.recentDays ?? [])!
+            expect(compWeek.observedDays == 6 && compWeek.missingDays == 1 && compWeek.hasPartialDay,
+                   "comprehensive fixture exercises observed, 0, nil, and partial recentDays")
+            expect(compWeek.displayText == "7d total ≥ 2.0M · Avg ≥ 333k/day (6d)",
+                   "comprehensive fixture 7-day summary, got '\(compWeek.displayText)'")
+
+            let compModels = sortedModelEntries(comp)
+            expect(compModels.last?.0 == "other", "comprehensive fixture pins 'other' last in models")
+            let compModelLabels = disambiguatedModelNames(compModels.map(\.0))
+            expect(compModelLabels["anthropic/claude-sonnet-4"] == "anthropic/claude-sonnet-4"
+                   && compModelLabels["openrouter/claude-sonnet-4"] == "openrouter/claude-sonnet-4"
+                   && compModelLabels["openai/gpt-5"] == "gpt-5",
+                   "comprehensive fixture disambiguates colliding claude-sonnet-4 models")
+
+            let compProvs = sortedProviderEntries(comp)
+            expect(compProvs.map(\.0) == ["anthropic", "openrouter", "nous", "local"],
+                   "comprehensive fixture orders providers positive -> 0 -> nil, got \(compProvs.map(\.0))")
+
+            let compTasks = sortedTaskEntries(comp)
+            expect(compTasks.map(\.name) == ["code-review", "ordinary", "unknown"] && compTasks[0].partialTokens && hasNilWorkloadCost(comp),
+                   "comprehensive fixture exercises partial tasks and nil workload cost")
+
+            expect(comp.accounts?.count == 3, "comprehensive fixture decodes all 3 accounts (anthropic, openrouter, nous)")
+            let orAcct = comp.accounts?.first { $0.provider == "openrouter" }
+            expect(orAcct?.remainingUsd == 14.75 && orAcct?.currency == "USD",
+                   "comprehensive fixture exercises OpenRouter USD credit account")
+            let acctNow = Date(timeIntervalSince1970: 1_792_530_100)
+            let orAcctAx = accountAccessibilityLabel(orAcct!, now: acctNow)
+            expect(orAcctAx.contains("OpenRouter") && orAcctAx.contains("$14.75 remaining credit"),
+                   "OpenRouter USD account AX label renders credit, got '\(orAcctAx)'")
+
+            let compReceipt = formatUsageReceipt(comp, loadState: .success, launchScope: .appDefaultRoot)
+            expect(compReceipt.contains("Total reasoning: 54,500 tokens (aggregate)")
+                   && compReceipt.contains("Cache: 1,440,000 cache-read tokens")
+                   && compReceipt.contains("Subscription tokens: 1,800,000 tokens")
+                   && compReceipt.contains("Activity: 14 active days"),
+                   "comprehensive fixture receipt includes reasoning, cache, subscription, and activity")
         }
 
         print("")
