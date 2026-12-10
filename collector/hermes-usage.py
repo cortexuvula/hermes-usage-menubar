@@ -514,19 +514,24 @@ def _add_bounded_cost(
 
 
 def new_detail_bucket() -> dict[str, Any]:
-    return dict(
-        rows=0,
-        calls=None,
-        unknownCallRows=0,
-        tokens=None,
-        partialTokens=False,
-        reasoning=None,
-        cacheRead=None,
-        cacheWrite=None,
-        estimatedUsd=None,
-        actualUsd=None,
-        latestStatusRows={k: 0 for k in ("estimated", "actual", "included", "unknown")},
-    )
+    return {
+        "rows": 0,
+        "calls": None,
+        "unknownCallRows": 0,
+        "tokens": None,
+        "partialTokens": False,
+        "reasoning": None,
+        "cacheRead": None,
+        "cacheWrite": None,
+        "estimatedUsd": None,
+        "actualUsd": None,
+        "latestStatusRows": {
+            "estimated": 0,
+            "actual": 0,
+            "included": 0,
+            "unknown": 0,
+        },
+    }
 
 
 def add_detail(
@@ -703,8 +708,12 @@ def add_task_group(
         if acc is not None:
             acc.truncated = True
             acc.add_warning("task_buckets_folded")
+    target = groups.get(key)
+    if target is None:
+        target = new_detail_bucket()
+        groups[key] = target
     add_detail(
-        groups.setdefault(key, new_detail_bucket()),
+        target,
         row,
         total,
         row_has_tokens=row_has_tokens,
@@ -854,8 +863,14 @@ class Accumulator:
             model = "other"
             self.truncated = True
             self.add_warning("model_buckets_folded")
-        target = self.tokens_by_model.setdefault(model, empty_bucket())
-        missing = self.model_missing_components.setdefault(model, set())
+        target = self.tokens_by_model.get(model)
+        if target is None:
+            target = empty_bucket()
+            self.tokens_by_model[model] = target
+        missing = self.model_missing_components.get(model)
+        if missing is None:
+            missing = set()
+            self.model_missing_components[model] = missing
         for key, value in bucket.items():
             if value is None:
                 missing.add(key)
@@ -1744,6 +1759,30 @@ def _precompute_recent_bounds(
     return tuple(bounds), max_bound_k
 
 
+def _verified_day_bracket(day: dt.date) -> tuple[float, float, dt.date] | None:
+    """Return (lo, hi_safe, day) when [lo, hi_safe) maps linearly and
+    unambiguously to `day` via dt.date.fromtimestamp() (exact 86400s day with
+    identical UTC offset across the day and midnight boundary); otherwise
+    return None so callers fall back directly to dt.date.fromtimestamp()."""
+    try:
+        next_day = day + dt.timedelta(days=1)
+        lo = dt.datetime.combine(day, dt.time.min).timestamp()
+        hi = dt.datetime.combine(next_day, dt.time.min).timestamp()
+        if hi - lo != 86400.0:
+            return None
+        off_lo = dt.datetime.fromtimestamp(lo).astimezone().utcoffset()
+        off_mid = dt.datetime.fromtimestamp(lo + 43200.0).astimezone().utcoffset()
+        off_hi = dt.datetime.fromtimestamp(hi).astimezone().utcoffset()
+        off_prev = dt.datetime.fromtimestamp(lo - 1.0).astimezone().utcoffset()
+        if not (off_lo == off_mid == off_hi == off_prev):
+            return None
+        if dt.date.fromtimestamp(lo) != day or dt.date.fromtimestamp(hi - 1.0) != day:
+            return None
+        return (lo, hi - 1.0, day)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 def _attribute_row_span_recent(
     span_start: float,
     span_end: float,
@@ -1793,6 +1832,9 @@ def _attribute_row_span_recent(
 
     total_scaled = total_int * SHARE_SCALE
     out: list[tuple[dt.date, int, int]] = []
+    prev_dur_s = -1
+    prev_nearest = 0
+    prev_q = 0
     for day, low_f, high_f, ln, lk, hn, hk in recent_bounds:
         if day < win_first:
             continue
@@ -1804,6 +1846,29 @@ def _attribute_row_span_recent(
             break
         if total_scaled <= 0:
             out.append((day, 0, 0))
+            continue
+
+        if span_start <= low_f and high_f <= span_end and lk == 0 and hk == 0:
+            dur_s = hn - ln
+            if dur_s == prev_dur_s:
+                out.append((day, prev_nearest, prev_q))
+                continue
+            overlap_i = dur_s << common_k
+            if overlap_i <= 0:
+                continue
+            q, r = divmod(overlap_i * total_scaled, span_i)
+            two_r = r << 1
+            if two_r > span_i:
+                scaled_nearest = q + 1
+            elif two_r < span_i:
+                scaled_nearest = q
+            else:
+                scaled_nearest = q + (q & 1)
+            if dur_s > 0:
+                prev_dur_s = dur_s
+                prev_nearest = scaled_nearest
+                prev_q = q
+            out.append((day, scaled_nearest, q))
             continue
 
         low_i = ln << (common_k - lk)
@@ -1980,233 +2045,957 @@ def _scan_usage_source(
     seen = 0
     usage_capped = False
     error_context = "sessions legacy usage" if legacy_sessions else "session_model_usage"
+
+    # Pre-unpacked recent-day tables + verified non-DST day brackets for the hot loop.
+    recent_bounds, max_bound_k = recent_bounds_info
+    n_recent = len(recent_bounds)
+    rb_days = tuple(b[0] for b in recent_bounds)
+    rb_low_f = tuple(b[1] for b in recent_bounds)
+    rb_high_f = tuple(b[2] for b in recent_bounds)
+    rb_ln = tuple(b[3] for b in recent_bounds)
+    rb_lk = tuple(b[4] for b in recent_bounds)
+    rb_hn = tuple(b[5] for b in recent_bounds)
+    rb_hk = tuple(b[6] for b in recent_bounds)
+    rb_dur_int = tuple((b[5] - b[3]) if (b[4] == 0 and b[6] == 0) else -1 for b in recent_bounds)
+    today_idx = n_recent - 1
+    recent_start_ord = recent_start.toordinal()
+    recent_lo = rb_low_f[0] if n_recent else 0.0
+    recent_hi_safe = (rb_high_f[-1] - 1.0) if n_recent else -1.0
+    recent_uniform = n_recent > 0 and max_bound_k == 0
+    for idx in range(n_recent):
+        br = _verified_day_bracket(rb_days[idx])
+        if (
+            br is None
+            or br[0] != recent_lo + idx * 86400.0
+            or rb_low_f[idx] != br[0]
+            or rb_high_f[idx] != br[0] + 86400.0
+        ):
+            recent_uniform = False
+            break
+
+    # Fixed 7-slot arrays (plus O(1) difference arrays for uniform interior days) flushed once after scan.
+    recent_totals = [0] * n_recent
+    recent_floors = [0] * n_recent
+    recent_obs = [False] * n_recent
+    recent_miss = [False] * n_recent
+    recent_diff_tot = [0] * (n_recent + 1)
+    recent_diff_flr = [0] * (n_recent + 1)
+    recent_obs_diff = [0] * (n_recent + 1)
+    recent_miss_diff = [0] * (n_recent + 1)
+    today_total_scaled = 0
+    today_total_floor = 0
+
+    # Local bindings & bounded per-scan caches to eliminate per-row overhead.
+    _clamp_token = clamp_token
+    _finite_cost = finite_cost
+    _clean_epoch = clean_epoch
+    _clean_model_name = clean_model_name
+    _add_cost = _add_bounded_cost
+    _new_detail = new_detail_bucket
+    _empty_bucket = empty_bucket
+    _date_fromtimestamp = dt.date.fromtimestamp
+    _max_tok = MAX_TOKEN_VALUE
+    _max_tracked = MAX_TRACKED_BUCKETS
+    _share_scale = SHARE_SCALE
+    _fast_epoch_hi = anchor_now if anchor_now <= 4102444800.0 else 4102444800.0
+
+    stage_details = stage.details
+    det_rows: int = stage_details["rows"]
+    det_calls: int | None = stage_details["calls"]
+    det_unk_calls: int = stage_details["unknownCallRows"]
+    det_tokens: int | None = stage_details["tokens"]
+    det_partial: bool = stage_details["partialTokens"]
+    det_reas: int | None = stage_details["reasoning"]
+    det_cr: int | None = stage_details["cacheRead"]
+    det_cw: int | None = stage_details["cacheWrite"]
+    det_est: float | None = stage_details["estimatedUsd"]
+    det_act: float | None = stage_details["actualUsd"]
+    det_status = stage_details["latestStatusRows"]
+    tokens_by_model = stage.tokens_by_model
+    model_missing = stage.model_missing_components
+    task_details = stage.task_details
+    provider_details = stage.provider_details
+    provider_tokens = stage.provider_tokens
+    provider_has_tokens = stage.provider_has_tokens
+    provider_missing_tokens = stage.provider_missing_tokens
+    provider_sub_tokens = stage.provider_sub_tokens
+    today_by_model = stage.today_tokens_by_model
+    today_by_model_floor = stage.today_tokens_by_model_floor
+    stage_add_active = stage.add_active_interval
+
+    # Bounded raw-string caches (str keys only so 1/1.0/True never collide; None kept separately).
+    model_cache: dict[str, tuple[str, dict[str, int | None], set[str]]] = {}
+    none_model_entry: tuple[str, dict[str, int | None], set[str]] | None = None
+    task_cache: dict[str, dict[str, Any]] = {}
+    none_task_bucket: dict[str, Any] | None = None
+    provider_cache: dict[str, tuple[str, dict[str, Any]]] = {}
+    none_provider_entry: tuple[str, dict[str, Any]] | None = None
+
+    # Deduplicate repeated single-day active dates in O(1) (bounded at 16,384 dates).
+    seen_active_days: set[dt.date] = set()
+    warned_missing_core = False
+    warned_missing_opt = False
+
+    # Verified last-repeated historical day bracket (promoted only after 2 consecutive misses on same day).
+    cached_lo = 0.0
+    cached_hi = -1.0
+    cached_day: dt.date | None = None
+    last_miss_day: dt.date | None = None
+
+    cursor: sqlite3.Cursor | None = None
     try:
-        cursor = conn.execute(
+        cursor = conn.cursor()
+        cursor.row_factory = None
+        cursor.execute(
             f"SELECT {selection} FROM {table} LIMIT {MAX_USAGE_ROWS + 1}"
         )
-        for row in cursor:
-            seen += 1
-            if seen > MAX_USAGE_ROWS:
-                usage_capped = True
-                seen = MAX_USAGE_ROWS
+        while True:
+            batch = cursor.fetchmany(2048)
+            if not batch:
                 break
+            for row in batch:
+                seen += 1
+                if seen > MAX_USAGE_ROWS:
+                    usage_capped = True
+                    seen = MAX_USAGE_ROWS
+                    break
 
-            model = clean_model_name(row["model"])
-            input_tokens = optional_token(row, "input_tokens", source_cols, stage)
-            output_tokens = optional_token(row, "output_tokens", source_cols, stage)
-            cache_read = optional_token(row, "cache_read_tokens", source_cols, stage)
-            cache_write = optional_token(row, "cache_write_tokens", source_cols, stage)
-            reasoning_tokens = (
-                optional_token(row, "reasoning_tokens", source_cols, stage)
-                if has_reasoning_col
-                else None
-            )
-            raw_calls = row["api_call_count"]
-            parsed_calls = None if raw_calls is None else clamp_token(raw_calls, stage)
-            parsed_est_cost = finite_cost(row["estimated_cost_usd"], stage)
-            parsed_act_cost = finite_cost(row["actual_cost_usd"], stage)
+                if legacy_sessions:
+                    (
+                        sid_raw,
+                        model_raw,
+                        prov_raw,
+                        mode_raw,
+                        in_raw,
+                        out_raw,
+                        cr_raw,
+                        cw_raw,
+                        reas_raw,
+                        est_raw,
+                        act_raw,
+                        status_raw,
+                        first_raw,
+                        last_act_raw,
+                        ended_at_raw,
+                        calls_raw,
+                        task_raw,
+                    ) = row
+                else:
+                    (
+                        sid_raw,
+                        model_raw,
+                        prov_raw,
+                        mode_raw,
+                        in_raw,
+                        out_raw,
+                        cr_raw,
+                        cw_raw,
+                        reas_raw,
+                        est_raw,
+                        act_raw,
+                        status_raw,
+                        first_raw,
+                        last_raw,
+                        calls_raw,
+                        task_raw,
+                    ) = row
 
-            core_cache = (input_tokens, output_tokens, cache_read, cache_write)
-            bucket: dict[str, int | None] = {
-                "inputTokens": input_tokens,
-                "outputTokens": output_tokens,
-                "cacheReadInputTokens": cache_read,
-                "cacheCreationInputTokens": cache_write,
-                "reasoningTokens": reasoning_tokens,
-            }
-            row_has_tokens = any(v is not None for v in core_cache)
-            row_has_missing_component = any(v is None for v in core_cache)
-            total_int = sum(v for v in core_cache if v is not None)
-            if row_has_tokens:
-                stage.has_observed_tokens = True
+                # Resolve model name + (target_bucket, missing_set) with bounded cache.
+                if type(model_raw) is str:
+                    m_entry = model_cache.get(model_raw)
+                    if m_entry is not None:
+                        model, target_bucket, missing_set = m_entry
+                    else:
+                        model = _clean_model_name(model_raw)
+                        b_model = model
+                        if b_model not in tokens_by_model and len(tokens_by_model) >= _max_tracked:
+                            b_model = "other"
+                            stage.truncated = True
+                            stage.add_warning("model_buckets_folded")
+                        target_bucket = tokens_by_model.get(b_model)
+                        if target_bucket is None:
+                            target_bucket = _empty_bucket()
+                            tokens_by_model[b_model] = target_bucket
+                        missing_set = model_missing.get(b_model)
+                        if missing_set is None:
+                            missing_set = set()
+                            model_missing[b_model] = missing_set
+                        if len(model_cache) < _max_tracked:
+                            model_cache[model_raw] = (model, target_bucket, missing_set)
+                elif model_raw is None:
+                    if none_model_entry is not None:
+                        model, target_bucket, missing_set = none_model_entry
+                    else:
+                        model = "unknown"
+                        b_model = model
+                        if b_model not in tokens_by_model and len(tokens_by_model) >= _max_tracked:
+                            b_model = "other"
+                            stage.truncated = True
+                            stage.add_warning("model_buckets_folded")
+                        target_bucket = tokens_by_model.get(b_model)
+                        if target_bucket is None:
+                            target_bucket = _empty_bucket()
+                            tokens_by_model[b_model] = target_bucket
+                        missing_set = model_missing.get(b_model)
+                        if missing_set is None:
+                            missing_set = set()
+                            model_missing[b_model] = missing_set
+                        none_model_entry = (model, target_bucket, missing_set)
+                else:
+                    model = _clean_model_name(model_raw)
+                    b_model = model
+                    if b_model not in tokens_by_model and len(tokens_by_model) >= _max_tracked:
+                        b_model = "other"
+                        stage.truncated = True
+                        stage.add_warning("model_buckets_folded")
+                    target_bucket = tokens_by_model.get(b_model)
+                    if target_bucket is None:
+                        target_bucket = _empty_bucket()
+                        tokens_by_model[b_model] = target_bucket
+                    missing_set = model_missing.get(b_model)
+                    if missing_set is None:
+                        missing_set = set()
+                        model_missing[b_model] = missing_set
 
-            raw_in_missing = ("input_tokens" not in source_cols) or (row["input_tokens"] is None)
-            raw_out_missing = ("output_tokens" not in source_cols) or (row["output_tokens"] is None)
-            raw_cr_missing = ("cache_read_tokens" not in source_cols) or (row["cache_read_tokens"] is None)
-            raw_cw_missing = ("cache_write_tokens" not in source_cols) or (row["cache_write_tokens"] is None)
-            raw_reas_missing = (not has_reasoning_col) or (row["reasoning_tokens"] is None)
-            if raw_in_missing or raw_out_missing:
-                stage.truncated = True
-                stage.add_warning("missing_core_tokens")
-            if raw_cr_missing or raw_cw_missing or raw_reas_missing:
-                stage.add_warning("missing_optional_tokens")
+                # Fast-path integer token validation (exact fallback to clamp_token on edge types/ranges).
+                if in_raw is None:
+                    input_tokens = None
+                elif type(in_raw) is int and 0 <= in_raw <= _max_tok:
+                    input_tokens = in_raw
+                else:
+                    input_tokens = _clamp_token(in_raw, stage)
 
-            stage.add_tokens(model, bucket)
-            detail_kwargs = dict(
-                row_has_tokens=row_has_tokens,
-                row_has_missing_component=row_has_missing_component,
-                has_reasoning_col=has_reasoning_col,
-                has_cache_read_col=has_cache_read_col,
-                has_cache_write_col=has_cache_write_col,
-                acc=stage,
-                parsed_calls=parsed_calls,
-                calls_parsed=True,
-                parsed_reasoning=reasoning_tokens,
-                reasoning_parsed=True,
-                parsed_cache_read=cache_read,
-                cache_read_parsed=True,
-                parsed_cache_write=cache_write,
-                cache_write_parsed=True,
-                parsed_est_cost=parsed_est_cost,
-                parsed_act_cost=parsed_act_cost,
-                costs_parsed=True,
-            )
-            add_detail(stage.details, row, total_int, **detail_kwargs)
-            add_task_group(
-                stage.task_details,
-                "unknown" if row["task"] is None else (row["task"] or "ordinary"),
-                row,
-                total_int,
-                **detail_kwargs,
-            )
+                if out_raw is None:
+                    output_tokens = None
+                elif type(out_raw) is int and 0 <= out_raw <= _max_tok:
+                    output_tokens = out_raw
+                else:
+                    output_tokens = _clamp_token(out_raw, stage)
 
-            # Unified canonical provider key for BOTH providerUsage and details.providers.
-            provider = stage.resolve_provider_key(row["billing_provider"])
-            add_detail(
-                stage.provider_details.setdefault(provider, new_detail_bucket()),
-                row,
-                total_int,
-                **detail_kwargs,
-            )
-            if row_has_tokens:
-                stage.provider_has_tokens.add(provider)
-                stage.provider_tokens[provider] = stage.provider_tokens.get(provider, 0) + total_int
-            else:
-                stage.provider_tokens.setdefault(provider, 0)
-            if row_has_missing_component:
-                stage.provider_missing_tokens.add(provider)
-            mode = str(row["billing_mode"] or "")
-            if mode == "subscription_included" and row_has_tokens:
-                stage.provider_sub_tokens[provider] = stage.provider_sub_tokens.get(provider, 0) + total_int
+                if cr_raw is None:
+                    cache_read = None
+                elif type(cr_raw) is int and 0 <= cr_raw <= _max_tok:
+                    cache_read = cr_raw
+                else:
+                    cache_read = _clamp_token(cr_raw, stage)
 
-            # Resolve row timestamps.
-            if legacy_sessions:
-                raw_first = row["first_seen"]
-                first_seen = clean_epoch(raw_first, anchor_now)
-                if raw_first is not None and first_seen is None:
+                if cw_raw is None:
+                    cache_write = None
+                elif type(cw_raw) is int and 0 <= cw_raw <= _max_tok:
+                    cache_write = cw_raw
+                else:
+                    cache_write = _clamp_token(cw_raw, stage)
+
+                if reas_raw is None:
+                    reasoning_tokens = None
+                elif type(reas_raw) is int and 0 <= reas_raw <= _max_tok:
+                    reasoning_tokens = reas_raw
+                else:
+                    reasoning_tokens = _clamp_token(reas_raw, stage)
+
+                if calls_raw is None:
+                    parsed_calls = None
+                elif type(calls_raw) is int and 0 <= calls_raw <= _max_tok:
+                    parsed_calls = calls_raw
+                else:
+                    parsed_calls = _clamp_token(calls_raw, stage)
+
+                # Fast-path finite cost validation (exact fallback to finite_cost on edge types/ranges).
+                if est_raw is None:
+                    parsed_est_cost = None
+                elif type(est_raw) is float and 0.0 <= est_raw <= 1e12:
+                    parsed_est_cost = est_raw
+                elif type(est_raw) is int and 0 <= est_raw <= 1_000_000_000_000:
+                    parsed_est_cost = float(est_raw)
+                else:
+                    parsed_est_cost = _finite_cost(est_raw, stage)
+
+                if act_raw is None:
+                    parsed_act_cost = None
+                elif type(act_raw) is float and 0.0 <= act_raw <= 1e12:
+                    parsed_act_cost = act_raw
+                elif type(act_raw) is int and 0 <= act_raw <= 1_000_000_000_000:
+                    parsed_act_cost = float(act_raw)
+                else:
+                    parsed_act_cost = _finite_cost(act_raw, stage)
+
+                if (
+                    input_tokens is not None
+                    and output_tokens is not None
+                    and cache_read is not None
+                    and cache_write is not None
+                ):
+                    row_has_tokens = True
+                    row_has_missing_component = False
+                    total_int = input_tokens + output_tokens + cache_read + cache_write
+                    stage.has_observed_tokens = True
+                else:
+                    row_has_tokens = (
+                        input_tokens is not None
+                        or output_tokens is not None
+                        or cache_read is not None
+                        or cache_write is not None
+                    )
+                    row_has_missing_component = True
+                    total_int = (
+                        (input_tokens or 0)
+                        + (output_tokens or 0)
+                        + (cache_read or 0)
+                        + (cache_write or 0)
+                    )
+                    if row_has_tokens:
+                        stage.has_observed_tokens = True
+
+                if not warned_missing_core and (in_raw is None or out_raw is None):
                     stage.truncated = True
-                    stage.add_warning("invalid_timestamp")
-                last_seen = None
-                for raw_ts in (row["_last_act"], row["_ended_at"]):
-                    if raw_ts is None:
-                        continue
-                    parsed_ts = clean_epoch(raw_ts, anchor_now)
-                    if parsed_ts is None:
+                    stage.add_warning("missing_core_tokens")
+                    warned_missing_core = True
+                if not warned_missing_opt and (cr_raw is None or cw_raw is None or reas_raw is None):
+                    stage.add_warning("missing_optional_tokens")
+                    warned_missing_opt = True
+
+                # Direct model token bucket update (avoids per-row dict allocation + method call).
+                if input_tokens is None:
+                    missing_set.add("inputTokens")
+                else:
+                    prev_t = target_bucket["inputTokens"]
+                    target_bucket["inputTokens"] = input_tokens if prev_t is None else prev_t + input_tokens
+                if output_tokens is None:
+                    missing_set.add("outputTokens")
+                else:
+                    prev_t = target_bucket["outputTokens"]
+                    target_bucket["outputTokens"] = output_tokens if prev_t is None else prev_t + output_tokens
+                if cache_read is None:
+                    missing_set.add("cacheReadInputTokens")
+                else:
+                    prev_t = target_bucket["cacheReadInputTokens"]
+                    target_bucket["cacheReadInputTokens"] = cache_read if prev_t is None else prev_t + cache_read
+                if cache_write is None:
+                    missing_set.add("cacheCreationInputTokens")
+                else:
+                    prev_t = target_bucket["cacheCreationInputTokens"]
+                    target_bucket["cacheCreationInputTokens"] = cache_write if prev_t is None else prev_t + cache_write
+                if reasoning_tokens is None:
+                    missing_set.add("reasoningTokens")
+                else:
+                    prev_t = target_bucket["reasoningTokens"]
+                    target_bucket["reasoningTokens"] = reasoning_tokens if prev_t is None else prev_t + reasoning_tokens
+
+                # Resolve task detail bucket with bounded cache.
+                if task_raw is None:
+                    if none_task_bucket is not None:
+                        task_bucket = none_task_bucket
+                    else:
+                        t_key = "unknown"
+                        if t_key not in task_details and len(task_details) >= _max_tracked:
+                            t_key = "other"
+                            stage.truncated = True
+                            stage.add_warning("task_buckets_folded")
+                        task_bucket = task_details.get(t_key)
+                        if task_bucket is None:
+                            task_bucket = _new_detail()
+                            task_details[t_key] = task_bucket
+                        none_task_bucket = task_bucket
+                elif type(task_raw) is str:
+                    task_bucket = task_cache.get(task_raw)
+                    if task_bucket is None:
+                        t_key = _clean_model_name(task_raw or "ordinary")[:64].strip() or "unknown"
+                        if t_key not in task_details and len(task_details) >= _max_tracked:
+                            t_key = "other"
+                            stage.truncated = True
+                            stage.add_warning("task_buckets_folded")
+                        task_bucket = task_details.get(t_key)
+                        if task_bucket is None:
+                            task_bucket = _new_detail()
+                            task_details[t_key] = task_bucket
+                        if len(task_cache) < _max_tracked:
+                            task_cache[task_raw] = task_bucket
+                else:
+                    t_key = _clean_model_name(task_raw or "ordinary")[:64].strip() or "unknown"
+                    if t_key not in task_details and len(task_details) >= _max_tracked:
+                        t_key = "other"
+                        stage.truncated = True
+                        stage.add_warning("task_buckets_folded")
+                    task_bucket = task_details.get(t_key)
+                    if task_bucket is None:
+                        task_bucket = _new_detail()
+                        task_details[t_key] = task_bucket
+
+                # Unified canonical provider key + detail bucket with bounded cache.
+                if type(prov_raw) is str:
+                    p_entry = provider_cache.get(prov_raw)
+                    if p_entry is not None:
+                        provider, prov_bucket = p_entry
+                    else:
+                        provider = stage.resolve_provider_key(prov_raw)
+                        prov_bucket = provider_details.get(provider)
+                        if prov_bucket is None:
+                            prov_bucket = _new_detail()
+                            provider_details[provider] = prov_bucket
+                        if len(provider_cache) < _max_tracked:
+                            provider_cache[prov_raw] = (provider, prov_bucket)
+                elif prov_raw is None:
+                    if none_provider_entry is not None:
+                        provider, prov_bucket = none_provider_entry
+                    else:
+                        provider = stage.resolve_provider_key(None)
+                        prov_bucket = provider_details.get(provider)
+                        if prov_bucket is None:
+                            prov_bucket = _new_detail()
+                            provider_details[provider] = prov_bucket
+                        none_provider_entry = (provider, prov_bucket)
+                else:
+                    provider = stage.resolve_provider_key(prov_raw)
+                    prov_bucket = provider_details.get(provider)
+                    if prov_bucket is None:
+                        prov_bucket = _new_detail()
+                        provider_details[provider] = prov_bucket
+
+                # Shared detail update across totals, task, and provider buckets.
+                add_est = parsed_est_cost is not None and (parsed_est_cost > 0 or status_raw == "estimated")
+                add_act = parsed_act_cost is not None and (parsed_act_cost > 0 or status_raw == "actual")
+                if status_raw == "estimated":
+                    status_key = "estimated" if parsed_est_cost is not None else "unknown"
+                elif status_raw == "actual":
+                    status_key = "actual" if parsed_act_cost is not None else "unknown"
+                elif status_raw == "included":
+                    status_key = "included"
+                else:
+                    status_key = "unknown"
+
+                # Update hoisted totals locals + task & provider detail buckets.
+                det_rows += 1
+                if parsed_calls is not None:
+                    det_calls = parsed_calls if det_calls is None else det_calls + parsed_calls
+                else:
+                    det_unk_calls += 1
+                if row_has_tokens:
+                    det_tokens = total_int if det_tokens is None else det_tokens + total_int
+                if row_has_missing_component:
+                    det_partial = True
+                if reasoning_tokens is not None:
+                    det_reas = reasoning_tokens if det_reas is None else det_reas + reasoning_tokens
+                if cache_read is not None:
+                    det_cr = cache_read if det_cr is None else det_cr + cache_read
+                if cache_write is not None:
+                    det_cw = cache_write if det_cw is None else det_cw + cache_write
+                if add_est:
+                    new_usd = (0.0 if det_est is None else det_est) + parsed_est_cost
+                    if new_usd <= 1e12:
+                        det_est = new_usd
+                    else:
+                        det_est = _add_cost(det_est, parsed_est_cost, stage)
+                if add_act:
+                    new_usd = (0.0 if det_act is None else det_act) + parsed_act_cost
+                    if new_usd <= 1e12:
+                        det_act = new_usd
+                    else:
+                        det_act = _add_cost(det_act, parsed_act_cost, stage)
+                det_status[status_key] += 1
+
+                for db in (task_bucket, prov_bucket):
+                    db["rows"] += 1
+                    if parsed_calls is not None:
+                        prev_c = db["calls"]
+                        db["calls"] = parsed_calls if prev_c is None else prev_c + parsed_calls
+                    else:
+                        db["unknownCallRows"] += 1
+                    if row_has_tokens:
+                        prev_tk = db["tokens"]
+                        db["tokens"] = total_int if prev_tk is None else prev_tk + total_int
+                    if row_has_missing_component:
+                        db["partialTokens"] = True
+                    if reasoning_tokens is not None:
+                        prev_r = db["reasoning"]
+                        db["reasoning"] = reasoning_tokens if prev_r is None else prev_r + reasoning_tokens
+                    if cache_read is not None:
+                        prev_cr = db["cacheRead"]
+                        db["cacheRead"] = cache_read if prev_cr is None else prev_cr + cache_read
+                    if cache_write is not None:
+                        prev_cw = db["cacheWrite"]
+                        db["cacheWrite"] = cache_write if prev_cw is None else prev_cw + cache_write
+                    if add_est:
+                        prev_usd = db["estimatedUsd"]
+                        new_usd = (0.0 if prev_usd is None else prev_usd) + parsed_est_cost
+                        if new_usd <= 1e12:
+                            db["estimatedUsd"] = new_usd
+                        else:
+                            db["estimatedUsd"] = _add_cost(prev_usd, parsed_est_cost, stage)
+                    if add_act:
+                        prev_usd = db["actualUsd"]
+                        new_usd = (0.0 if prev_usd is None else prev_usd) + parsed_act_cost
+                        if new_usd <= 1e12:
+                            db["actualUsd"] = new_usd
+                        else:
+                            db["actualUsd"] = _add_cost(prev_usd, parsed_act_cost, stage)
+                    db["latestStatusRows"][status_key] += 1
+
+                if row_has_tokens:
+                    provider_has_tokens.add(provider)
+                    provider_tokens[provider] = provider_tokens.get(provider, 0) + total_int
+                elif provider not in provider_tokens:
+                    provider_tokens[provider] = 0
+                if row_has_missing_component:
+                    provider_missing_tokens.add(provider)
+                if mode_raw == "subscription_included" and row_has_tokens:
+                    provider_sub_tokens[provider] = provider_sub_tokens.get(provider, 0) + total_int
+
+                # Resolve row timestamps with fast path for normal numeric epochs.
+                if legacy_sessions:
+                    if type(first_raw) is float and 0.0 <= first_raw <= _fast_epoch_hi:
+                        first_seen = first_raw
+                    elif type(first_raw) is int and 0 <= first_raw <= _fast_epoch_hi:
+                        first_seen = float(first_raw)
+                    elif first_raw is None:
+                        first_seen = None
+                    else:
+                        first_seen = _clean_epoch(first_raw, anchor_now)
+                        if first_seen is None:
+                            stage.truncated = True
+                            stage.add_warning("invalid_timestamp")
+                    last_seen = None
+                    for raw_ts in (last_act_raw, ended_at_raw):
+                        if raw_ts is None:
+                            continue
+                        if type(raw_ts) is float and 0.0 <= raw_ts <= _fast_epoch_hi:
+                            parsed_ts = raw_ts
+                        elif type(raw_ts) is int and 0 <= raw_ts <= _fast_epoch_hi:
+                            parsed_ts = float(raw_ts)
+                        else:
+                            parsed_ts = _clean_epoch(raw_ts, anchor_now)
+                        if parsed_ts is None:
+                            stage.truncated = True
+                            stage.add_warning("invalid_timestamp")
+                        elif last_seen is None:
+                            last_seen = parsed_ts
+                    if last_seen is None:
+                        last_seen = first_seen
+                else:
+                    if type(first_raw) is float and 0.0 <= first_raw <= _fast_epoch_hi:
+                        first_seen = first_raw
+                    elif type(first_raw) is int and 0 <= first_raw <= _fast_epoch_hi:
+                        first_seen = float(first_raw)
+                    elif first_raw is None:
+                        first_seen = None
+                    else:
+                        first_seen = _clean_epoch(first_raw, anchor_now)
+
+                    if type(last_raw) is float and 0.0 <= last_raw <= _fast_epoch_hi:
+                        last_seen = last_raw
+                    elif type(last_raw) is int and 0 <= last_raw <= _fast_epoch_hi:
+                        last_seen = float(last_raw)
+                    elif last_raw is None:
+                        last_seen = None
+                    else:
+                        last_seen = _clean_epoch(last_raw, anchor_now)
+
+                    if (first_raw is not None and first_seen is None) or (
+                        last_raw is not None and last_seen is None
+                    ):
                         stage.truncated = True
                         stage.add_warning("invalid_timestamp")
-                    elif last_seen is None:
-                        last_seen = parsed_ts
-                if last_seen is None:
-                    last_seen = first_seen
-            else:
-                raw_first = row["first_seen"]
-                raw_last = row["last_seen"]
-                first_seen = clean_epoch(raw_first, anchor_now)
-                last_seen = clean_epoch(raw_last, anchor_now)
-                if (raw_first is not None and first_seen is None) or (
-                    raw_last is not None and last_seen is None
+
+                span_start: float | None = None
+                span_end: float | None = None
+                row_first_day: dt.date | None = None
+                row_last_day: dt.date | None = None
+                first_recent_idx = -1
+                last_recent_idx = -1
+                if first_seen is not None and last_seen is not None:
+                    span_start = first_seen
+                    span_end = last_seen if last_seen >= first_seen else first_seen
+                elif first_seen is not None:
+                    span_start = span_end = first_seen
+                elif last_seen is not None:
+                    span_start = span_end = last_seen
+
+                if span_start is not None:
+                    if recent_uniform and recent_lo <= span_start < recent_hi_safe:
+                        d_off = int((span_start - recent_lo) // 86400.0)
+                        if 0 <= d_off < n_recent and rb_low_f[d_off] <= span_start < rb_high_f[d_off] - 1.0:
+                            row_first_day = rb_days[d_off]
+                            first_recent_idx = d_off
+                        else:
+                            row_first_day = _date_fromtimestamp(span_start)
+                    elif cached_lo <= span_start < cached_hi:
+                        row_first_day = cached_day
+                    else:
+                        row_first_day = _date_fromtimestamp(span_start)
+                        if row_first_day == last_miss_day:
+                            br = _verified_day_bracket(row_first_day)
+                            if br is not None:
+                                cached_lo, cached_hi, cached_day = br
+                        else:
+                            last_miss_day = row_first_day
+
+                    if span_end == span_start:
+                        row_last_day = row_first_day
+                        last_recent_idx = first_recent_idx
+                    elif recent_uniform and recent_lo <= span_end < recent_hi_safe:
+                        d_off = int((span_end - recent_lo) // 86400.0)
+                        if 0 <= d_off < n_recent and rb_low_f[d_off] <= span_end < rb_high_f[d_off] - 1.0:
+                            row_last_day = rb_days[d_off]
+                            last_recent_idx = d_off
+                        else:
+                            row_last_day = _date_fromtimestamp(span_end)
+                    elif cached_lo <= span_end < cached_hi:
+                        row_last_day = cached_day
+                    else:
+                        row_last_day = _date_fromtimestamp(span_end)
+                        if row_last_day == last_miss_day:
+                            br = _verified_day_bracket(row_last_day)
+                            if br is not None:
+                                cached_lo, cached_hi, cached_day = br
+                        else:
+                            last_miss_day = row_last_day
+
+                if not row_has_tokens:
+                    # Cost-only / missing-token row (including reasoning-only with NULL core/cache):
+                    # track per-day missing token coverage without fabricating zero tokens or
+                    # inflating activeDays (#6.11, R3 #3).
+                    if row_first_day is not None and row_last_day is not None:
+                        for d in _recent_days_in_span(row_first_day, row_last_day, recent_start, anchor_today):
+                            stage.days_with_missing_tokens.add(d)
+                    elif can_use_message_weights:
+                        session = sid_raw if type(sid_raw) is str else str(sid_raw or "")
+                        if session:
+                            _need_session_weights(session)
+                            pending_undated_missing_sessions.add(session)
+                    continue
+
+                if row_first_day is not None and row_last_day is not None:
+                    if row_first_day == row_last_day:
+                        # Single-day row: 100% on that day — skip message_day_weights() (#6.14).
+                        if total_int > 0 and row_first_day not in seen_active_days:
+                            if len(seen_active_days) < 16384:
+                                seen_active_days.add(row_first_day)
+                            stage_add_active(row_first_day, row_first_day)
+                        if first_recent_idx >= 0:
+                            idx = first_recent_idx
+                            recent_obs[idx] = True
+                            if row_has_missing_component:
+                                recent_miss[idx] = True
+                            if total_int > 0:
+                                exact = total_int * _share_scale
+                                recent_totals[idx] += exact
+                                recent_floors[idx] += exact
+                                if idx == today_idx:
+                                    today_by_model[model] = today_by_model.get(model, 0) + exact
+                                    today_by_model_floor[model] = today_by_model_floor.get(model, 0) + exact
+                                    today_total_scaled += exact
+                                    today_total_floor += exact
+                        elif recent_start <= row_first_day <= anchor_today:
+                            idx = row_first_day.toordinal() - recent_start_ord
+                            recent_obs[idx] = True
+                            if row_has_missing_component:
+                                recent_miss[idx] = True
+                            if total_int > 0:
+                                exact = total_int * _share_scale
+                                recent_totals[idx] += exact
+                                recent_floors[idx] += exact
+                                if idx == today_idx:
+                                    today_by_model[model] = today_by_model.get(model, 0) + exact
+                                    today_by_model_floor[model] = today_by_model_floor.get(model, 0) + exact
+                                    today_total_scaled += exact
+                                    today_total_floor += exact
+                    elif row_last_day < recent_start or row_first_day > anchor_today:
+                        # Multi-day row completely outside recent 7-day window: cannot affect
+                        # today or recentDays; record only observed boundary days when total > 0 (#6.11, #6.14).
+                        if total_int > 0:
+                            if row_first_day not in seen_active_days:
+                                if len(seen_active_days) < 16384:
+                                    seen_active_days.add(row_first_day)
+                                stage_add_active(row_first_day, row_first_day)
+                            if row_last_day not in seen_active_days:
+                                if len(seen_active_days) < 16384:
+                                    seen_active_days.add(row_last_day)
+                                stage_add_active(row_last_day, row_last_day)
+                    elif can_use_message_weights and (
+                        session := (sid_raw if type(sid_raw) is str else str(sid_raw or ""))
+                    ):
+                        # Multi-day row overlapping [recent_start, anchor_today]: defer to message_day_weights().
+                        _need_session_weights(session)
+                        buffered_multiday.append(
+                            (
+                                session,
+                                model,
+                                total_int,
+                                row_has_missing_component,
+                                span_start,
+                                span_end,
+                                row_first_day,
+                                row_last_day,
+                            )
+                        )
+                    else:
+                        # Inlined span fallback directly into fixed recent-day arrays (exact IEEE-754 binary ratio).
+                        if total_int > 0:
+                            if row_first_day not in seen_active_days:
+                                if len(seen_active_days) < 16384:
+                                    seen_active_days.add(row_first_day)
+                                stage_add_active(row_first_day, row_first_day)
+                            if row_last_day not in seen_active_days:
+                                if len(seen_active_days) < 16384:
+                                    seen_active_days.add(row_last_day)
+                                stage_add_active(row_last_day, row_last_day)
+
+                        if span_end <= span_start:
+                            if recent_start <= row_first_day <= anchor_today:
+                                idx = row_first_day.toordinal() - recent_start_ord
+                                recent_obs[idx] = True
+                                if row_has_missing_component:
+                                    recent_miss[idx] = True
+                                if total_int > 0:
+                                    exact = total_int * _share_scale
+                                    recent_totals[idx] += exact
+                                    recent_floors[idx] += exact
+                                    if idx == today_idx:
+                                        today_by_model[model] = today_by_model.get(model, 0) + exact
+                                        today_by_model_floor[model] = today_by_model_floor.get(model, 0) + exact
+                                        today_total_scaled += exact
+                                        today_total_floor += exact
+                        else:
+                            sn, sd = span_start.as_integer_ratio()
+                            en, ed = span_end.as_integer_ratio()
+                            sk = sd.bit_length() - 1
+                            ek = ed.bit_length() - 1
+                            common_k = sk if sk >= ek else ek
+                            if max_bound_k > common_k:
+                                common_k = max_bound_k
+
+                            start_i = sn << (common_k - sk)
+                            end_i = en << (common_k - ek)
+                            span_i = end_i - start_i
+                            if span_i <= 0:
+                                if recent_start <= row_first_day <= anchor_today:
+                                    idx = row_first_day.toordinal() - recent_start_ord
+                                    recent_obs[idx] = True
+                                    if row_has_missing_component:
+                                        recent_miss[idx] = True
+                                    if total_int > 0:
+                                        exact = total_int * _share_scale
+                                        recent_totals[idx] += exact
+                                        recent_floors[idx] += exact
+                                        if idx == today_idx:
+                                            today_by_model[model] = today_by_model.get(model, 0) + exact
+                                            today_by_model_floor[model] = today_by_model_floor.get(model, 0) + exact
+                                            today_total_scaled += exact
+                                            today_total_floor += exact
+                            else:
+                                i_lo = first_recent_idx if first_recent_idx >= 0 else (row_first_day.toordinal() - recent_start_ord)
+                                if i_lo < 0:
+                                    i_lo = 0
+                                i_hi = last_recent_idx if last_recent_idx >= 0 else (row_last_day.toordinal() - recent_start_ord)
+                                if i_hi >= n_recent:
+                                    i_hi = n_recent - 1
+
+                                total_scaled = total_int * _share_scale
+                                if (
+                                    recent_uniform
+                                    and total_scaled > 0
+                                    and i_lo < i_hi
+                                    and span_start < rb_high_f[i_lo]
+                                    and span_end > rb_low_f[i_hi]
+                                ):
+                                    # Fast O(1) path for uniform 86400s recent days:
+                                    # boundary day i_lo + O(1) difference-array range (i_lo+1..i_hi-1) + boundary day i_hi.
+                                    low_i = rb_ln[i_lo] << common_k
+                                    high_i = rb_hn[i_lo] << common_k
+                                    o_lo = start_i if start_i > low_i else low_i
+                                    q, r = divmod((high_i - o_lo) * total_scaled, span_i)
+                                    two_r = r << 1
+                                    scaled_nearest = (
+                                        q + 1 if two_r > span_i else (q if two_r < span_i else q + (q & 1))
+                                    )
+                                    recent_obs[i_lo] = True
+                                    if row_has_missing_component:
+                                        recent_miss[i_lo] = True
+                                    if scaled_nearest > 0:
+                                        recent_totals[i_lo] += scaled_nearest
+                                    if q > 0:
+                                        recent_floors[i_lo] += q
+
+                                    mid_lo = i_lo + 1
+                                    if mid_lo < i_hi:
+                                        q, r = divmod((86400 << common_k) * total_scaled, span_i)
+                                        two_r = r << 1
+                                        scaled_nearest = (
+                                            q + 1 if two_r > span_i else (q if two_r < span_i else q + (q & 1))
+                                        )
+                                        recent_obs_diff[mid_lo] += 1
+                                        recent_obs_diff[i_hi] -= 1
+                                        if row_has_missing_component:
+                                            recent_miss_diff[mid_lo] += 1
+                                            recent_miss_diff[i_hi] -= 1
+                                        if scaled_nearest > 0:
+                                            recent_diff_tot[mid_lo] += scaled_nearest
+                                            recent_diff_tot[i_hi] -= scaled_nearest
+                                        if q > 0:
+                                            recent_diff_flr[mid_lo] += q
+                                            recent_diff_flr[i_hi] -= q
+
+                                    low_i = rb_ln[i_hi] << common_k
+                                    high_i = rb_hn[i_hi] << common_k
+                                    o_hi = end_i if end_i < high_i else high_i
+                                    q, r = divmod((o_hi - low_i) * total_scaled, span_i)
+                                    two_r = r << 1
+                                    scaled_nearest = (
+                                        q + 1 if two_r > span_i else (q if two_r < span_i else q + (q & 1))
+                                    )
+                                    recent_obs[i_hi] = True
+                                    if row_has_missing_component:
+                                        recent_miss[i_hi] = True
+                                    if scaled_nearest > 0:
+                                        recent_totals[i_hi] += scaled_nearest
+                                    if q > 0:
+                                        recent_floors[i_hi] += q
+                                    if i_hi == today_idx:
+                                        if scaled_nearest > 0:
+                                            today_by_model[model] = today_by_model.get(model, 0) + scaled_nearest
+                                            today_total_scaled += scaled_nearest
+                                        if q > 0:
+                                            today_by_model_floor[model] = today_by_model_floor.get(model, 0) + q
+                                            today_total_floor += q
+                                else:
+                                    prev_dur_s = -1
+                                    prev_nearest = 0
+                                    prev_q = 0
+                                    for idx in range(i_lo, i_hi + 1):
+                                        low_f = rb_low_f[idx]
+                                        high_f = rb_high_f[idx]
+                                        if high_f <= span_start:
+                                            continue
+                                        if low_f >= span_end:
+                                            break
+                                        if total_scaled <= 0:
+                                            recent_obs[idx] = True
+                                            if row_has_missing_component:
+                                                recent_miss[idx] = True
+                                            continue
+
+                                        if span_start <= low_f and high_f <= span_end:
+                                            dur_s = rb_dur_int[idx]
+                                            if dur_s == prev_dur_s:
+                                                scaled_nearest = prev_nearest
+                                                q = prev_q
+                                            else:
+                                                if dur_s > 0:
+                                                    overlap_i = dur_s << common_k
+                                                else:
+                                                    overlap_i = (
+                                                        (rb_hn[idx] << (common_k - rb_hk[idx]))
+                                                        - (rb_ln[idx] << (common_k - rb_lk[idx]))
+                                                    )
+                                                if overlap_i <= 0:
+                                                    continue
+                                                q, r = divmod(overlap_i * total_scaled, span_i)
+                                                two_r = r << 1
+                                                if two_r > span_i:
+                                                    scaled_nearest = q + 1
+                                                elif two_r < span_i:
+                                                    scaled_nearest = q
+                                                else:
+                                                    scaled_nearest = q + (q & 1)
+                                                if dur_s > 0:
+                                                    prev_dur_s = dur_s
+                                                    prev_nearest = scaled_nearest
+                                                    prev_q = q
+                                        else:
+                                            low_i = rb_ln[idx] << (common_k - rb_lk[idx])
+                                            high_i = rb_hn[idx] << (common_k - rb_hk[idx])
+                                            o_lo = start_i if start_i > low_i else low_i
+                                            o_hi = end_i if end_i < high_i else high_i
+                                            overlap_i = o_hi - o_lo
+                                            if overlap_i <= 0:
+                                                continue
+                                            q, r = divmod(overlap_i * total_scaled, span_i)
+                                            two_r = r << 1
+                                            if two_r > span_i:
+                                                scaled_nearest = q + 1
+                                            elif two_r < span_i:
+                                                scaled_nearest = q
+                                            else:
+                                                scaled_nearest = q + (q & 1)
+
+                                        recent_obs[idx] = True
+                                        if row_has_missing_component:
+                                            recent_miss[idx] = True
+                                        if scaled_nearest > 0:
+                                            recent_totals[idx] += scaled_nearest
+                                        if q > 0:
+                                            recent_floors[idx] += q
+                                        if idx == today_idx:
+                                            if scaled_nearest > 0:
+                                                today_by_model[model] = today_by_model.get(model, 0) + scaled_nearest
+                                                today_total_scaled += scaled_nearest
+                                            if q > 0:
+                                                today_by_model_floor[model] = today_by_model_floor.get(model, 0) + q
+                                                today_total_floor += q
+                elif can_use_message_weights and (
+                    session := (sid_raw if type(sid_raw) is str else str(sid_raw or ""))
                 ):
+                    # Undated row: aggregate in-flight by (session, model) and resolve after message_day_weights().
+                    _need_session_weights(session)
+                    pending_undated_observed_sessions.add(session)
+                    if row_has_missing_component:
+                        pending_undated_missing_sessions.add(session)
+                    if total_int > 0:
+                        model_map = pending_undated_tokens.get(session)
+                        if model_map is None:
+                            model_map = {}
+                            pending_undated_tokens[session] = model_map
+                        model_map[model] = model_map.get(model, 0) + total_int
+                else:
+                    # Undated usage row with no message-day evidence: retain in
+                    # historical totals only and mark daily coverage incomplete.
                     stage.truncated = True
                     stage.add_warning("invalid_timestamp")
-
-            span_start: float | None = None
-            span_end: float | None = None
-            row_first_day: dt.date | None = None
-            row_last_day: dt.date | None = None
-            if first_seen is not None and last_seen is not None:
-                span_start = first_seen
-                span_end = last_seen if last_seen >= first_seen else first_seen
-                row_first_day = dt.date.fromtimestamp(span_start)
-                row_last_day = dt.date.fromtimestamp(span_end)
-            elif first_seen is not None:
-                span_start = span_end = first_seen
-                row_first_day = row_last_day = dt.date.fromtimestamp(first_seen)
-            elif last_seen is not None:
-                span_start = span_end = last_seen
-                row_first_day = row_last_day = dt.date.fromtimestamp(last_seen)
-
-            session = str(row["session_id"] or "")
-
-            if not row_has_tokens:
-                # Cost-only / missing-token row (including reasoning-only with NULL core/cache):
-                # track per-day missing token coverage without fabricating zero tokens or
-                # inflating activeDays (#6.11, R3 #3).
-                if row_first_day is not None and row_last_day is not None:
-                    for d in _recent_days_in_span(row_first_day, row_last_day, recent_start, anchor_today):
-                        stage.days_with_missing_tokens.add(d)
-                elif can_use_message_weights and session:
-                    _need_session_weights(session)
-                    pending_undated_missing_sessions.add(session)
-                continue
-
-            if row_first_day is not None and row_last_day is not None:
-                if row_first_day == row_last_day:
-                    # Single-day row: 100% on that day — skip message_day_weights() (#6.14).
-                    if total_int > 0:
-                        stage.add_active_interval(row_first_day, row_first_day)
-                    if recent_start <= row_first_day <= anchor_today:
-                        stage.days_with_observed_tokens.add(row_first_day)
-                        if row_has_missing_component:
-                            stage.days_with_missing_tokens.add(row_first_day)
-                        if total_int > 0:
-                            exact = total_int * SHARE_SCALE
-                            stage.add_day(row_first_day, exact, floor_scaled_tokens=exact)
-                            if row_first_day == anchor_today:
-                                stage.add_today_model(model, exact, floor_scaled_tokens=exact)
-                elif row_last_day < recent_start or row_first_day > anchor_today:
-                    # Multi-day row completely outside recent 7-day window: cannot affect
-                    # today or recentDays; record only observed boundary days when total > 0 (#6.11, #6.14).
-                    if total_int > 0:
-                        stage.add_active_interval(row_first_day, row_first_day)
-                        stage.add_active_interval(row_last_day, row_last_day)
-                elif can_use_message_weights and session:
-                    # Multi-day row overlapping [recent_start, anchor_today]: defer to message_day_weights().
-                    assert span_start is not None and span_end is not None
-                    _need_session_weights(session)
-                    buffered_multiday.append(
-                        (
-                            session,
-                            model,
-                            total_int,
-                            row_has_missing_component,
-                            span_start,
-                            span_end,
-                            row_first_day,
-                            row_last_day,
-                        )
-                    )
-                else:
-                    assert span_start is not None and span_end is not None
-                    _apply_span_fallback(
-                        stage,
-                        model,
-                        total_int,
-                        row_has_missing_component,
-                        span_start,
-                        span_end,
-                        row_first_day,
-                        row_last_day,
-                        recent_start,
-                        anchor_today,
-                        recent_bounds_info,
-                    )
-            elif can_use_message_weights and session:
-                # Undated row: aggregate in-flight by (session, model) and resolve after message_day_weights().
-                _need_session_weights(session)
-                pending_undated_observed_sessions.add(session)
-                if row_has_missing_component:
-                    pending_undated_missing_sessions.add(session)
-                if total_int > 0:
-                    model_map = pending_undated_tokens.setdefault(session, {})
-                    model_map[model] = model_map.get(model, 0) + total_int
-            else:
-                # Undated usage row with no message-day evidence: retain in
-                # historical totals only and mark daily coverage incomplete.
-                stage.truncated = True
-                stage.add_warning("invalid_timestamp")
+            if usage_capped:
+                break
     except sqlite3.Error as error:
         _record_sqlite_error(acc, error, error_context)
         return False
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except sqlite3.Error:
+                pass
+
+    # Flush hoisted totals and fixed recent-day arrays into `stage` once after streaming scan.
+    stage_details["rows"] = det_rows
+    stage_details["calls"] = det_calls
+    stage_details["unknownCallRows"] = det_unk_calls
+    stage_details["tokens"] = det_tokens
+    stage_details["partialTokens"] = det_partial
+    stage_details["reasoning"] = det_reas
+    stage_details["cacheRead"] = det_cr
+    stage_details["cacheWrite"] = det_cw
+    stage_details["estimatedUsd"] = det_est
+    stage_details["actualUsd"] = det_act
+
+    run_tot = 0
+    run_flr = 0
+    run_obs = 0
+    run_miss = 0
+    for idx in range(n_recent):
+        run_tot += recent_diff_tot[idx]
+        run_flr += recent_diff_flr[idx]
+        run_obs += recent_obs_diff[idx]
+        run_miss += recent_miss_diff[idx]
+        d = rb_days[idx]
+        if recent_obs[idx] or run_obs > 0:
+            stage.days_with_observed_tokens.add(d)
+        if recent_miss[idx] or run_miss > 0:
+            stage.days_with_missing_tokens.add(d)
+        rt = recent_totals[idx] + run_tot
+        if rt > 0:
+            stage.tokens_by_day[d] = stage.tokens_by_day.get(d, 0) + rt
+        rf = recent_floors[idx] + run_flr
+        if rf > 0:
+            stage.tokens_by_day_floor[d] = stage.tokens_by_day_floor.get(d, 0) + rf
+    stage.today_total_tokens_scaled += today_total_scaled
+    stage.today_total_tokens_floor_scaled += today_total_floor
 
     if usage_capped or sessions_capped:
         stage.truncated = True
