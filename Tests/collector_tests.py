@@ -2370,32 +2370,67 @@ def run_all() -> int:
         def probe_quota_parent() -> tuple[str, bool]:
             """Return `(parent_dir, sandbox_blocks_root_openat)` for quota_io filesystem tests.
 
-            On a normal host/CI runner, `quota_io.directory()` walks from `/` cleanly.
-            Under a macOS Seatbelt sandbox that blocks `openat('/', 'Users'|'private')` with
-            EPERM, tests still exercise the exact same `O_NOFOLLOW` + `fstat` + `verify()` logic
-            anchored at the private test root instead of failing on the sandbox boundary.
+            Probes raw `os.open` from `/` directly (never calling `quota_io.directory()`),
+            so real bugs in `quota_io.directory()` are never hidden behind a test fallback.
+            `sandbox_blocks_root_openat` is True ONLY if the kernel/Seatbelt rejects raw
+            `openat('/', ...)` with EPERM.
             """
+            import errno as _errno
+            import stat as _stat
+
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            euid = os.geteuid()
+            saw_eperm = False
             for cand in (os.path.realpath(tempfile.gettempdir()), os.path.realpath(str(REPO_ROOT))):
+                p = Path(cand)
+                if not p.is_absolute():
+                    continue
+                fds: list[int] = []
                 try:
-                    with hu.quota_io.directory(cand, create=False):
+                    root_fd = os.open("/", flags)
+                    fds.append(root_fd)
+                    s_root = os.fstat(root_fd)
+                    if s_root.st_mode & 0o022 or s_root.st_uid not in (0, euid):
+                        continue
+                    ok = True
+                    for idx_part, part in enumerate(p.parts[1:]):
+                        fd = os.open(part, flags, dir_fd=fds[-1])
+                        fds.append(fd)
+                        st = os.fstat(fd)
+                        is_final = idx_part == len(p.parts) - 2
+                        allowed_uids = (euid,) if is_final else (0, euid)
+                        if not _stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022) or st.st_uid not in allowed_uids:
+                            ok = False
+                            break
+                    if ok:
                         return cand, False
-                except PermissionError:
+                except OSError as exc:
+                    if exc.errno == _errno.EPERM:
+                        saw_eperm = True
                     continue
-                except OSError:
-                    continue
-            return os.path.realpath(tempfile.gettempdir()), True
+                finally:
+                    for fd in reversed(fds):
+                        os.close(fd)
+            return os.path.realpath(tempfile.gettempdir()), saw_eperm
 
         quota_parent, sandbox_blocks_root_openat = probe_quota_parent()
 
         @_contextmanager
         def _scoped_nofollow_directory(base_root: str):
-            """Test-only directory() wrapper used ONLY when Seatbelt blocks openat from `/`."""
+            """Test-only directory() wrapper used ONLY when Seatbelt blocks raw openat from `/` with EPERM."""
             base_path = Path(base_root)
             real_directory = hu.quota_io.directory
 
             @_contextmanager
             def _dir_impl(path, create=False):
-                p = Path(path)
+                raw_path = os.fspath(path)
+                if isinstance(raw_path, bytes):
+                    if b"\x00" in raw_path:
+                        raise OSError("unsafe path")
+                    raw_path = os.fsdecode(raw_path)
+                if not raw_path or "\x00" in raw_path:
+                    raise OSError("unsafe path")
+                p = Path(raw_path)
                 if not p.is_absolute() or ".." in p.parts:
                     raise OSError("unsafe path")
                 rel = p.relative_to(base_path)
@@ -2416,12 +2451,16 @@ def run_all() -> int:
                     _check(fds[-1])
                     for name in rel.parts:
                         parent = fds[-1]
-                        if create:
+                        try:
+                            fd = os.open(name, flags, dir_fd=parent)
+                        except FileNotFoundError:
+                            if not create:
+                                raise
                             try:
                                 os.mkdir(name, 0o700, dir_fd=parent)
                             except FileExistsError:
                                 pass
-                        fd = os.open(name, flags, dir_fd=parent)
+                            fd = os.open(name, flags, dir_fd=parent)
                         fds.append(fd)
                         _check(fd)
                         edges.append((parent, name, fd))
@@ -2792,12 +2831,9 @@ def run_all() -> int:
             if proc_lim.returncode == 0:
                 cli_lim = json.loads(proc_lim.stdout)
                 accounts_ok = (
-                    isinstance(cli_lim.get("accounts"), list)
-                    if sandbox_blocks_root_openat
-                    else (
-                        len(cli_lim["accounts"]) == 1
-                        and cli_lim["accounts"][0]["provider"] == "openrouter"
-                    )
+                    len(cli_lim.get("accounts") or []) == 1
+                    and cli_lim["accounts"][0]["provider"] == "openrouter"
+                    and cli_lim["accounts"][0]["remainingUsd"] == 25.5
                 )
                 expect(
                     cli_lim["id"] == "hermes"
@@ -2807,7 +2843,7 @@ def run_all() -> int:
                     and cli_lim["details"]["truncated"] is False
                     and cli_lim["details"]["stores"] == {"found": 0, "scanned": 0, "failed": 0}
                     and accounts_ok,
-                    f"Tier 3 #4c: CLI --limits-only output cleanly decodable ({cli_lim['details']}, accounts={len(cli_lim.get('accounts') or [])})",
+                    f"Tier 3 #4c: CLI --limits-only output cleanly loaded openrouter account ({cli_lim['details']}, accounts={cli_lim.get('accounts')})",
                 )
 
         print("Tier 3 #5: modelUsage.reasoningTokens, details.totals.cacheWrite, stage-1 folding, and reasoning-only rows")
@@ -3093,6 +3129,727 @@ def run_all() -> int:
                 and rec_multi["details"]["truncated"] is False,
                 f"Tier 3 #9: multi-store aggregation merged all fields cleanly "
                 f"(stores={rec_multi['details']['stores'] if rec_multi else None}, mu={rec_multi['modelUsage'] if rec_multi else None}, tot={rec_multi['details']['totals'] if rec_multi else None})",
+            )
+
+        # ------------------------------------------------------------------
+        # Audit Regression Tests (#9.1 - #9.11 & --write CLI coverage)
+        # ------------------------------------------------------------------
+        print("Audit #9.1: indexed SQL window queries include positive-clock-skew rows in 23:55-23:59:59")
+        skew_day = dt.date(2026, 6, 15)
+        skew_today_start = hu.day_start_epoch(skew_day)
+        skew_tomorrow_start = hu.day_start_epoch(skew_day + dt.timedelta(days=1))
+        skew_now = skew_tomorrow_start - 120.0  # 23:58:00 local time
+        skew_sec = skew_tomorrow_start + 60.0
+        skew_exact = skew_now + hu.FUTURE_SKEW_TOLERANCE_SECONDS  # exact +300s boundary
+        skew_ms = (skew_tomorrow_start + 120.0) * 1000.0
+        skew_too_far = skew_now + hu.FUTURE_SKEW_TOLERANCE_SECONDS + 1.0
+
+        # 9.1a: Numeric-indexed sessions + messages
+        conn_sk1 = sqlite3.connect(":memory:", isolation_level=None)
+        conn_sk1.row_factory = sqlite3.Row
+        conn_sk1.execute("CREATE TABLE sessions (id TEXT, started_at REAL, ended_at REAL, last_activity_at REAL)")
+        conn_sk1.execute("CREATE INDEX idx_s_start ON sessions(started_at)")
+        conn_sk1.execute("CREATE INDEX idx_s_end ON sessions(ended_at)")
+        conn_sk1.execute("CREATE INDEX idx_s_last ON sessions(last_activity_at)")
+        conn_sk1.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+        conn_sk1.execute("CREATE INDEX idx_m_ts ON messages(timestamp)")
+        conn_sk1.executemany(
+            "INSERT INTO sessions VALUES (?, ?, ?, ?)",
+            [
+                ("s_sec", skew_sec, None, None),
+                ("s_exact", None, skew_exact, None),
+                ("s_ms", None, None, skew_ms),
+                ("s_far", skew_too_far, None, None),
+            ],
+        )
+        conn_sk1.executemany(
+            "INSERT INTO messages VALUES (?, 'user', ?)",
+            [
+                ("m_sec", skew_sec),
+                ("m_exact", skew_exact),
+                ("m_ms", skew_ms),
+                ("m_far", skew_too_far),
+            ],
+        )
+        acc_sk1 = hu.Accumulator()
+        hu.scan_store(conn_sk1, acc_sk1, today=skew_day, now_epoch=skew_now)
+        conn_sk1.close()
+        expect(
+            acc_sk1.today_sessions == 6 and acc_sk1.today_prompts == 3,
+            f"Audit #9.1a: numeric-indexed 23:58 skew matched 3 sessions + 3 messages (got sessions={acc_sk1.today_sessions}, prompts={acc_sk1.today_prompts})",
+        )
+
+        # 9.1b: TEXT-affinity indexed sessions + messages
+        conn_sk2 = sqlite3.connect(":memory:", isolation_level=None)
+        conn_sk2.row_factory = sqlite3.Row
+        conn_sk2.execute("CREATE TABLE sessions (id TEXT, started_at TEXT)")
+        conn_sk2.execute("CREATE INDEX idx_st_start ON sessions(started_at)")
+        conn_sk2.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp TEXT)")
+        conn_sk2.execute("CREATE INDEX idx_mt_ts ON messages(timestamp)")
+        conn_sk2.executemany(
+            "INSERT INTO sessions VALUES (?, ?)",
+            [
+                ("s_sec", str(skew_sec)),
+                ("s_exact", str(int(skew_exact))),
+                ("s_ms", str(int(skew_ms))),
+                ("s_far", str(skew_too_far)),
+            ],
+        )
+        conn_sk2.executemany(
+            "INSERT INTO messages VALUES (?, 'user', ?)",
+            [
+                ("m_sec", str(skew_sec)),
+                ("m_exact", str(int(skew_exact))),
+                ("m_ms", str(int(skew_ms))),
+                ("m_far", str(skew_too_far)),
+            ],
+        )
+        acc_sk2 = hu.Accumulator()
+        hu.scan_store(conn_sk2, acc_sk2, today=skew_day, now_epoch=skew_now)
+        conn_sk2.close()
+        expect(
+            acc_sk2.today_sessions == 6 and acc_sk2.today_prompts == 3,
+            f"Audit #9.1b: TEXT-indexed 23:58 skew matched 3 sessions + 3 messages (got sessions={acc_sk2.today_sessions}, prompts={acc_sk2.today_prompts})",
+        )
+
+        # 9.1c: Role+timestamp composite index without session_id column
+        conn_sk3 = sqlite3.connect(":memory:", isolation_level=None)
+        conn_sk3.row_factory = sqlite3.Row
+        conn_sk3.execute("CREATE TABLE messages (role TEXT, timestamp REAL)")
+        conn_sk3.execute("CREATE INDEX idx_m_rt ON messages(role, timestamp)")
+        conn_sk3.executemany(
+            "INSERT INTO messages VALUES ('user', ?)",
+            [(skew_sec,), (skew_exact,), (skew_ms,), (skew_too_far,)],
+        )
+        acc_sk3 = hu.Accumulator()
+        hu.scan_store(conn_sk3, acc_sk3, today=skew_day, now_epoch=skew_now)
+        conn_sk3.close()
+        expect(
+            acc_sk3.today_prompts == 3,
+            f"Audit #9.1c: role+timestamp indexed 23:58 skew matched 3 prompts (got {acc_sk3.today_prompts})",
+        )
+
+        print("Audit #9.2: commutative merge of observed-empty store and cost-only store never fabricates tokens: 0")
+        def _run_empty_plus_cost_only(empty_first: bool) -> dict:
+            with tempfile.TemporaryDirectory() as td:
+                primary_path = Path(td) / "state.db"
+                prof_dir = Path(td) / "profiles" / "work"
+                prof_dir.mkdir(parents=True)
+                profile_path = prof_dir / "state.db"
+                empty_db, cost_db = (primary_path, profile_path) if empty_first else (profile_path, primary_path)
+                ce = sqlite3.connect(empty_db)
+                ce.execute(full_usage_ddl)
+                ce.commit()
+                ce.close()
+                cc = sqlite3.connect(cost_db)
+                cc.execute(full_usage_ddl)
+                cc.execute(
+                    "INSERT INTO session_model_usage VALUES ('s1','m1','nous','',NULL,NULL,NULL,NULL,NULL,0.05,NULL,'estimated',?,?,1,'coding')",
+                    (ref_ts, ref_ts),
+                )
+                cc.commit()
+                cc.close()
+                os.environ["HERMES_HOME"] = td
+                return hu.build_record(now=ref_utc)
+
+        rec_ec_1 = _run_empty_plus_cost_only(empty_first=True)
+        rec_ec_2 = _run_empty_plus_cost_only(empty_first=False)
+        expect(
+            rec_ec_1["details"]["totals"]["rows"] == 1
+            and rec_ec_1["details"]["totals"]["tokens"] is None
+            and "partialTokens" not in rec_ec_1["details"]["totals"]
+            and rec_ec_1["details"]["totals"] == rec_ec_2["details"]["totals"],
+            f"Audit #9.2a: empty-then-cost-only and cost-only-then-empty produce identical tokens=None without partialTokens "
+            f"(ord1={rec_ec_1['details']['totals']}, ord2={rec_ec_2['details']['totals']})",
+        )
+        b_empty = hu.new_detail_bucket()
+        b_empty["tokens"] = 0
+        b_miss = hu.new_detail_bucket()
+        b_miss["rows"] = 1
+        d1 = hu.new_detail_bucket()
+        hu._merge_detail_bucket(d1, b_empty)
+        hu._merge_detail_bucket(d1, b_miss)
+        d2 = hu.new_detail_bucket()
+        hu._merge_detail_bucket(d2, b_miss)
+        hu._merge_detail_bucket(d2, b_empty)
+        expect(
+            d1 == d2 and d1["rows"] == 1 and d1["tokens"] is None and d1["partialTokens"] is False,
+            f"Audit #9.2b: _merge_detail_bucket is strictly commutative on empty-sentinel + missing-only ({d1} vs {d2})",
+        )
+
+        print("Audit #9.3: pre-1970 local dates (epoch 0 west of UTC) rejected in _scan_usage_source")
+        import textwrap as _textwrap
+        tz_script = _textwrap.dedent("""
+            import datetime as dt, importlib.util, json, os, sqlite3, sys, tempfile
+            from pathlib import Path
+            spec = importlib.util.spec_from_file_location('hu', sys.argv[1])
+            hu = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(hu)
+            ref_utc = dt.datetime(2026, 6, 15, 18, 0, tzinfo=dt.timezone.utc)
+            ref_ts = ref_utc.timestamp()
+            ddl = (
+                'CREATE TABLE session_model_usage ('
+                'session_id TEXT, model TEXT, billing_provider TEXT, billing_mode TEXT,'
+                'input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,'
+                'cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,'
+                'actual_cost_usd REAL, cost_status TEXT, first_seen REAL, last_seen REAL,'
+                'api_call_count INTEGER, task TEXT)'
+            )
+            out = {}
+            with tempfile.TemporaryDirectory() as td:
+                c = sqlite3.connect(Path(td) / 'state.db')
+                c.execute(ddl)
+                c.execute("INSERT INTO session_model_usage VALUES ('s0','m','nous','',100,50,0,0,0,0.01,NULL,'estimated',0,0,1,'coding')")
+                c.commit()
+                c.close()
+                os.environ['HERMES_HOME'] = td
+                r0 = hu.build_record(now=ref_utc)
+                out['both_zero'] = {'activeDays': r0.get('activeDays'), 'activeDates': r0.get('activeDates'), 'truncated': r0['details']['truncated'], 'warnings': r0['details']['warnings']}
+            with tempfile.TemporaryDirectory() as td:
+                c = sqlite3.connect(Path(td) / 'state.db')
+                c.execute(ddl)
+                c.execute("INSERT INTO session_model_usage VALUES ('s1','m','nous','',100,50,0,0,0,0.01,NULL,'estimated',0,?,1,'coding')", (ref_ts,))
+                c.commit()
+                c.close()
+                os.environ['HERMES_HOME'] = td
+                r1 = hu.build_record(now=ref_utc)
+                out['first_zero'] = {'activeDays': r1.get('activeDays'), 'activeDates': r1.get('activeDates'), 'truncated': r1['details']['truncated'], 'warnings': r1['details']['warnings']}
+            with tempfile.TemporaryDirectory() as td:
+                c = sqlite3.connect(Path(td) / 'state.db')
+                c.execute(ddl)
+                c.execute("INSERT INTO session_model_usage VALUES ('s2','m','nous','',100,50,0,0,0,0.01,NULL,'estimated',?,0,1,'coding')", (ref_ts,))
+                c.commit()
+                c.close()
+                os.environ['HERMES_HOME'] = td
+                r2 = hu.build_record(now=ref_utc)
+                out['last_zero'] = {'activeDays': r2.get('activeDays'), 'activeDates': r2.get('activeDates'), 'truncated': r2['details']['truncated'], 'warnings': r2['details']['warnings']}
+            print(json.dumps(out))
+        """)
+        tz_out = json.loads(
+            subprocess.check_output(
+                [sys.executable, "-I", "-B", "-c", tz_script, str(COLLECTOR_PATH)],
+                env={**os.environ, "TZ": "America/Los_Angeles"},
+                text=True,
+            )
+        )
+        expect(
+            tz_out["both_zero"]["activeDays"] == 0
+            and tz_out["both_zero"]["activeDates"] == []
+            and tz_out["both_zero"]["truncated"] is True
+            and "invalid_timestamp" in tz_out["both_zero"]["warnings"],
+            f"Audit #9.3a: epoch 0/0 under America/Los_Angeles rejected without 1969-12-31 ({tz_out['both_zero']})",
+        )
+        expect(
+            tz_out["first_zero"]["activeDates"] == ["2026-06-15"]
+            and "invalid_timestamp" in tz_out["first_zero"]["warnings"]
+            and tz_out["last_zero"]["activeDates"] == ["2026-06-15"]
+            and "invalid_timestamp" in tz_out["last_zero"]["warnings"],
+            f"Audit #9.3b: mixed epoch-0 endpoints reject 1969-12-31 and preserve valid endpoint ({tz_out['first_zero']}, {tz_out['last_zero']})",
+        )
+
+        print("Audit #9.4: quota_io.directory(create=True) opens existing ancestors before calling os.mkdir")
+        if not sandbox_blocks_root_openat:
+            with tempfile.TemporaryDirectory(dir=quota_parent) as td:
+                mkdir_calls: list[str] = []
+                real_mkdir = os.mkdir
+
+                def _spy_mkdir(path_arg, mode=0o777, *, dir_fd=None):
+                    mkdir_calls.append(str(path_arg))
+                    return real_mkdir(path_arg, mode, dir_fd=dir_fd)
+
+                os.mkdir = _spy_mkdir
+                try:
+                    with qio.directory(Path(td) / "new_a" / "new_b", create=True):
+                        pass
+                finally:
+                    os.mkdir = real_mkdir
+                expect(
+                    mkdir_calls == ["new_a", "new_b"],
+                    f"Audit #9.4a: directory(create=True) called os.mkdir ONLY for missing components ({mkdir_calls})",
+                )
+
+                # Even if os.mkdir always raises EROFS, opening an existing directory with create=True succeeds.
+                import errno as _errno_94
+
+                def _rofs_mkdir(path_arg, mode=0o777, *, dir_fd=None):
+                    raise OSError(_errno_94.EROFS, "Read-only file system", str(path_arg))
+
+                os.mkdir = _rofs_mkdir
+                rofs_ok = False
+                try:
+                    with qio.directory(Path(td) / "new_a" / "new_b", create=True):
+                        rofs_ok = True
+                finally:
+                    os.mkdir = real_mkdir
+                expect(
+                    rofs_ok,
+                    "Audit #9.4b: directory(existing_dir, create=True) succeeds when os.mkdir raises EROFS on ancestors",
+                )
+
+        print("Audit #9.5: store_paths() surfaces PermissionError and ELOOP as truncated + store_unreadable")
+        # 9.5a: ELOOP symlink loop on state.db and profiles
+        with tempfile.TemporaryDirectory() as td:
+            p_loop = Path(td) / "state.db"
+            p_alt = Path(td) / "loop_target.db"
+            os.symlink(p_alt, p_loop)
+            os.symlink(p_loop, p_alt)
+            os.environ["HERMES_HOME"] = td
+            acc_loop = hu.Accumulator()
+            found_loop = hu.store_paths(acc_loop)
+            expect(
+                found_loop == []
+                and acc_loop.truncated is True
+                and "store_unreadable" in acc_loop.warnings,
+                f"Audit #9.5a: ELOOP state.db sets truncated=True + store_unreadable (found={found_loop}, warnings={acc_loop.warnings})",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            prof_a = Path(td) / "profiles"
+            prof_b = Path(td) / "profiles_loop"
+            os.symlink(prof_b, prof_a)
+            os.symlink(prof_a, prof_b)
+            os.environ["HERMES_HOME"] = td
+            acc_ploop = hu.Accumulator()
+            found_ploop = hu.store_paths(acc_ploop)
+            expect(
+                found_ploop == []
+                and acc_ploop.truncated is True
+                and "store_unreadable" in acc_ploop.warnings,
+                f"Audit #9.5b: ELOOP profiles dir sets truncated=True + store_unreadable (warnings={acc_ploop.warnings})",
+            )
+
+        # 9.5c: PermissionError on chmod 000 profile subdir & HERMES_HOME (non-root)
+        if os.geteuid() != 0:
+            with tempfile.TemporaryDirectory() as td:
+                locked_prof = Path(td) / "profiles" / "locked"
+                locked_prof.mkdir(parents=True)
+                (locked_prof / "state.db").write_bytes(b"")
+                os.chmod(locked_prof, 0o000)
+                try:
+                    os.environ["HERMES_HOME"] = td
+                    acc_perm = hu.Accumulator()
+                    found_perm = hu.store_paths(acc_perm)
+                finally:
+                    os.chmod(locked_prof, 0o700)
+                expect(
+                    found_perm == []
+                    and acc_perm.truncated is True
+                    and "store_unreadable" in acc_perm.warnings,
+                    f"Audit #9.5c: chmod 000 profile dir sets truncated=True + store_unreadable (warnings={acc_perm.warnings})",
+                )
+
+            with tempfile.TemporaryDirectory() as td:
+                locked_home = Path(td) / "hermes_locked"
+                locked_home.mkdir()
+                os.chmod(locked_home, 0o000)
+                try:
+                    os.environ["HERMES_HOME"] = str(locked_home)
+                    rec_locked = hu.build_record(now=ref_utc)
+                finally:
+                    os.chmod(locked_home, 0o700)
+                expect(
+                    rec_locked is not None
+                    and rec_locked["hasLocalStats"] is False
+                    and rec_locked["details"]["truncated"] is True
+                    and "store_unreadable" in rec_locked["details"]["warnings"],
+                    f"Audit #9.5d: unreadable HERMES_HOME emits truncated store_unreadable record instead of None ({rec_locked['details'] if rec_locked else None})",
+                )
+
+        print("Audit #9.6: MAX_TRACKED_BUCKETS caps today_by_model/pending_undated_tokens and MAX_SESSION_IDS avoids buffering unadmitted sessions")
+        orig_max_buckets = hu.MAX_TRACKED_BUCKETS
+        orig_max_sessions = hu.MAX_SESSION_IDS
+        try:
+            hu.MAX_TRACKED_BUCKETS = 8
+            hu.MAX_SESSION_IDS = 4
+            cap_mid = hu.day_start_epoch(ref_day)
+            cap_now = cap_mid + 12 * 3600.0  # local noon -> exact 12h/12h split in any timezone
+            cap_yest = cap_mid - 12 * 3600.0
+            conn_cap = make_memory_conn()
+            # 20 distinct single-day today models -> must cap today_tokens_by_model at <= 9 (8 + 'other')
+            for i in range(20):
+                conn_cap.execute(
+                    "INSERT INTO session_model_usage VALUES (?,?, 'nous','',100,0,0,0,0,0.01,NULL,'estimated',?,?,1,'coding')",
+                    (f"s_single_{i}", f"model_{i:02d}", cap_now, cap_now),
+                )
+            # 10 distinct multi-day sessions overlapping today (only first 4 admitted to message_day_weights; rest take immediate span fallback)
+            # plus 10 distinct undated sessions (all past cap -> immediate invalid_timestamp, not buffered)
+            for i in range(10):
+                sid = f"s_multi_{i}"
+                conn_cap.execute(
+                    "INSERT INTO session_model_usage VALUES (?,?, 'nous','',200,0,0,0,0,0.01,NULL,'estimated',?,?,1,'coding')",
+                    (sid, f"model_{i:02d}", cap_yest, cap_now),
+                )
+                conn_cap.execute("INSERT INTO messages VALUES (?, 'assistant', ?)", (sid, cap_yest))
+                conn_cap.execute("INSERT INTO messages VALUES (?, 'assistant', ?)", (sid, cap_now))
+            for i in range(10):
+                sid = f"s_undated_{i}"
+                conn_cap.execute(
+                    "INSERT INTO session_model_usage VALUES (?,?, 'nous','',50,0,0,0,0,0.01,NULL,'estimated',NULL,NULL,1,'coding')",
+                    (sid, f"undated_model_{i:02d}"),
+                )
+                conn_cap.execute("INSERT INTO messages VALUES (?, 'assistant', ?)", (sid, cap_now))
+            acc_cap = hu.Accumulator()
+            hu.scan_store(conn_cap, acc_cap, today=ref_day, now_epoch=cap_now)
+            conn_cap.close()
+            expect(
+                len(acc_cap.today_tokens_by_model) <= hu.MAX_TRACKED_BUCKETS + 1
+                and set(acc_cap.today_tokens_by_model).issubset(set(acc_cap.tokens_by_model))
+                and "other" in acc_cap.today_tokens_by_model
+                and "model_buckets_folded" in acc_cap.warnings
+                and "usage_rows_capped" in acc_cap.warnings
+                and "invalid_timestamp" in acc_cap.warnings,
+                f"Audit #9.6a: today_tokens_by_model capped ({len(acc_cap.today_tokens_by_model)} keys) and unadmitted sessions handled ({acc_cap.warnings})",
+            )
+            # Verify unadmitted multi-day sessions (6 sessions x 200 tokens split 12h/12h -> 600 today tokens) were NOT dropped
+            today_toks_cap = hu.round_scaled_tokens(acc_cap.today_total_tokens_scaled)
+            expect(
+                today_toks_cap == 20 * 100 + 10 * 100,
+                f"Audit #9.6b: span fallback preserved today tokens for capped multi-day sessions (got {today_toks_cap}, expected 3000)",
+            )
+        finally:
+            hu.MAX_TRACKED_BUCKETS = orig_max_buckets
+            hu.MAX_SESSION_IDS = orig_max_sessions
+
+        print("Audit #9.7: quota_io.write_snapshot() persists the sanitized dict returned by validate()")
+        with tempfile.TemporaryDirectory(dir=quota_parent) as td:
+            now_97 = time.time()
+            snap_mixed = make_snap(
+                "openai-codex",
+                fetchedAt=now_97,
+                expiresAt=now_97 + qio.TTL,
+                windows=[
+                    {"label": "expired", "usedPercent": 90, "remainingPercent": 10, "resetAt": now_97 - 60},
+                    {"label": "active", "usedPercent": 20, "remainingPercent": 80, "resetAt": now_97 + 3600},
+                ],
+                available=True,
+                status="observed",
+            )
+            snap_all_expired = make_snap(
+                "anthropic",
+                fetchedAt=now_97,
+                expiresAt=now_97 + qio.TTL,
+                windows=[
+                    {"label": "expired_only", "usedPercent": 95, "remainingPercent": 5, "resetAt": now_97 - 30},
+                ],
+                available=True,
+                status="observed",
+            )
+            with _scoped_nofollow_directory(td):
+                qio.write_snapshot(Path(td) / "q", "openai-codex", snap_mixed)
+                qio.write_snapshot(Path(td) / "q", "anthropic", snap_all_expired)
+            raw_mixed = json.loads((Path(td) / "q" / "openai-codex.json").read_text())
+            raw_exp = json.loads((Path(td) / "q" / "anthropic.json").read_text())
+            expect(
+                len(raw_mixed["windows"]) == 1
+                and raw_mixed["windows"][0]["label"] == "active"
+                and raw_mixed["available"] is True
+                and raw_mixed["status"] == "observed",
+                f"Audit #9.7a: write_snapshot stripped expired window on disk ({raw_mixed['windows']})",
+            )
+            expect(
+                raw_exp["windows"] == []
+                and raw_exp["available"] is False
+                and raw_exp["status"] == "unavailable",
+                f"Audit #9.7b: write_snapshot recalculated available=False/status=unavailable on disk ({raw_exp})",
+            )
+
+        print("Audit #9.8: undated cost-only rows mark truncated + invalid_timestamp when unplaceable")
+        # 9.8a: No messages table
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','m1','nous','',NULL,NULL,NULL,NULL,NULL,0.05,NULL,'estimated',NULL,NULL,1,'coding')"
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_98a = hu.build_record(now=ref_utc)
+            expect(
+                rec_98a is not None
+                and rec_98a["details"]["truncated"] is True
+                and "invalid_timestamp" in rec_98a["details"]["warnings"],
+                f"Audit #9.8a: undated cost-only row without messages table marks invalid_timestamp ({rec_98a['details'] if rec_98a else None})",
+            )
+
+        # 9.8b: Messages table present, but session has no assistant messages
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_missing','m1','nous','',NULL,NULL,NULL,NULL,NULL,0.05,NULL,'estimated',NULL,NULL,1,'coding')"
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_98b = hu.build_record(now=ref_utc)
+            expect(
+                rec_98b is not None
+                and rec_98b["details"]["truncated"] is True
+                and "invalid_timestamp" in rec_98b["details"]["warnings"],
+                f"Audit #9.8b: undated cost-only row with no assistant messages marks invalid_timestamp ({rec_98b['details'] if rec_98b else None})",
+            )
+
+        # 9.8c: Messages table present and session HAS assistant message today -> placed without invalid_timestamp
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c.execute("INSERT INTO messages VALUES ('s_ok', 'assistant', ?)", (ref_ts,))
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_ok','m1','nous','',NULL,NULL,NULL,NULL,NULL,0.05,NULL,'estimated',NULL,NULL,1,'coding')"
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_98c = hu.build_record(now=ref_utc)
+            expect(
+                rec_98c is not None
+                and "invalid_timestamp" not in rec_98c["details"]["warnings"]
+                and rec_98c["recentDays"][-1]["messageCount"] is None,
+                f"Audit #9.8c: undated cost-only row placed via assistant message has no invalid_timestamp ({rec_98c['details'] if rec_98c else None})",
+            )
+
+        print("Audit #9.9: serialize_record() does not mutate caller dict or invent activeDates, and stdout main() logs ValueError")
+        orig_rec_99 = {
+            "schemaVersion": 1,
+            "id": "hermes",
+            "name": "Hermes Agent",
+            "modelUsage": {
+                f"model-{'z' * 80}-{i:03d}": {
+                    "inputTokens": 10,
+                    "outputTokens": 5,
+                    "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0,
+                    "reasoningTokens": 0,
+                }
+                for i in range(1500)
+            },
+            "details": {"truncated": False, "warnings": []},
+        }
+        orig_rec_99_snapshot = json.loads(json.dumps(orig_rec_99))
+        ser_99 = json.loads(hu.serialize_record(orig_rec_99))
+        expect(
+            orig_rec_99 == orig_rec_99_snapshot
+            and "activeDates" not in orig_rec_99
+            and "activeDates" not in ser_99
+            and ser_99["details"]["truncated"] is True
+            and "payload_truncated" in ser_99["details"]["warnings"],
+            "Audit #9.9a: serialize_record did not mutate input record and did not synthesize activeDates",
+        )
+
+        # Verify stdout main() logs ValueError to stderr when record exceeds MAX_RECORD_BYTES even after stage-2
+        import io as _io
+        orig_build_99 = hu.build_record
+        orig_stderr_99 = sys.stderr
+        orig_stdout_99 = sys.stdout
+        buf_err_99 = _io.StringIO()
+        buf_out_99 = _io.StringIO()
+        try:
+            hu.build_record = lambda **kw: {
+                "schemaVersion": 1,
+                "id": "hermes",
+                "huge": "x" * (hu.MAX_RECORD_BYTES + 1024),
+                "details": {"truncated": False, "warnings": []},
+            }
+            sys.stderr = buf_err_99
+            sys.stdout = buf_out_99
+            rc_99 = hu.main([])
+        finally:
+            hu.build_record = orig_build_99
+            sys.stderr = orig_stderr_99
+            sys.stdout = orig_stdout_99
+        expect(
+            rc_99 == 1 and "payload ceiling" in buf_err_99.getvalue() and buf_out_99.getvalue() == "",
+            f"Audit #9.9b: stdout main() logged ValueError to stderr and exited 1 (rc={rc_99}, stderr={buf_err_99.getvalue().strip()!r})",
+        )
+
+        print("Audit #9.10: quota_io rejects NUL/empty names with OSError and closes fd if os.fdopen raises")
+        nul_dir_err = None
+        try:
+            with qio.directory("/tmp/bad\x00dir"):
+                pass
+        except Exception as exc:
+            nul_dir_err = exc
+        empty_dir_err = None
+        try:
+            with qio.directory(""):
+                pass
+        except Exception as exc:
+            empty_dir_err = exc
+        nul_name_err = None
+        try:
+            qio.atomic_write(quota_parent, "bad\x00.json", b"{}")
+        except Exception as exc:
+            nul_name_err = exc
+        empty_name_err = None
+        try:
+            qio.atomic_write(quota_parent, "", b"{}")
+        except Exception as exc:
+            empty_name_err = exc
+        expect(
+            isinstance(nul_dir_err, OSError)
+            and isinstance(empty_dir_err, OSError)
+            and isinstance(nul_name_err, OSError)
+            and isinstance(empty_name_err, OSError),
+            f"Audit #9.10a: NUL/empty path & filename raise OSError ({type(nul_dir_err)}, {type(empty_dir_err)}, {type(nul_name_err)}, {type(empty_name_err)})",
+        )
+
+        with tempfile.TemporaryDirectory(dir=quota_parent) as td:
+            opened_fds: list[int] = []
+            real_open = os.open
+            real_fdopen = os.fdopen
+
+            def _track_open(path_arg, flags_arg, mode_arg=0o777, *, dir_fd=None):
+                fd_val = real_open(path_arg, flags_arg, mode_arg, dir_fd=dir_fd)
+                if str(path_arg).startswith(".quota-"):
+                    opened_fds.append(fd_val)
+                return fd_val
+
+            def _fail_fdopen(fd_arg, *args, **kwargs):
+                raise RuntimeError("injected fdopen failure")
+
+            os.open = _track_open
+            os.fdopen = _fail_fdopen
+            fdopen_raised = False
+            try:
+                with _scoped_nofollow_directory(td):
+                    qio.atomic_write(td, "leak_test.json", b"hello")
+            except RuntimeError:
+                fdopen_raised = True
+            finally:
+                os.open = real_open
+                os.fdopen = real_fdopen
+
+            fd_closed = False
+            if opened_fds:
+                try:
+                    os.fstat(opened_fds[0])
+                except OSError as exc:
+                    import errno as _errno_910
+                    fd_closed = exc.errno == _errno_910.EBADF
+            expect(
+                fdopen_raised and len(opened_fds) == 1 and fd_closed and list(Path(td).iterdir()) == [],
+                f"Audit #9.10b: fdopen failure closed fd (closed={fd_closed}) and cleaned temp file ({list(Path(td).iterdir())})",
+            )
+
+        print("Audit #9.11: scan_store() skips remaining optional SQL queries after sqlite_budget_exceeded")
+        conn_911 = make_memory_conn()
+        conn_911.execute("INSERT INTO sessions VALUES ('s1', ?, NULL, NULL)", (ref_ts,))
+        conn_911.execute("INSERT INTO messages VALUES ('s1', 'user', ?)", (ref_ts,))
+        conn_911.execute(
+            "INSERT INTO session_model_usage VALUES ('s1','m1','nous','',100,50,0,0,0,0.01,NULL,'estimated',?,?,1,'coding')",
+            (ref_ts, ref_ts),
+        )
+        traced_911: list[str] = []
+        conn_911.set_trace_callback(traced_911.append)
+        # Trip budget as soon as sessions COUNT(*) executes
+        trip_911 = {"hit": False}
+
+        def _budget_911() -> int:
+            if trip_911["hit"]:
+                return 1
+            if any("FROM sessions" in q for q in traced_911):
+                trip_911["hit"] = True
+                return 1
+            return 0
+
+        conn_911.set_progress_handler(_budget_911, 1)
+        buf_err_911 = _io.StringIO()
+        orig_stderr_911 = sys.stderr
+        sys.stderr = buf_err_911
+        try:
+            acc_911 = hu.Accumulator()
+            ok_911 = hu.scan_store(conn_911, acc_911, today=ref_day, now_epoch=ref_ts)
+        finally:
+            sys.stderr = orig_stderr_911
+            conn_911.close()
+        ran_messages_after = any("FROM messages" in q for q in traced_911)
+        stderr_lines_911 = [ln for ln in buf_err_911.getvalue().splitlines() if ln.strip()]
+        expect(
+            ok_911 is True
+            and "sqlite_budget_exceeded" in acc_911.warnings
+            and not ran_messages_after
+            and len(stderr_lines_911) == 1,
+            f"Audit #9.11: skipped messages queries after sqlite_budget_exceeded (ran_msg={ran_messages_after}, stderr_lines={len(stderr_lines_911)}, warnings={acc_911.warnings})",
+        )
+
+        print("Audit #6: CLI --write mode writes 0o600 JSON atomically and handles error paths")
+        with tempfile.TemporaryDirectory(dir=quota_parent) as td_w:
+            home_w = Path(td_w) / "hermes"
+            state_w = Path(td_w) / "state"
+            home_w.mkdir()
+            state_w.mkdir()
+            cw = sqlite3.connect(home_w / "state.db")
+            cw.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+            cw.execute("INSERT INTO sessions VALUES ('s1', ?)", (time.time(),))
+            cw.execute(full_usage_ddl)
+            cw.execute(
+                "INSERT INTO session_model_usage VALUES ('s1','gpt-5','openai-codex','',500,250,0,0,50,0.02,NULL,'estimated',?,?,2,'coding')",
+                (time.time(), time.time()),
+            )
+            cw.commit()
+            cw.close()
+
+            proc_w = subprocess.run(
+                [sys.executable, "-I", "-B", str(COLLECTOR_PATH), "--write"],
+                env={**os.environ, "HERMES_HOME": str(home_w), "XDG_STATE_HOME": str(state_w)},
+                capture_output=True,
+                text=True,
+            )
+            out_json_path = state_w / "omarchy" / "agents" / "usage" / "hermes.json"
+            written_ok = False
+            mode_ok = False
+            if proc_w.returncode == 0 and out_json_path.is_file():
+                written = json.loads(out_json_path.read_text())
+                written_ok = (
+                    written.get("hasLocalStats") is True
+                    and written.get("totalSessions") == 1
+                    and written.get("details", {}).get("totals", {}).get("tokens") == 750
+                )
+                mode_ok = (os.stat(out_json_path).st_mode & 0o777) == 0o600
+            expect(
+                proc_w.returncode == 0
+                and proc_w.stdout == ""
+                and "wrote" in proc_w.stderr
+                and written_ok
+                and mode_ok,
+                f"Audit #6a: CLI --write wrote 0o600 hermes.json cleanly (rc={proc_w.returncode}, stderr={proc_w.stderr.strip()!r}, written_ok={written_ok}, mode_ok={mode_ok})",
+            )
+
+            # --write --limits-only
+            state_w_lim = Path(td_w) / "state_lim"
+            state_w_lim.mkdir()
+            proc_wl = subprocess.run(
+                [sys.executable, "-I", "-B", str(COLLECTOR_PATH), "--write", "--limits-only"],
+                env={**os.environ, "HERMES_HOME": str(home_w), "XDG_STATE_HOME": str(state_w_lim)},
+                capture_output=True,
+                text=True,
+            )
+            out_lim_path = state_w_lim / "omarchy" / "agents" / "usage" / "hermes.json"
+            lim_written_ok = (
+                proc_wl.returncode == 0
+                and out_lim_path.is_file()
+                and json.loads(out_lim_path.read_text()).get("hasLocalStats") is False
+            )
+            expect(
+                lim_written_ok,
+                f"Audit #6b: CLI --write --limits-only wrote quota-only hermes.json (rc={proc_wl.returncode}, stderr={proc_wl.stderr.strip()!r})",
+            )
+
+            # --write error path: symlinked XDG_STATE_HOME rejected by quota_io.directory(O_NOFOLLOW)
+            sym_state = Path(td_w) / "sym_state"
+            os.symlink(state_w, sym_state)
+            proc_w_err = subprocess.run(
+                [sys.executable, "-I", "-B", str(COLLECTOR_PATH), "--write"],
+                env={**os.environ, "HERMES_HOME": str(home_w), "XDG_STATE_HOME": str(sym_state)},
+                capture_output=True,
+                text=True,
+            )
+            expect(
+                proc_w_err.returncode == 1 and "hermes-usage:" in proc_w_err.stderr,
+                f"Audit #6c: CLI --write rejected symlinked XDG_STATE_HOME with exit 1 + stderr (rc={proc_w_err.returncode}, stderr={proc_w_err.stderr.strip()!r})",
             )
 
     finally:

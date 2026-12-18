@@ -173,7 +173,17 @@ def store_paths(acc: Accumulator | None = None) -> list[Path]:
     home = hermes_home()
     candidates: list[Path] = [home / "state.db"]
     profiles = home / "profiles"
-    if profiles.is_dir():
+    profiles_is_dir = False
+    try:
+        profiles_st = os.stat(profiles)
+        profiles_is_dir = stat.S_ISDIR(profiles_st.st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        profiles_is_dir = False
+    except OSError:
+        if acc is not None:
+            acc.truncated = True
+            acc.add_warning("store_unreadable")
+    if profiles_is_dir:
         try:
             inspected: list[tuple[str, str]] = []
             with os.scandir(profiles) as entries:
@@ -202,7 +212,12 @@ def store_paths(acc: Accumulator | None = None) -> list[Path]:
     for path in candidates:
         try:
             st = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError:
+            if acc is not None:
+                acc.truncated = True
+                acc.add_warning("store_unreadable")
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
@@ -627,6 +642,8 @@ def add_detail(
 def _merge_detail_bucket(
     dst: dict[str, Any], src: dict[str, Any], acc: Accumulator | None = None
 ) -> None:
+    dst_was_empty = dst["rows"] == 0
+    dst_had_tokens = dst["rows"] > 0 and dst["tokens"] is not None
     dst_had_missing_only = dst["rows"] > 0 and dst["tokens"] is None
     src_had_missing_only = src["rows"] > 0 and src["tokens"] is None
     dst["rows"] += src["rows"]
@@ -637,10 +654,12 @@ def _merge_detail_bucket(
     if src["tokens"] is not None:
         if src["rows"] > 0 or dst["rows"] == 0:
             dst["tokens"] = (dst["tokens"] or 0) + src["tokens"]
+    elif dst_was_empty and src_had_missing_only:
+        dst["tokens"] = None
     if (
         src["partialTokens"]
         or (dst_had_missing_only and src["tokens"] is not None and src["rows"] > 0)
-        or (src_had_missing_only and dst["tokens"] is not None)
+        or (src_had_missing_only and dst_had_tokens)
     ):
         dst["partialTokens"] = True
     for key in ("estimatedUsd", "actualUsd"):
@@ -923,14 +942,29 @@ class Accumulator:
         scaled_tokens: int,
         floor_scaled_tokens: int | None = None,
     ) -> None:
-        # Accumulate all models without first-come capping; deterministic
+        # Accumulate models up to MAX_TRACKED_BUCKETS; deterministic
         # top-N ranking + 'other' overflow folding happens in build_record() (R4 #2).
         if scaled_tokens > 0:
-            self.today_tokens_by_model[model] = self.today_tokens_by_model.get(model, 0) + scaled_tokens
+            target = model
+            if target not in self.today_tokens_by_model and len(self.today_tokens_by_model) >= MAX_TRACKED_BUCKETS:
+                target = "other"
+                self.truncated = True
+                self.add_warning("model_buckets_folded")
+            self.today_tokens_by_model[target] = self.today_tokens_by_model.get(target, 0) + scaled_tokens
             self.today_total_tokens_scaled += scaled_tokens
         fl = scaled_tokens if floor_scaled_tokens is None else floor_scaled_tokens
         if fl > 0:
-            self.today_tokens_by_model_floor[model] = self.today_tokens_by_model_floor.get(model, 0) + fl
+            target_fl = model
+            if (
+                target_fl not in self.today_tokens_by_model_floor
+                and len(self.today_tokens_by_model_floor) >= MAX_TRACKED_BUCKETS
+            ):
+                target_fl = "other"
+                self.truncated = True
+                self.add_warning("model_buckets_folded")
+            self.today_tokens_by_model_floor[target_fl] = (
+                self.today_tokens_by_model_floor.get(target_fl, 0) + fl
+            )
             self.today_total_tokens_floor_scaled += fl
 
     def merge(self, other: Accumulator) -> None:
@@ -944,10 +978,12 @@ class Accumulator:
         for first, last in other.active_intervals:
             self.add_active_interval(first, last)
 
+        folded_models: set[str] = set()
         for model, bucket in other.tokens_by_model.items():
             target_model = model
             if target_model not in self.tokens_by_model and len(self.tokens_by_model) >= MAX_TRACKED_BUCKETS:
                 target_model = "other"
+                folded_models.add(model)
                 self.truncated = True
                 self.add_warning("model_buckets_folded")
             dst_bucket = self.tokens_by_model.setdefault(target_model, empty_bucket())
@@ -960,9 +996,27 @@ class Accumulator:
             )
 
         for model, val in other.today_tokens_by_model.items():
-            self.today_tokens_by_model[model] = self.today_tokens_by_model.get(model, 0) + val
+            target_model = "other" if model in folded_models else model
+            if (
+                target_model not in self.today_tokens_by_model
+                and len(self.today_tokens_by_model) >= MAX_TRACKED_BUCKETS
+            ):
+                target_model = "other"
+                self.truncated = True
+                self.add_warning("model_buckets_folded")
+            self.today_tokens_by_model[target_model] = self.today_tokens_by_model.get(target_model, 0) + val
         for model, val in other.today_tokens_by_model_floor.items():
-            self.today_tokens_by_model_floor[model] = self.today_tokens_by_model_floor.get(model, 0) + val
+            target_model = "other" if model in folded_models else model
+            if (
+                target_model not in self.today_tokens_by_model_floor
+                and len(self.today_tokens_by_model_floor) >= MAX_TRACKED_BUCKETS
+            ):
+                target_model = "other"
+                self.truncated = True
+                self.add_warning("model_buckets_folded")
+            self.today_tokens_by_model_floor[target_model] = (
+                self.today_tokens_by_model_floor.get(target_model, 0) + val
+            )
         self.today_total_tokens_scaled += other.today_total_tokens_scaled
         self.today_total_tokens_floor_scaled += other.today_total_tokens_floor_scaled
 
@@ -1383,7 +1437,10 @@ def _select_text_index(conn: sqlite3.Connection, table: str, col: str) -> str | 
 
 
 def _text_window_branches(
-    col: str, today_start: float, tomorrow_start: float
+    col: str,
+    today_start: float,
+    tomorrow_start: float,
+    anchor_now: float | None = None,
 ) -> list[tuple[str, tuple[str, ...]]]:
     """Return pairwise-disjoint BINARY index ranges on TEXT-affinity `col` that together hold every
     text timestamp `clean_epoch()` can place in [today_start, tomorrow_start) (R14 #1-#3, R15 #1, #3,
@@ -1415,7 +1472,16 @@ def _text_window_branches(
     A window that crosses a digit width has no shared leading digits; it falls back to one non-NULL
     text range."""
     c = f"{col} COLLATE BINARY"
-    lo, hi = str(max(0, int(today_start) - 1)), str(int(tomorrow_start))
+    lo = str(max(0, int(today_start) - 1))
+    if (
+        anchor_now is not None
+        and today_start <= anchor_now < tomorrow_start
+        and anchor_now + FUTURE_SKEW_TOLERANCE_SECONDS >= tomorrow_start
+    ):
+        effective_hi = max(tomorrow_start, anchor_now + FUTURE_SKEW_TOLERANCE_SECONDS)
+        hi = str(int(effective_hi) + 1)
+    else:
+        hi = str(int(tomorrow_start))
     if len(lo) != len(hi):
         return [(f"{c} >= ?", ("",))]
     low, high = int(lo), int(hi)
@@ -1503,7 +1569,7 @@ def _window_rows(
         idx = _quote_sql_ident(text_index)
         clauses = []
         params = []
-        for cond, cparams in _text_window_branches(col, today_start, tomorrow_start):
+        for cond, cparams in _text_window_branches(col, today_start, tomorrow_start, anchor_now):
             clauses.append(f"FROM {table} INDEXED BY {idx} WHERE {cond} AND hu_in_day({col}) = 1")
             params.extend(cparams)
         return clauses, params
@@ -1558,7 +1624,7 @@ def _window_rows_multi(
                     params.extend(cparams)
             elif text_idx is not None:
                 idx = _quote_sql_ident(text_idx)
-                for cond, cparams in _text_window_branches(col, today_start, tomorrow_start):
+                for cond, cparams in _text_window_branches(col, today_start, tomorrow_start, anchor_now):
                     clauses.append(
                         f"FROM {table} INDEXED BY {idx} WHERE {cond} AND hu_in_day_at({k}, {times_csv}) = 1"
                     )
@@ -1622,17 +1688,23 @@ def _window_range_branches(
     """Return 3 pairwise-disjoint, indexable SQLite predicates using explicit
     COLLATE BINARY on `col` covering numeric seconds, numeric milliseconds, and
     text/blob timestamps normalized via clean_epoch() (R7 #2, R8 #3)."""
+    effective_hi = (
+        max(tomorrow_start, anchor_now + FUTURE_SKEW_TOLERANCE_SECONDS)
+        if today_start <= anchor_now < tomorrow_start
+        else tomorrow_start
+    )
     sec_lo = max(0.0, today_start)
+    sec_hi = min(4102444800.0, effective_hi)
     ms_lo = max(4102444800.0, today_start * 1000.0 - 1.0)
-    ms_hi = min(4102444800000.0, tomorrow_start * 1000.0 + 1.0)
+    ms_hi = min(4102444800000.0, effective_hi * 1000.0 + 1.0)
     win = (anchor_now, today_start, tomorrow_start)
     c_bin = f"{col} COLLATE BINARY"
     return [
         (
-            f"{c_bin} >= ? AND {c_bin} < ? AND {c_bin} <= 4102444800"
+            f"{c_bin} >= ? AND {c_bin} <= ? AND {c_bin} <= 4102444800"
             f" AND typeof({col}) IN ('integer', 'real')"
             f" AND hu_in_window(?, ?, ?, {col}) = 1",
-            (sec_lo, tomorrow_start, *win),
+            (sec_lo, sec_hi, *win),
         ),
         (
             f"{c_bin} > 4102444800 AND {c_bin} >= ? AND {c_bin} <= ?"
@@ -2023,14 +2095,17 @@ def _scan_usage_source(
     sessions_needing_weights: dict[str, None] = {}
     sessions_capped = False
 
-    def _need_session_weights(sid: str) -> None:
+    def _need_session_weights(sid: str) -> bool:
         nonlocal sessions_capped
-        if not sid or sid in sessions_needing_weights:
-            return
+        if not sid:
+            return False
+        if sid in sessions_needing_weights:
+            return True
         if len(sessions_needing_weights) < MAX_SESSION_IDS:
             sessions_needing_weights[sid] = None
-        else:
-            sessions_capped = True
+            return True
+        sessions_capped = True
+        return False
 
     # Lightweight buffer ONLY for multi-day token rows overlapping [recent_start, anchor_today]
     # when `messages` is available to supply message_day_weights().
@@ -2094,6 +2169,8 @@ def _scan_usage_source(
     _new_detail = new_detail_bucket
     _empty_bucket = empty_bucket
     _date_fromtimestamp = dt.date.fromtimestamp
+    _is_valid_day = is_valid_calendar_day
+    _max_valid_day = _date_fromtimestamp(anchor_now)
     _max_tok = MAX_TOKEN_VALUE
     _max_tracked = MAX_TRACKED_BUCKETS
     _share_scale = SHARE_SCALE
@@ -2204,10 +2281,9 @@ def _scan_usage_source(
                 if type(model_raw) is str:
                     m_entry = model_cache.get(model_raw)
                     if m_entry is not None:
-                        model, target_bucket, missing_set = m_entry
+                        b_model, target_bucket, missing_set = m_entry
                     else:
-                        model = _clean_model_name(model_raw)
-                        b_model = model
+                        b_model = _clean_model_name(model_raw)
                         if b_model not in tokens_by_model and len(tokens_by_model) >= _max_tracked:
                             b_model = "other"
                             stage.truncated = True
@@ -2221,13 +2297,12 @@ def _scan_usage_source(
                             missing_set = set()
                             model_missing[b_model] = missing_set
                         if len(model_cache) < _max_tracked:
-                            model_cache[model_raw] = (model, target_bucket, missing_set)
+                            model_cache[model_raw] = (b_model, target_bucket, missing_set)
                 elif model_raw is None:
                     if none_model_entry is not None:
-                        model, target_bucket, missing_set = none_model_entry
+                        b_model, target_bucket, missing_set = none_model_entry
                     else:
-                        model = "unknown"
-                        b_model = model
+                        b_model = "unknown"
                         if b_model not in tokens_by_model and len(tokens_by_model) >= _max_tracked:
                             b_model = "other"
                             stage.truncated = True
@@ -2240,10 +2315,9 @@ def _scan_usage_source(
                         if missing_set is None:
                             missing_set = set()
                             model_missing[b_model] = missing_set
-                        none_model_entry = (model, target_bucket, missing_set)
+                        none_model_entry = (b_model, target_bucket, missing_set)
                 else:
-                    model = _clean_model_name(model_raw)
-                    b_model = model
+                    b_model = _clean_model_name(model_raw)
                     if b_model not in tokens_by_model and len(tokens_by_model) >= _max_tracked:
                         b_model = "other"
                         stage.truncated = True
@@ -2553,6 +2627,11 @@ def _scan_usage_source(
                         if first_seen is None:
                             stage.truncated = True
                             stage.add_warning("invalid_timestamp")
+                    if first_seen is not None and first_seen < 86400.0:
+                        if not _is_valid_day(_date_fromtimestamp(first_seen), _max_valid_day):
+                            first_seen = None
+                            stage.truncated = True
+                            stage.add_warning("invalid_timestamp")
                     last_seen = None
                     for raw_ts in (last_act_raw, ended_at_raw):
                         if raw_ts is None:
@@ -2563,6 +2642,9 @@ def _scan_usage_source(
                             parsed_ts = float(raw_ts)
                         else:
                             parsed_ts = _clean_epoch(raw_ts, anchor_now)
+                        if parsed_ts is not None and parsed_ts < 86400.0:
+                            if not _is_valid_day(_date_fromtimestamp(parsed_ts), _max_valid_day):
+                                parsed_ts = None
                         if parsed_ts is None:
                             stage.truncated = True
                             stage.add_warning("invalid_timestamp")
@@ -2579,6 +2661,9 @@ def _scan_usage_source(
                         first_seen = None
                     else:
                         first_seen = _clean_epoch(first_raw, anchor_now)
+                    if first_seen is not None and first_seen < 86400.0:
+                        if not _is_valid_day(_date_fromtimestamp(first_seen), _max_valid_day):
+                            first_seen = None
 
                     if type(last_raw) is float and 0.0 <= last_raw <= _fast_epoch_hi:
                         last_seen = last_raw
@@ -2588,6 +2673,9 @@ def _scan_usage_source(
                         last_seen = None
                     else:
                         last_seen = _clean_epoch(last_raw, anchor_now)
+                    if last_seen is not None and last_seen < 86400.0:
+                        if not _is_valid_day(_date_fromtimestamp(last_seen), _max_valid_day):
+                            last_seen = None
 
                     if (first_raw is not None and first_seen is None) or (
                         last_raw is not None and last_seen is None
@@ -2621,12 +2709,13 @@ def _scan_usage_source(
                         row_first_day = cached_day
                     else:
                         row_first_day = _date_fromtimestamp(span_start)
-                        if row_first_day == last_miss_day:
-                            br = _verified_day_bracket(row_first_day)
-                            if br is not None:
-                                cached_lo, cached_hi, cached_day = br
-                        else:
-                            last_miss_day = row_first_day
+                        if _is_valid_day(row_first_day, _max_valid_day):
+                            if row_first_day == last_miss_day:
+                                br = _verified_day_bracket(row_first_day)
+                                if br is not None:
+                                    cached_lo, cached_hi, cached_day = br
+                            else:
+                                last_miss_day = row_first_day
 
                     if span_end == span_start:
                         row_last_day = row_first_day
@@ -2642,12 +2731,34 @@ def _scan_usage_source(
                         row_last_day = cached_day
                     else:
                         row_last_day = _date_fromtimestamp(span_end)
-                        if row_last_day == last_miss_day:
-                            br = _verified_day_bracket(row_last_day)
-                            if br is not None:
-                                cached_lo, cached_hi, cached_day = br
-                        else:
-                            last_miss_day = row_last_day
+                        if _is_valid_day(row_last_day, _max_valid_day):
+                            if row_last_day == last_miss_day:
+                                br = _verified_day_bracket(row_last_day)
+                                if br is not None:
+                                    cached_lo, cached_hi, cached_day = br
+                            else:
+                                last_miss_day = row_last_day
+
+                    if row_first_day is not None and not _is_valid_day(row_first_day, _max_valid_day):
+                        stage.truncated = True
+                        stage.add_warning("invalid_timestamp")
+                        row_first_day = None
+                        first_recent_idx = -1
+                    if row_last_day is not None and not _is_valid_day(row_last_day, _max_valid_day):
+                        stage.truncated = True
+                        stage.add_warning("invalid_timestamp")
+                        row_last_day = None
+                        last_recent_idx = -1
+                    if row_first_day is None and row_last_day is not None:
+                        row_first_day = row_last_day
+                        first_recent_idx = last_recent_idx
+                        span_start = span_end
+                    elif row_last_day is None and row_first_day is not None:
+                        row_last_day = row_first_day
+                        last_recent_idx = first_recent_idx
+                        span_end = span_start
+                    elif row_first_day is None and row_last_day is None:
+                        span_start = span_end = None
 
                 if not row_has_tokens:
                     # Cost-only / missing-token row (including reasoning-only with NULL core/cache):
@@ -2656,11 +2767,15 @@ def _scan_usage_source(
                     if row_first_day is not None and row_last_day is not None:
                         for d in _recent_days_in_span(row_first_day, row_last_day, recent_start, anchor_today):
                             stage.days_with_missing_tokens.add(d)
-                    elif can_use_message_weights:
-                        session = sid_raw if type(sid_raw) is str else str(sid_raw or "")
-                        if session:
-                            _need_session_weights(session)
-                            pending_undated_missing_sessions.add(session)
+                    elif (
+                        can_use_message_weights
+                        and (session := (sid_raw if type(sid_raw) is str else str(sid_raw or "")))
+                        and _need_session_weights(session)
+                    ):
+                        pending_undated_missing_sessions.add(session)
+                    else:
+                        stage.truncated = True
+                        stage.add_warning("invalid_timestamp")
                     continue
 
                 if row_first_day is not None and row_last_day is not None:
@@ -2680,8 +2795,8 @@ def _scan_usage_source(
                                 recent_totals[idx] += exact
                                 recent_floors[idx] += exact
                                 if idx == today_idx:
-                                    today_by_model[model] = today_by_model.get(model, 0) + exact
-                                    today_by_model_floor[model] = today_by_model_floor.get(model, 0) + exact
+                                    today_by_model[b_model] = today_by_model.get(b_model, 0) + exact
+                                    today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + exact
                                     today_total_scaled += exact
                                     today_total_floor += exact
                         elif recent_start <= row_first_day <= anchor_today:
@@ -2694,8 +2809,8 @@ def _scan_usage_source(
                                 recent_totals[idx] += exact
                                 recent_floors[idx] += exact
                                 if idx == today_idx:
-                                    today_by_model[model] = today_by_model.get(model, 0) + exact
-                                    today_by_model_floor[model] = today_by_model_floor.get(model, 0) + exact
+                                    today_by_model[b_model] = today_by_model.get(b_model, 0) + exact
+                                    today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + exact
                                     today_total_scaled += exact
                                     today_total_floor += exact
                     elif row_last_day < recent_start or row_first_day > anchor_today:
@@ -2710,15 +2825,16 @@ def _scan_usage_source(
                                 if len(seen_active_days) < 16384:
                                     seen_active_days.add(row_last_day)
                                 stage_add_active(row_last_day, row_last_day)
-                    elif can_use_message_weights and (
-                        session := (sid_raw if type(sid_raw) is str else str(sid_raw or ""))
+                    elif (
+                        can_use_message_weights
+                        and (session := (sid_raw if type(sid_raw) is str else str(sid_raw or "")))
+                        and _need_session_weights(session)
                     ):
                         # Multi-day row overlapping [recent_start, anchor_today]: defer to message_day_weights().
-                        _need_session_weights(session)
                         buffered_multiday.append(
                             (
                                 session,
-                                model,
+                                b_model,
                                 total_int,
                                 row_has_missing_component,
                                 span_start,
@@ -2750,8 +2866,8 @@ def _scan_usage_source(
                                     recent_totals[idx] += exact
                                     recent_floors[idx] += exact
                                     if idx == today_idx:
-                                        today_by_model[model] = today_by_model.get(model, 0) + exact
-                                        today_by_model_floor[model] = today_by_model_floor.get(model, 0) + exact
+                                        today_by_model[b_model] = today_by_model.get(b_model, 0) + exact
+                                        today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + exact
                                         today_total_scaled += exact
                                         today_total_floor += exact
                         else:
@@ -2777,8 +2893,8 @@ def _scan_usage_source(
                                         recent_totals[idx] += exact
                                         recent_floors[idx] += exact
                                         if idx == today_idx:
-                                            today_by_model[model] = today_by_model.get(model, 0) + exact
-                                            today_by_model_floor[model] = today_by_model_floor.get(model, 0) + exact
+                                            today_by_model[b_model] = today_by_model.get(b_model, 0) + exact
+                                            today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + exact
                                             today_total_scaled += exact
                                             today_total_floor += exact
                             else:
@@ -2851,10 +2967,10 @@ def _scan_usage_source(
                                         recent_floors[i_hi] += q
                                     if i_hi == today_idx:
                                         if scaled_nearest > 0:
-                                            today_by_model[model] = today_by_model.get(model, 0) + scaled_nearest
+                                            today_by_model[b_model] = today_by_model.get(b_model, 0) + scaled_nearest
                                             today_total_scaled += scaled_nearest
                                         if q > 0:
-                                            today_by_model_floor[model] = today_by_model_floor.get(model, 0) + q
+                                            today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + q
                                             today_total_floor += q
                                 else:
                                     prev_dur_s = -1
@@ -2926,16 +3042,17 @@ def _scan_usage_source(
                                             recent_floors[idx] += q
                                         if idx == today_idx:
                                             if scaled_nearest > 0:
-                                                today_by_model[model] = today_by_model.get(model, 0) + scaled_nearest
+                                                today_by_model[b_model] = today_by_model.get(b_model, 0) + scaled_nearest
                                                 today_total_scaled += scaled_nearest
                                             if q > 0:
-                                                today_by_model_floor[model] = today_by_model_floor.get(model, 0) + q
+                                                today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + q
                                                 today_total_floor += q
-                elif can_use_message_weights and (
-                    session := (sid_raw if type(sid_raw) is str else str(sid_raw or ""))
+                elif (
+                    can_use_message_weights
+                    and (session := (sid_raw if type(sid_raw) is str else str(sid_raw or "")))
+                    and _need_session_weights(session)
                 ):
-                    # Undated row: aggregate in-flight by (session, model) and resolve after message_day_weights().
-                    _need_session_weights(session)
+                    # Undated row: aggregate in-flight by (session, b_model) and resolve after message_day_weights().
                     pending_undated_observed_sessions.add(session)
                     if row_has_missing_component:
                         pending_undated_missing_sessions.add(session)
@@ -2944,10 +3061,10 @@ def _scan_usage_source(
                         if model_map is None:
                             model_map = {}
                             pending_undated_tokens[session] = model_map
-                        model_map[model] = model_map.get(model, 0) + total_int
+                        model_map[b_model] = model_map.get(b_model, 0) + total_int
                 else:
-                    # Undated usage row with no message-day evidence: retain in
-                    # historical totals only and mark daily coverage incomplete.
+                    # Undated usage row with no message-day evidence (or session cap reached):
+                    # retain in historical totals only and mark daily coverage incomplete.
                     stage.truncated = True
                     stage.add_warning("invalid_timestamp")
             if usage_capped:
@@ -3135,6 +3252,8 @@ def _scan_usage_source(
     for session in pending_undated_missing_sessions:
         idx = session_weight_index.get(session)
         if idx is None:
+            stage.truncated = True
+            stage.add_warning("invalid_timestamp")
             continue
         _, _, recent_items = idx
         for d, _ in recent_items:
@@ -3268,7 +3387,7 @@ def scan_store(
         times = [k for k in ("last_activity_at", "ended_at", "started_at") if k in session_columns]
         times_sql = ", ".join(times) if times else None
 
-        if sessions_recognized:
+        if sessions_recognized and "sqlite_budget_exceeded" not in stage.warnings:
             started = "started_at" if "started_at" in session_columns else None
             if times_sql is None:
                 stage.truncated = True
@@ -3317,20 +3436,25 @@ def scan_store(
         # messages (R6 #1-R14 #3, #6.14). In-window rows come from _window_rows_multi() / _window_rows();
         # sessions and prompts share one scan per table, and the all-time prompt count is free to use
         # the role index.
-        msg_is_text = messages_recognized and _is_text_affinity_column(conn, "messages", "timestamp")
+        budget_ok = "sqlite_budget_exceeded" not in stage.warnings
+        msg_is_text = (
+            budget_ok
+            and messages_recognized
+            and _is_text_affinity_column(conn, "messages", "timestamp")
+        )
         msg_ts_index, msg_prompt_index = (
             _select_window_indexes(conn, "messages", "timestamp", include_role_composite=True)
-            if messages_recognized and not msg_is_text
+            if budget_ok and messages_recognized and not msg_is_text
             else (None, None)
         )
         msg_text_index = (
             _select_text_index(conn, "messages", "timestamp")
-            if messages_recognized and msg_is_text
+            if budget_ok and messages_recognized and msg_is_text
             else None
         )
 
-        can_session_today = sessions_recognized and times_sql is not None and "id" in session_columns
-        can_message_today = messages_recognized and "session_id" in message_columns
+        can_session_today = budget_ok and sessions_recognized and times_sql is not None and "id" in session_columns
+        can_message_today = budget_ok and messages_recognized and "session_id" in message_columns
         compressed = (
             " AND COALESCE(_compressed_summary, 0) = 0"
             if messages_recognized and "_compressed_summary" in message_columns
@@ -3419,7 +3543,7 @@ def scan_store(
             except sqlite3.Error as error:
                 _record_sqlite_error(stage, error, "today messages")
 
-        if messages_recognized:
+        if messages_recognized and "sqlite_budget_exceeded" not in stage.warnings:
             try:
                 if store_today_prompts is not None:
                     # Today's prompts came from the shared in-window scan, so the all-time count
@@ -3867,27 +3991,36 @@ def serialize_record(record: dict[str, Any]) -> str:
     if len(payload.encode("utf-8")) <= MAX_RECORD_BYTES:
         return payload
 
-    _add_record_warning(record, "payload_truncated")
+    out = dict(record)
+    if isinstance(out.get("details"), dict):
+        details_copy = dict(out["details"])
+        if isinstance(details_copy.get("warnings"), list):
+            details_copy["warnings"] = list(details_copy["warnings"])
+        out["details"] = details_copy
 
-    models = record.get("modelUsage")
+    _add_record_warning(out, "payload_truncated")
+
+    models = out.get("modelUsage")
     if isinstance(models, dict) and len(models) > 32:
-        record["modelUsage"] = _fold_model_usage(models, max_entries=32, record=record)
-        _add_record_warning(record, "model_buckets_folded")
-    record["activeDates"] = (record.get("activeDates") or [])[-90:]
-    tbm = record.get("todayTokensByModel")
+        out["modelUsage"] = _fold_model_usage(models, max_entries=32, record=out)
+        _add_record_warning(out, "model_buckets_folded")
+    if "activeDates" in out and isinstance(out["activeDates"], list):
+        out["activeDates"] = out["activeDates"][-90:]
+    tbm = out.get("todayTokensByModel")
     if isinstance(tbm, dict) and len(tbm) > 32:
-        record["todayTokensByModel"] = _fold_today_models(tbm, max_entries=32)
-        _add_record_warning(record, "model_buckets_folded")
+        out["todayTokensByModel"] = _fold_today_models(tbm, max_entries=32)
+        _add_record_warning(out, "model_buckets_folded")
 
-    payload = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
+    payload = json.dumps(out, separators=(",", ":"), allow_nan=False) + "\n"
     if len(payload.encode("utf-8")) <= MAX_RECORD_BYTES:
         return payload
 
-    record.pop("modelUsage", None)
-    record.pop("todayTokensByModel", None)
-    record["activeDates"] = []
-    _add_record_warning(record, "payload_truncated")
-    payload = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
+    out.pop("modelUsage", None)
+    out.pop("todayTokensByModel", None)
+    if "activeDates" in out:
+        out["activeDates"] = []
+    _add_record_warning(out, "payload_truncated")
+    payload = json.dumps(out, separators=(",", ":"), allow_nan=False) + "\n"
     if len(payload.encode("utf-8")) > MAX_RECORD_BYTES:
         raise ValueError("record exceeds payload ceiling")
     return payload
@@ -3935,7 +4068,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         sys.stdout.write(serialize_record(record))
-    except ValueError:
+    except ValueError as error:
+        print(f"hermes-usage: {error}", file=sys.stderr)
         return 1
     return 0
 

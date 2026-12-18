@@ -79,7 +79,12 @@ def directory(path, create=False):
     Root-owned ancestors are allowed; the final directory must be user-owned.
     No /tmp exception: use a private directory beneath a trusted home.
     """
-    path = Path(path)
+    raw_path = os.fspath(path)
+    if isinstance(raw_path, bytes):
+        if b'\x00' in raw_path: raise OSError('unsafe path')
+        raw_path = os.fsdecode(raw_path)
+    if not raw_path or '\x00' in raw_path: raise OSError('unsafe path')
+    path = Path(raw_path)
     if not path.is_absolute() or '..' in path.parts: raise OSError('unsafe path')
     fds = []; edges = []
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -92,10 +97,15 @@ def directory(path, create=False):
         fds.append(os.open('/', flags)); check(fds[-1])
         for name in path.parts[1:]:
             parent = fds[-1]
-            if create:
+            try:
+                fd = os.open(name, flags, dir_fd=parent)
+            except FileNotFoundError:
+                if not create:
+                    raise
                 try: os.mkdir(name, 0o700, dir_fd=parent)
                 except FileExistsError: pass
-            fd = os.open(name, flags, dir_fd=parent); fds.append(fd)
+                fd = os.open(name, flags, dir_fd=parent)
+            fds.append(fd)
             check(fd); edges.append((parent, name, fd))
         check(fds[-1], True)
         def verify():
@@ -111,12 +121,18 @@ def directory(path, create=False):
 
 
 def atomic_write(folder, name, payload):
-    if '/' in name or name in ('.', '..'): raise OSError('unsafe filename')
+    if not isinstance(name, str) or not name or '\x00' in name or '/' in name or name in ('.', '..'):
+        raise OSError('unsafe filename')
     with directory(folder, create=True) as (dfd, verify):
         temp = '.quota-' + secrets.token_hex(12)
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
         try:
-            with os.fdopen(fd, 'wb') as stream:
+            try:
+                stream = os.fdopen(fd, 'wb')
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream:
                 stream.write(payload); stream.flush(); os.fsync(stream.fileno())
             verify()
             os.replace(temp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
@@ -129,8 +145,9 @@ def atomic_write(folder, name, payload):
 
 def write_snapshot(folder, provider, record):
     if provider not in PROVIDERS: raise ValueError('unsupported provider')
-    if validate(record, provider, time.time()) is None: raise ValueError('invalid snapshot')
-    payload = json.dumps(record, allow_nan=False, separators=(',', ':')).encode()
+    sanitized = validate(record, provider, time.time())
+    if sanitized is None: raise ValueError('invalid snapshot')
+    payload = json.dumps(sanitized, allow_nan=False, separators=(',', ':')).encode()
     if len(payload) > CAP: raise ValueError('snapshot ceiling')
     atomic_write(folder, provider + '.json', payload)
 
