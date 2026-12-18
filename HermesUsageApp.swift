@@ -61,7 +61,7 @@ struct AboutPanel: View {
             skippedVersion: updater.skippedVersion
         )
         VStack(spacing: 16) {
-            Image(nsImage: NSApp.applicationIconImage)
+            Image(nsImage: NSApplication.shared.applicationIconImage)
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 96, height: 96)
@@ -140,6 +140,9 @@ struct AboutPanel: View {
         }
         .padding(24)
         .frame(minWidth: 300)
+        .onAppear {
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
     }
 
     /// One label Text + one value Text per row — two distinct AXStaticTexts,

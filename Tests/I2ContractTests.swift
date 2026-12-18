@@ -7,20 +7,41 @@
 import Foundation
 import SwiftUI
 
-var failures = 0
-var passes = 0
+private final class TestCounters: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _passes = 0
+    private var _failures = 0
+
+    func record(_ cond: Bool) {
+        lock.lock()
+        if cond { _passes += 1 } else { _failures += 1 }
+        lock.unlock()
+    }
+
+    func snapshot() -> (passes: Int, failures: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (_passes, _failures)
+    }
+}
+
+private let counters = TestCounters()
 
 func expect(_ cond: Bool, _ label: String) {
-    if cond { passes += 1; print("  ✓ \(label)") }
-    else { failures += 1; print("  ✗ FAIL: \(label)") }
+    counters.record(cond)
+    if cond { print("  ✓ \(label)") }
+    else { print("  ✗ FAIL: \(label)") }
 }
 
 /// Scripted executor: returns queued outcomes in order.
-final class ScriptedExecutor: CollectorExecuting {
+final class ScriptedExecutor: CollectorExecuting, @unchecked Sendable {
+    private let lock = NSLock()
     var outcomes: [CollectorOutcome]
     var runCount = 0
     init(_ outcomes: [CollectorOutcome]) { self.outcomes = outcomes }
     func run(timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome {
+        lock.lock()
+        defer { lock.unlock() }
         runCount += 1
         if outcomes.isEmpty { return CollectorOutcome(kind: .failure("script exhausted"), elapsed: 0) }
         return outcomes.removeFirst()
@@ -29,7 +50,8 @@ final class ScriptedExecutor: CollectorExecuting {
 
 /// Gated executor: blocks on a semaphore for the specified 1-based invocation
 /// so tests can assert mid-refresh `.loading` state deterministically.
-final class GatedExecutor: CollectorExecuting {
+final class GatedExecutor: CollectorExecuting, @unchecked Sendable {
+    private let lock = NSLock()
     private var outcomes: [CollectorOutcome]
     private let blockOnCall: Int
     let enteredBlockedCall = DispatchSemaphore(value: 0)
@@ -41,12 +63,26 @@ final class GatedExecutor: CollectorExecuting {
         self.blockOnCall = blockOnCall
     }
 
+    func waitForBlockedCall(timeoutSeconds: TimeInterval = 2) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { [enteredBlockedCall] in
+                let ok = enteredBlockedCall.wait(timeout: .now() + timeoutSeconds) == .success
+                continuation.resume(returning: ok)
+            }
+        }
+    }
+
     func run(timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome {
+        lock.lock()
         callIndex += 1
-        if callIndex == blockOnCall {
+        let shouldBlock = (callIndex == blockOnCall)
+        lock.unlock()
+        if shouldBlock {
             enteredBlockedCall.signal()
             _ = releaseBlockedCall.wait(timeout: .now() + 5)
         }
+        lock.lock()
+        defer { lock.unlock() }
         if outcomes.isEmpty { return CollectorOutcome(kind: .failure("script exhausted"), elapsed: 0) }
         return outcomes.removeFirst()
     }
@@ -787,8 +823,12 @@ struct I2Tests {
             // Trigger second refresh to consume the wrong-producer outcome
             await MainActor.run { m.refresh() }
             _ = await drainModel(m)
-            // Second load with wrong producer is rejected
-            expect(m.loadState == .stale("Usage format not recognized"), "wrong producer makes model stale")
+            // Second load with wrong producer is rejected with structured diagnostic (#8.13)
+            if case .stale(let msg) = m.loadState {
+                expect(msg.hasPrefix("Usage format not recognized:"), "wrong producer makes model stale with diagnostic: \(msg)")
+            } else {
+                expect(false, "wrong producer makes model stale, got \(m.loadState)")
+            }
             expect(m.record?.todayTotalTokens == 400, "previous valid record retained (400 tokens)")
         }
 
@@ -806,7 +846,12 @@ struct I2Tests {
             expect(m.loadState == .success, "valid load succeeds")
             await MainActor.run { m.refresh() }
             _ = await drainModel(m)
-            expect(m.loadState == .stale("Usage format not recognized"), "wrong name makes model stale")
+            if case .stale(let msg) = m.loadState {
+                expect(msg.hasPrefix("Usage format not recognized:") && msg.contains("unexpected name 'Not Hermes'"),
+                       "wrong name makes model stale with diagnostic: \(msg)")
+            } else {
+                expect(false, "wrong name makes model stale, got \(m.loadState)")
+            }
             expect(m.record?.todayTotalTokens == 500, "previous valid record retained")
         }
 
@@ -824,7 +869,12 @@ struct I2Tests {
             expect(m.loadState == .success, "valid load succeeds")
             await MainActor.run { m.refresh() }
             _ = await drainModel(m)
-            expect(m.loadState == .stale("Usage format not recognized"), "unsupported schemaVersion makes model stale")
+            if case .stale(let msg) = m.loadState {
+                expect(msg.hasPrefix("Usage format not recognized:") && msg.contains("unsupported schemaVersion 99"),
+                       "unsupported schemaVersion makes model stale with diagnostic: \(msg)")
+            } else {
+                expect(false, "unsupported schemaVersion makes model stale, got \(m.loadState)")
+            }
             expect(m.record?.todayTotalTokens == 600, "previous valid record retained")
         }
 
@@ -842,7 +892,12 @@ struct I2Tests {
             expect(m.loadState == .success, "valid load succeeds")
             await MainActor.run { m.refresh() }
             _ = await drainModel(m)
-            expect(m.loadState == .stale("Usage format not recognized"), "wrong id makes model stale")
+            if case .stale(let msg) = m.loadState {
+                expect(msg.hasPrefix("Usage format not recognized:") && msg.contains("unexpected id 'not-hermes'"),
+                       "wrong id makes model stale with diagnostic: \(msg)")
+            } else {
+                expect(false, "wrong id makes model stale, got \(m.loadState)")
+            }
             expect(m.record?.todayTotalTokens == 700, "previous valid record retained")
         }
 
@@ -1074,15 +1129,41 @@ struct I2Tests {
                 }
                 if exp.keys.contains("expect_cost_legend") {
                     let expectLegend = (exp["expect_cost_legend"] as? String) != nil
-                    let actualLegend = (fixture.details?.totals?.estimatedUsd == nil) || hasNilProviderCost(fixture)
+                    let actualLegend = shouldShowCostUnavailableLegend(fixture)
                     expect(actualLegend == expectLegend, "\(name): cost legend visibility matches (\(actualLegend))")
                 }
-                if let expectedProviderCost = exp["expect_provider_row_cost"] as? String,
-                   let firstProvider = fixture.providerUsage?.keys.sorted().first {
-                    let resolved = resolveProviderCost(rec: fixture, providerName: firstProvider,
-                                                       legacyCost: fixture.providerUsage?[firstProvider]?.estimatedCostUsd)
-                    expect(compactCost(resolved) == expectedProviderCost,
-                           "\(name): provider row cost == '\(expectedProviderCost)', got '\(compactCost(resolved))'")
+                if let providers = fixture.providerUsage {
+                    let sortedProviders = providers.keys.sorted()
+                    if let expectedProviderCost = exp["expect_provider_row_cost"] as? String,
+                       let firstProvider = sortedProviders.first {
+                        let resolved = resolveProviderCost(rec: fixture, providerName: firstProvider,
+                                                           legacyCost: providers[firstProvider]?.estimatedCostUsd)
+                        expect(compactCost(resolved) == expectedProviderCost,
+                               "\(name): first provider row cost == '\(expectedProviderCost)', got '\(compactCost(resolved))'")
+                    }
+                    // Verify every provider in the fixture (not just `.first`) resolves cleanly (#6).
+                    for providerName in sortedProviders {
+                        let usage = providers[providerName]!
+                        let breakdown = resolveProviderCostBreakdown(rec: fixture, providerName: providerName, usage: usage)
+                        let disp = providerCostDisplay(estimatedUsd: breakdown.estimatedUsd, actualUsd: breakdown.actualUsd)
+                        if let actual = breakdown.actualUsd {
+                            expect(disp.value == compactCost(actual) && disp.sublabel == "actual",
+                                   "\(name)/\(providerName): actual cost renders '\(compactCost(actual))' (actual), got '\(disp.value)'/\(disp.sublabel ?? "nil")")
+                        } else if let est = breakdown.estimatedUsd {
+                            expect(disp.value == compactCost(est) && disp.sublabel == nil,
+                                   "\(name)/\(providerName): estimated cost renders '\(compactCost(est))', got '\(disp.value)'/\(disp.sublabel ?? "nil")")
+                        } else {
+                            expect(disp.value == "—" && disp.sublabel == nil,
+                                   "\(name)/\(providerName): nil cost renders '—', got '\(disp.value)'")
+                        }
+                    }
+                    if name == "t9-tier3-comprehensive.json" {
+                        expect(Set(sortedProviders) == Set(["anthropic", "openrouter", "nous", "local"]),
+                               "\(name): all 4 providers present and verified")
+                        let orBreak = resolveProviderCostBreakdown(rec: fixture, providerName: "openrouter", usage: providers["openrouter"]!)
+                        expect(orBreak.estimatedUsd == nil && orBreak.actualUsd == 2.35,
+                               "\(name)/openrouter: actualCostUsd 2.35 verified")
+                    }
                 }
             }
 
@@ -2576,7 +2657,7 @@ struct I2Tests {
             expect(m.loadState == .success && m.record?.todayTotalTokens == 111, "first load populates record")
 
             await MainActor.run { m.refresh() }
-            let entered = gated.enteredBlockedCall.wait(timeout: .now() + 2) == .success
+            let entered = await gated.waitForBlockedCall(timeoutSeconds: 2)
             expect(entered, "second refresh entered background executor")
             let midState = await MainActor.run { (m.isLoading, m.loadState, m.record?.todayTotalTokens,
                                                   shouldShowLoadingPlaceholder(loadState: m.loadState, record: m.record, accounts: m.effectiveAccounts),
@@ -2784,10 +2865,13 @@ struct I2Tests {
             expect(hasStaleOrResetAccount(accounts: [freshSnap], now: Date(timeIntervalSince1970: baseEpoch + 601)),
                    "expired snapshot marks account stale")
 
-            // Live UsageModel.refreshIfStale triggers refresh when account is expired even if local record is fresh
-            let nowEpoch = Int(Date().timeIntervalSince1970)
-            let isoNow = ISO8601DateFormatter().string(from: Date())
-            let todayStr = dayParser.string(from: Date())
+            // Live UsageModel.refreshIfStale gates expired-account refreshes on cooldown (#8.2):
+            // immediate reopen after refreshing an already-expired account must NOT storm-spawn
+            // Python, whereas reopening after the 60s cooldown DOES trigger a re-read.
+            let baseNow = Date()
+            let nowEpoch = Int(baseNow.timeIntervalSince1970)
+            let isoNow = ISO8601DateFormatter().string(from: baseNow)
+            let todayStr = calendarDayString(from: baseNow)
             let expiredAcctJSON =
                 "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
                 "\"updatedAt\":\"\(isoNow)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":50," +
@@ -2807,12 +2891,17 @@ struct I2Tests {
             let mAcct = await MainActor.run { UsageModel(executor: ex, collectorTimeout: 5) }
             _ = await drainModel(mAcct)
             expect(ex.runCount == 1 && mAcct.record?.todayTotalTokens == 50, "initial fresh local load with expired account")
-            await MainActor.run { mAcct.refreshIfStale() }
+            // Immediate reopen within cooldown must NOT spawn Python again (#8.2)
+            await MainActor.run { mAcct.refreshIfStale(now: baseNow.addingTimeInterval(5)) }
+            _ = await drainModel(mAcct)
+            expect(ex.runCount == 1, "#8.2: refreshIfStale suppresses expired-account storm within cooldown")
+            // Once cooldown elapses, refreshIfStale re-reads disk for fresher exports
+            await MainActor.run { mAcct.refreshIfStale(now: baseNow.addingTimeInterval(accountStaleRefreshCooldown + 5)) }
             _ = await drainModel(mAcct)
             expect(ex.runCount == 2 && mAcct.record?.todayTotalTokens == 55,
-                   "refreshIfStale triggered local re-read due to expired account snapshot")
+                   "refreshIfStale triggered local re-read after cooldown elapsed for expired account snapshot")
             // Now both local record and account are fresh — refreshIfStale should NOT re-run
-            await MainActor.run { mAcct.refreshIfStale() }
+            await MainActor.run { mAcct.refreshIfStale(now: baseNow.addingTimeInterval(accountStaleRefreshCooldown + 10)) }
             _ = await drainModel(mAcct)
             expect(ex.runCount == 2, "refreshIfStale skips re-read when both local record and accounts are fresh")
         }
@@ -2948,8 +3037,10 @@ struct I2Tests {
                    "generalized banner copy used, got '\(summary.bannerText ?? "nil")'")
             expect(summary.bannerText?.contains("1 of 2 stores unreadable") == true,
                    "banner enriches with exact failed store count, got '\(summary.bannerText ?? "nil")'")
-            expect(summary.bannerText?.contains("SQLite op budget exceeded") == true && summary.bannerText?.contains("20k row cap reached") == true,
-                   "banner enriches with budget and 20k row cap context, got '\(summary.bannerText ?? "nil")'")
+            expect(summary.bannerText?.contains("SQLite op budget exceeded") == true
+                   && summary.bannerText?.contains("usage row/group cap reached (500k rows / 20k groups)") == true
+                   && !(summary.bannerText?.contains("20k row cap reached") ?? false),
+                   "banner enriches with budget and accurate 500k row / 20k group cap context, got '\(summary.bannerText ?? "nil")'")
             expect(!(summary.bannerText?.contains("older activity") ?? false),
                    "banner no longer claims 'totals may omit older activity'")
             expect(summary.contextReasons.filter { $0.contains("unreadable") }.count == 1,
@@ -4073,18 +4164,25 @@ struct I2Tests {
             expect(missingVer.shortVersionDisplay == "version unavailable" && missingVer.statusDisplay == "version unavailable",
                    "AppVersion unavailable fields preserved")
 
+            let suiteName = "com.hermes.usage.i2tests.\(UUID().uuidString)"
+            let ephemeralDefaults = UserDefaults(suiteName: suiteName)!
+            defer { ephemeralDefaults.removePersistentDomain(forName: suiteName) }
+
             let (relAutoEnabled, devAutoEnabled, missingAutoEnabled) = await MainActor.run { () -> (Bool, Bool, Bool) in
                 let relUpdater = AutoUpdater(
                     currentVersionString: releaseVer.shortVersion ?? "",
-                    isReleaseChannel: releaseVer.isPublishedRelease
+                    isReleaseChannel: releaseVer.isPublishedRelease,
+                    userDefaults: ephemeralDefaults
                 )
                 let devUpdater = AutoUpdater(
                     currentVersionString: devVer.shortVersion ?? "",
-                    isReleaseChannel: devVer.isPublishedRelease
+                    isReleaseChannel: devVer.isPublishedRelease,
+                    userDefaults: ephemeralDefaults
                 )
                 let missingUpdater = AutoUpdater(
                     currentVersionString: missingVer.shortVersion ?? "",
-                    isReleaseChannel: missingVer.isPublishedRelease
+                    isReleaseChannel: missingVer.isPublishedRelease,
+                    userDefaults: ephemeralDefaults
                 )
                 return (relUpdater.isAutomaticCheckEnabled, devUpdater.isAutomaticCheckEnabled, missingUpdater.isAutomaticCheckEnabled)
             }
@@ -4093,8 +4191,367 @@ struct I2Tests {
             expect(!missingAutoEnabled, "unreadable AppVersion disables automatic update checks")
         }
 
+        // ---- Audit regressions (#8.1–#8.14, #11.3.1–#11.3.3) ----
+
+        print("Audit #8.1: mainContentRoute shares one structural branch across .loading/.success/.stale")
+        do {
+            let popRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"todayTotalTokens\":42}"
+            ))
+            let snap = AccountSnapshot(
+                schemaVersion: 1, provider: "nous", scope: "account", accountSelection: "auto",
+                fetchedAt: 1000, expiresAt: 1600, source: "test", plan: "Pro", windows: [],
+                available: true, status: "observed", accessStatus: "allowed", remainingUsd: 5.0, currency: "USD"
+            )
+            expect(mainContentRoute(loadState: .initial, record: nil, accounts: []) == .loadingPlaceholder,
+                   ".initial routes to loadingPlaceholder")
+            expect(mainContentRoute(loadState: .loading, record: nil, accounts: []) == .loadingPlaceholder,
+                   "empty .loading routes to loadingPlaceholder")
+            expect(mainContentRoute(loadState: .loading, record: popRec, accounts: []) == .populated,
+                   ".loading with retained record routes to .populated")
+            expect(mainContentRoute(loadState: .loading, record: nil, accounts: [snap]) == .populated,
+                   ".loading with retained accounts routes to .populated")
+            expect(mainContentRoute(loadState: .success, record: popRec, accounts: []) == .populated,
+                   ".success routes to identical .populated branch")
+            expect(mainContentRoute(loadState: .stale("err"), record: popRec, accounts: []) == .populated,
+                   ".stale routes to identical .populated branch")
+        }
+
+        print("Audit #8.2: shouldRefreshForStaleAccounts gates expired storms while allowing newly crossed boundaries")
+        do {
+            let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+            let alreadyExpired = AccountSnapshot(
+                schemaVersion: 1, provider: "nous", scope: "account", accountSelection: "auto",
+                fetchedAt: t0.timeIntervalSince1970 - 700, expiresAt: t0.timeIntervalSince1970 - 10,
+                source: "test", plan: "Pro", windows: [], available: true, status: "observed",
+                accessStatus: "allowed", remainingUsd: 5.0, currency: "USD"
+            )
+            expect(!shouldRefreshForStaleAccounts(accounts: [alreadyExpired], lastRefreshAt: t0, now: t0.addingTimeInterval(5)),
+                   "already-expired snapshot within 60s cooldown does NOT re-trigger refresh")
+            expect(shouldRefreshForStaleAccounts(accounts: [alreadyExpired], lastRefreshAt: t0, now: t0.addingTimeInterval(60)),
+                   "already-expired snapshot re-triggers once 60s cooldown elapses")
+
+            let crossingSoon = AccountSnapshot(
+                schemaVersion: 1, provider: "anthropic", scope: "account", accountSelection: "auto",
+                fetchedAt: t0.timeIntervalSince1970 - 590, expiresAt: t0.timeIntervalSince1970 + 10,
+                source: "test", plan: "Max",
+                windows: [AccountWindow(label: "5h", usedPercent: 50, remainingPercent: 50, resetAt: t0.timeIntervalSince1970 + 5)],
+                available: true, status: "observed", accessStatus: "allowed", remainingUsd: nil, currency: nil
+            )
+            expect(!shouldRefreshForStaleAccounts(accounts: [crossingSoon], lastRefreshAt: t0, now: t0.addingTimeInterval(3)),
+                   "fresh snapshot before resetAt does not trigger")
+            expect(shouldRefreshForStaleAccounts(accounts: [crossingSoon], lastRefreshAt: t0, now: t0.addingTimeInterval(6)),
+                   "newly crossed resetAt after lastRefreshAt triggers immediately once")
+            expect(!shouldRefreshForStaleAccounts(accounts: [crossingSoon], lastRefreshAt: t0.addingTimeInterval(7), now: t0.addingTimeInterval(9)),
+                   "after refreshing past resetAt, repeat opens before expiry stay quiet")
+            expect(shouldRefreshForStaleAccounts(accounts: [crossingSoon], lastRefreshAt: t0.addingTimeInterval(7), now: t0.addingTimeInterval(11)),
+                   "newly crossed expiresAt after prior refresh triggers immediately once")
+        }
+
+        print("Audit #8.3 + #8.14: UsageModel weak-self deallocation and uncaughtSignal classification")
+        do {
+            let sigOut = CollectorRunner.classify(
+                exitStatus: 9,
+                terminationReason: .uncaughtSignal,
+                timedOut: false,
+                outputTruncated: false,
+                data: Data(),
+                stderrText: "",
+                elapsed: 0.1
+            )
+            if case .failure(let msg) = sigOut.kind {
+                expect(msg.contains("signal 9") && !msg.contains("exit 9"),
+                       "uncaughtSignal classified as signal 9, got '\(msg)'")
+            } else {
+                expect(false, "expected failure for uncaughtSignal")
+            }
+
+            // Verify UsageModel does not strongly retain itself in its refresh Task while blocked.
+            let gated = GatedExecutor([
+                CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"todayTotalTokens\":1}"
+                )), elapsed: 0.01)
+            ], blockOnCall: 1)
+            weak var weakModel: UsageModel?
+            var strongModel: UsageModel? = await MainActor.run { UsageModel(executor: gated, collectorTimeout: 5) }
+            weakModel = strongModel
+            let entered = await gated.waitForBlockedCall(timeoutSeconds: 2)
+            expect(entered, "dealloc probe entered blocked executor")
+            await MainActor.run { strongModel = nil }
+            expect(weakModel == nil, "UsageModel deallocates promptly without strong self retain in refresh task")
+            gated.releaseBlockedCall.signal()
+        }
+
+        print("Audit #8.6: WeekBars stores todayString for midnight diffing")
+        do {
+            let days = [
+                RecentDay(date: "2026-10-19", messageCount: 100),
+                RecentDay(date: "2026-10-20", messageCount: 200),
+            ]
+            let beforeMidnight = WeekBars(days: days, palettePrimary: .primary, paletteSecondary: .secondary, todayString: "2026-10-20")
+            let afterMidnight = WeekBars(days: days, palettePrimary: .primary, paletteSecondary: .secondary, todayString: "2026-10-21")
+            expect(beforeMidnight.todayString == "2026-10-20" && afterMidnight.todayString == "2026-10-21"
+                   && beforeMidnight.todayString != afterMidnight.todayString,
+                   "WeekBars carries todayString as a distinct stored property across midnight")
+        }
+
+        print("Audit #8.8: ManualUpdateCheckBannerState resets on close and background checks")
+        do {
+            var state = ManualUpdateCheckBannerState.inactive
+            expect(!state.showsFeedback, "inactive suppresses background check banners")
+            state.handleUpdaterStateChange(.checking)
+            expect(!state.showsFeedback, "silent background .checking stays hidden")
+            state.handleUpdaterStateChange(.upToDate(checkedAt: Date(), latestVersion: nil))
+            expect(!state.showsFeedback, "silent background .upToDate stays hidden")
+
+            state.beginManualCheck()
+            expect(state.showsFeedback, "manual check enables feedback")
+            state.handleUpdaterStateChange(.checking)
+            expect(state.showsFeedback, "manual .checking stays visible")
+            state.handleUpdaterStateChange(.upToDate(checkedAt: Date(), latestVersion: nil))
+            expect(state == .showingUpToDate && state.showsFeedback, "manual .upToDate stays visible until dismissed or closed")
+
+            // A later background check starting after .upToDate must suppress feedback
+            state.handleUpdaterStateChange(.checking)
+            expect(state == .inactive && !state.showsFeedback,
+                   "subsequent background .checking after manual .upToDate resets feedback state")
+
+            // Closing the popover (onDisappear -> reset()) clears feedback
+            state.beginManualCheck()
+            state.handleUpdaterStateChange(.upToDate(checkedAt: Date(), latestVersion: nil))
+            state.reset()
+            expect(state == .inactive && !state.showsFeedback, "reset() on popover close clears manual check state")
+        }
+
+        print("Audit #8.9 + #11.3.3: per-provider expired retention, row ordering, and quota-only noStores")
+        do {
+            let now = Date(timeIntervalSince1970: 1_750_000_000)
+            let expAnthropic = AccountSnapshot(
+                schemaVersion: 1, provider: "anthropic", scope: "account", accountSelection: "auto",
+                fetchedAt: now.timeIntervalSince1970 - 700, expiresAt: now.timeIntervalSince1970 - 10,
+                source: "claude-code", plan: "Max", windows: [], available: true,
+                status: "observed", accessStatus: "unknown", remainingUsd: nil, currency: nil
+            )
+            let freshOpenRouter = AccountSnapshot(
+                schemaVersion: 1, provider: "openrouter", scope: "account", accountSelection: "auto",
+                fetchedAt: now.timeIntervalSince1970 - 10, expiresAt: now.timeIntervalSince1970 + 590,
+                source: "openrouter", plan: "Pay-as-you-go", windows: [], available: true,
+                status: "observed", accessStatus: "unknown", remainingUsd: 12.0, currency: "USD"
+            )
+            let freshNous = AccountSnapshot(
+                schemaVersion: 1, provider: "nous", scope: "account", accountSelection: "auto",
+                fetchedAt: now.timeIntervalSince1970 - 10, expiresAt: now.timeIntervalSince1970 + 590,
+                source: "hermes-account-usage", plan: "Pro", windows: [], available: true,
+                status: "observed", accessStatus: "allowed", remainingUsd: 4.0, currency: "USD"
+            )
+
+            // 1 of 2 providers expired on disk -> collector returns only fresh openrouter -> expired anthropic retained!
+            let partialRetained = mergeRetainedAccounts(
+                previous: [expAnthropic, freshOpenRouter],
+                previousScope: .appDefaultRoot,
+                incoming: [freshOpenRouter],
+                incomingScope: .appDefaultRoot,
+                now: now
+            )
+            expect(partialRetained.map(\.provider) == ["openrouter", "anthropic"],
+                   "#11.3.3: expired anthropic retained per-provider alongside fresh openrouter, got \(partialRetained.map(\.provider))")
+
+            // Unexpired nous removed on disk while openrouter stays -> nous NOT retained
+            let deletedFresh = mergeRetainedAccounts(
+                previous: [freshNous, freshOpenRouter],
+                previousScope: .appDefaultRoot,
+                incoming: [freshOpenRouter],
+                incomingScope: .appDefaultRoot,
+                now: now
+            )
+            expect(deletedFresh.map(\.provider) == ["openrouter"],
+                   "deleted fresh provider is cleared rather than retained, got \(deletedFresh.map(\.provider))")
+
+            // orderedAccountSnapshots puts fresh rows first and retains total count == rendered count
+            let ordered = orderedAccountSnapshots([expAnthropic, freshOpenRouter], now: now)
+            expect(ordered.count == 2 && ordered.map(\.provider) == ["openrouter", "anthropic"],
+                   "#8.9: orderedAccountSnapshots places fresh first and preserves total row count")
+
+            // Quota-only setup (hasLocalStats: false) followed by noStores when all snapshots expire
+            // transitions to .noStores (not .stale) while keeping expired accounts retained.
+            let liveNow = Int(Date().timeIntervalSince1970)
+            let quotaOnlyJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":false," +
+                "\"accounts\":[{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\",\"accountSelection\":\"auto\"," +
+                "\"fetchedAt\":\(liveNow - 700),\"expiresAt\":\(liveNow - 10),\"source\":\"test\",\"plan\":\"Pro\"," +
+                "\"windows\":[],\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\",\"remainingUsd\":5.0,\"currency\":\"USD\"}]}"
+            let mQuotaOnly = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([
+                    CollectorOutcome(kind: .success(jsonData(quotaOnlyJSON)), elapsed: 0.01),
+                    CollectorOutcome(kind: .noStores("no Hermes Agent session store found"), elapsed: 0.01),
+                ])
+                return UsageModel(executor: ex, collectorTimeout: 5, launchScope: .appDefaultRoot)
+            }
+            _ = await drainModel(mQuotaOnly)
+            expect(mQuotaOnly.loadState == .noData && mQuotaOnly.effectiveAccounts.count == 1,
+                   "quota-only initial load sets .noData with 1 account")
+            await MainActor.run { mQuotaOnly.refresh() }
+            _ = await drainModel(mQuotaOnly)
+            if case .noStores = mQuotaOnly.loadState {
+                expect(!mQuotaOnly.isStale && mQuotaOnly.effectiveAccounts.count == 1,
+                       "#11.3.3: quota-only .noData → .noStores does not fabricate .stale and retains expired account")
+            } else {
+                expect(false, "expected .noStores for quota-only expiry, got \(mQuotaOnly.loadState)")
+            }
+        }
+
+        print("Audit #8.10: raw accountingDate string survives westward timezone travel")
+        do {
+            let utcMinus4 = TimeZone(secondsFromGMT: -4 * 3600)!
+            let utcMinus7 = TimeZone(secondsFromGMT: -7 * 3600)!
+            let utcPlus9 = TimeZone(secondsFromGMT: 9 * 3600)!
+            // 2026-10-20 18:00:00Z -> 14:00 in UTC-4 (Oct 20), 11:00 in UTC-7 (Oct 20), 03:00 in UTC+9 (Oct 21)
+            let instant = ISO8601DateFormatter().date(from: "2026-10-20T18:00:00Z")!
+            expect(!isCalendarDayStale(accountingDateString: "2026-10-20", updatedAt: instant, now: instant, timeZone: utcMinus4),
+                   "same day in UTC-4 is not stale")
+            expect(!isCalendarDayStale(accountingDateString: "2026-10-20", updatedAt: instant, now: instant, timeZone: utcMinus7),
+                   "#8.10: westward travel UTC-4 → UTC-7 on same calendar day is NOT falsely stale")
+            expect(isCalendarDayStale(accountingDateString: "2026-10-20", updatedAt: instant, now: instant, timeZone: utcPlus9),
+                   "#8.10: eastward travel across midnight into Oct 21 IS day-stale")
+
+            let badDateRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"accountingDate\":\"2026-02-30\"}"
+            ))
+            expect(recordAccountingDateString(badDateRec) == nil, "invalid calendar date string rejected cleanly")
+        }
+
+        print("Audit #11.3.1: actual-cost-only and subscription-included providers are not unknown cost")
+        do {
+            let actualAndSubRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"providerUsage\":{" +
+                "\"anthropic\":{\"tokens\":1000,\"estimatedCostUsd\":1.50,\"actualCostUsd\":null}," +
+                "\"openrouter\":{\"tokens\":2000,\"estimatedCostUsd\":null,\"actualCostUsd\":2.35}," +
+                "\"openai-codex\":{\"tokens\":3000,\"subscriptionTokens\":3000,\"estimatedCostUsd\":null,\"actualCostUsd\":null}" +
+                "}," +
+                "\"details\":{\"providerKeySpace\":\"canonical\"," +
+                "\"totals\":{\"estimatedUsd\":1.50,\"actualUsd\":2.35,\"latestStatusRows\":{\"estimated\":1,\"actual\":2,\"included\":3,\"unknown\":0}}," +
+                "\"providers\":{" +
+                "\"anthropic\":{\"estimatedUsd\":1.50,\"actualUsd\":null,\"latestStatusRows\":{\"estimated\":1,\"actual\":0,\"included\":0,\"unknown\":0}}," +
+                "\"openrouter\":{\"estimatedUsd\":null,\"actualUsd\":2.35,\"latestStatusRows\":{\"estimated\":0,\"actual\":2,\"included\":0,\"unknown\":0}}," +
+                "\"openai-codex\":{\"estimatedUsd\":null,\"actualUsd\":null,\"latestStatusRows\":{\"estimated\":0,\"actual\":0,\"included\":3,\"unknown\":0}}" +
+                "}}}"
+            ))
+            expect(!hasNilProviderCost(actualAndSubRec),
+                   "#11.3.1: actual-only + subscription-included providers do not trigger hasNilProviderCost")
+            expect(!hasUnknownCostContributor(actualAndSubRec),
+                   "#11.3.1: hasUnknownCostContributor is false when all providers are estimated, actual, or subscription-included")
+            expect(unknownCostContributorCount(actualAndSubRec) == 0,
+                   "#11.3.1: unknownCostContributorCount is 0, got \(unknownCostContributorCount(actualAndSubRec))")
+            expect(!shouldShowCostUnavailableLegend(actualAndSubRec),
+                   "#11.3.1: no spurious '— Cost unavailable; not zero' legend when no unknown costs exist")
+            expect(totalsCostChipText(actualAndSubRec) == "$1.50",
+                   "#11.3.1: Est. USD chip stays unqualified '$1.50', got '\(totalsCostChipText(actualAndSubRec))'")
+
+            // Mixed subscription-included + unknown row MUST still flag unknown cost
+            let mixedSubUnknown = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"providerUsage\":{\"openai-codex\":{\"tokens\":3000,\"subscriptionTokens\":1000,\"estimatedCostUsd\":null,\"actualCostUsd\":null}}," +
+                "\"details\":{\"providerKeySpace\":\"canonical\"," +
+                "\"totals\":{\"estimatedUsd\":0.0,\"latestStatusRows\":{\"estimated\":0,\"actual\":0,\"included\":2,\"unknown\":1}}," +
+                "\"providers\":{\"openai-codex\":{\"estimatedUsd\":null,\"actualUsd\":null,\"latestStatusRows\":{\"estimated\":0,\"actual\":0,\"included\":2,\"unknown\":1}}}}}"
+            ))
+            expect(hasNilProviderCost(mixedSubUnknown) && hasUnknownCostContributor(mixedSubUnknown),
+                   "#11.3.1: subscription provider with unknown rows still flags unknown cost")
+        }
+
+        print("Audit #8.11–#8.14: safe resourceURL, idempotent start(), structured diagnostics, receipt fallback, calls compact/singular")
+        do {
+            // #8.11: missing Bundle.resourceURL returns failure cleanly without force-unwrap crash
+            let missingExec = defaultCollectorExecutor(resourceURL: nil)
+            let missingOut = missingExec.run(timeout: 5, maxOutputBytes: 1024, maxErrorBytes: 1024)
+            if case .failure(let msg) = missingOut.kind {
+                expect(msg.contains("missing app bundle resources"), "#8.11: missing resourceURL returns clean failure: \(msg)")
+            } else {
+                expect(false, "#8.11: expected failure for nil resourceURL")
+            }
+
+            // #8.12: calling start() twice does not leak or crash
+            let exStart = ScriptedExecutor([
+                CollectorOutcome(kind: .success(jsonData("{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"todayTotalTokens\":10}")), elapsed: 0.01),
+                CollectorOutcome(kind: .success(jsonData("{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"todayTotalTokens\":20}")), elapsed: 0.01),
+            ])
+            let mStart = await MainActor.run { UsageModel(executor: exStart, collectorTimeout: 5) }
+            _ = await drainModel(mStart)
+            await MainActor.run { mStart.start() }
+            _ = await drainModel(mStart)
+            expect(mStart.record?.todayTotalTokens == 20 && exStart.runCount == 2,
+                   "#8.12: repeated start() invalidates prior timer and refreshes cleanly")
+
+            // #8.13: structured diagnostics for .unreadable and .unrecognized
+            let mDiagUnreadable = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":false," +
+                    "\"details\":{\"truncated\":true,\"warnings\":[\"store_unreadable\",\"sqlite_error\"],\"stores\":{\"found\":2,\"scanned\":0,\"failed\":2}}}"
+                )), elapsed: 0.01)])
+                return UsageModel(executor: ex, collectorTimeout: 5)
+            }
+            _ = await drainModel(mDiagUnreadable)
+            if case .unreadable(let diag) = mDiagUnreadable.loadState {
+                expect(diag.contains("2 of 2 stores unreadable") && diag.contains("SQLite read error"),
+                       "#8.13: .unreadable carries structured warning diagnostics, got '\(diag)'")
+            } else {
+                expect(false, "#8.13: expected .unreadable, got \(mDiagUnreadable.loadState)")
+            }
+
+            let mDiagUnrec = await MainActor.run { () -> UsageModel in
+                let ex = ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(
+                    "{\"id\":\"other\",\"name\":\"Hermes Agent\",\"schemaVersion\":2}"
+                )), elapsed: 0.01)])
+                return UsageModel(executor: ex, collectorTimeout: 5)
+            }
+            _ = await drainModel(mDiagUnrec)
+            if case .unrecognized(let diag) = mDiagUnrec.loadState {
+                expect(diag.contains("unexpected id 'other'") && diag.contains("unsupported schemaVersion 2") && diag.contains("hasLocalStats"),
+                       "#8.13: .unrecognized carries failed contract fields, got '\(diag)'")
+            } else {
+                expect(false, "#8.13: expected .unrecognized, got \(mDiagUnrec.loadState)")
+            }
+
+            // #8.14: formatUsageReceipt aligns with totalsTokensDisplay when details.totals == nil
+            let legacyExactRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"modelUsage\":{\"m1\":{\"inputTokens\":1000,\"outputTokens\":500,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0}}}"
+            ))
+            let legacyExactReceipt = formatUsageReceipt(legacyExactRec, loadState: .success, launchScope: .appDefaultRoot)
+            expect(legacyExactReceipt.contains("Recorded history: 1,500 tokens"),
+                   "#8.14: receipt falls back to modelUsage sum when details.totals == nil, got '\(legacyExactReceipt)'")
+
+            let legacyPartialRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"modelUsage\":{\"m1\":{\"inputTokens\":1000,\"outputTokens\":null,\"cacheReadInputTokens\":null,\"cacheCreationInputTokens\":null}}}"
+            ))
+            let legacyPartialReceipt = formatUsageReceipt(legacyPartialRec, loadState: .success, launchScope: .appDefaultRoot)
+            expect(legacyPartialReceipt.contains("Recorded history: at least 1,000 tokens"),
+                   "#8.14: receipt qualifies partial modelUsage fallback when details.totals == nil, got '\(legacyPartialReceipt)'")
+
+            // #8.14: totalsCallsDisplay compact formatting and singular/plural across helpers
+            let oneCallRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"details\":{\"totals\":{\"calls\":1}}}"
+            ))
+            let bigCallsRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true,\"details\":{\"totals\":{\"calls\":125000}}}"
+            ))
+            expect(totalsCallsDisplay(oneCallRec).value == "1" && totalsCallsDisplay(oneCallRec).help == "1 reported call",
+                   "#8.14: totalsCallsDisplay singular '1 reported call'")
+            expect(totalsCallsDisplay(bigCallsRec).value == "125k" && totalsCallsDisplay(bigCallsRec).help == "125,000 reported calls",
+                   "#8.14: totalsCallsDisplay formats >=100k compactly as '125k' with exact help")
+            expect(formatCallAvailability(calls: 1, unknownCallRows: nil) == "1 reported call",
+                   "#8.14: formatCallAvailability singular '1 reported call'")
+            let oneCallTask = WorkloadEntry(name: "t", tokens: 100, partialTokens: false, calls: 1, unknownCallRows: 0, estimatedUsd: 0.01)
+            expect(formatWorkloadAccessibilitySummary(oneCallTask).contains("1 call,")
+                   && !formatWorkloadAccessibilitySummary(oneCallTask).contains("1 calls"),
+                   "#8.14: formatWorkloadAccessibilitySummary singular '1 call'")
+        }
+
+        let summary = counters.snapshot()
         print("")
-        print("\(passes) passed, \(failures) failed")
-        exit(failures == 0 ? 0 : 1)
+        print("\(summary.passes) passed, \(summary.failures) failed")
+        exit(summary.failures == 0 ? 0 : 1)
     }
 }

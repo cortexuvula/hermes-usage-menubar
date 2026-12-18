@@ -485,11 +485,22 @@ let weekdayFormatter: DateFormatter = {
     return f
 }()
 
-let relativeAgeFormatter: RelativeDateTimeFormatter = {
-    let f = RelativeDateTimeFormatter()
-    f.unitsStyle = .short
-    return f
-}()
+private final class LockedRelativeAgeFormatter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let formatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .short
+        return f
+    }()
+
+    func localizedString(for date: Date, relativeTo referenceDate: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return formatter.localizedString(for: date, relativeTo: referenceDate)
+    }
+}
+
+private let relativeAgeFormatter = LockedRelativeAgeFormatter()
 
 /// Mirror of the collector's clean_provider() — strips whitespace before AND
 /// after truncating to 32 characters, defaulting empty to 'local'. Used for
@@ -564,10 +575,56 @@ func recordCollectedAt(_ rec: UsageRecord, fallbackReceivedAt: Date? = nil) -> D
     return fallbackReceivedAt
 }
 
+/// Format a calendar day as "YYYY-MM-DD" in the given timezone (Gregorian).
+func calendarDayString(from date: Date, timeZone: TimeZone = .autoupdatingCurrent) -> String {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = timeZone
+    let comps = cal.dateComponents([.year, .month, .day], from: date)
+    return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+}
+
+/// Extract and validate the record's raw "YYYY-MM-DD" local accounting day string.
+/// Retaining the raw calendar-day string avoids shifting a timezone-bound midnight Date
+/// onto yesterday during westward timezone travel (#8.10).
+func recordAccountingDateString(_ rec: UsageRecord) -> String? {
+    guard let raw = rec.accountingDate, raw.count == 10 else { return nil }
+    let parts = raw.split(separator: "-", omittingEmptySubsequences: false)
+    guard parts.count == 3,
+          parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+          let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]) else {
+        return nil
+    }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(secondsFromGMT: 0)!
+    var comps = DateComponents()
+    comps.year = year
+    comps.month = month
+    comps.day = day
+    guard let date = cal.date(from: comps) else { return nil }
+    let roundTrip = cal.dateComponents([.year, .month, .day], from: date)
+    guard roundTrip.year == year, roundTrip.month == month, roundTrip.day == day else { return nil }
+    return raw
+}
+
+/// True when the retained snapshot's calendar day differs from `now`'s local calendar day.
+/// Compares raw "YYYY-MM-DD" when present so westward timezone changes on the same calendar
+/// day never falsely trigger day-staleness (#8.10).
+func isCalendarDayStale(accountingDateString: String?,
+                        updatedAt: Date?,
+                        now: Date = Date(),
+                        timeZone: TimeZone = .autoupdatingCurrent) -> Bool {
+    let todayStr = calendarDayString(from: now, timeZone: timeZone)
+    if let dayStr = accountingDateString {
+        return dayStr != todayStr
+    }
+    guard let updatedAt else { return false }
+    return calendarDayString(from: updatedAt, timeZone: timeZone) != todayStr
+}
+
 /// Resolve the record's local accounting day: explicit `accountingDate` first,
 /// then producer `updatedAt` (for legacy records), then `fallbackReceivedAt`.
 func recordAccountingDate(_ rec: UsageRecord, fallbackReceivedAt: Date? = nil) -> Date? {
-    if let accDateStr = rec.accountingDate, let parsed = dayParser.date(from: accDateStr) {
+    if let accDateStr = recordAccountingDateString(rec), let parsed = dayParser.date(from: accDateStr) {
         return Calendar.current.startOfDay(for: parsed)
     }
     if let collected = recordCollectedAt(rec, fallbackReceivedAt: fallbackReceivedAt) {
@@ -845,6 +902,11 @@ func formatPercent(_ p: Double) -> String {
     return String(format: "%.1f%%", p)
 }
 
+/// Minimum cooldown (seconds) between account-expiry-triggered refreshes in
+/// `refreshIfStale` so persistently expired retained snapshots do not spawn the
+/// collector on every popover open (#8.2).
+let accountStaleRefreshCooldown: TimeInterval = 60
+
 /// True when any observed account snapshot has expired or has a window whose
 /// resetAt has passed, so a local-only re-read can pick up fresher exports.
 func hasStaleOrResetAccount(accounts: [AccountSnapshot], now: Date = Date()) -> Bool {
@@ -852,6 +914,32 @@ func hasStaleOrResetAccount(accounts: [AccountSnapshot], now: Date = Date()) -> 
         !isSnapshotFresh(snap, now: now)
             || snap.windows.contains(where: { isWindowResetPassed($0, now: now) })
     }
+}
+
+/// Gate `hasStaleOrResetAccount` on either a newly crossed expiry/reset boundary
+/// after `lastRefreshAt` or a minimum cooldown since `lastRefreshAt` (#8.2).
+func shouldRefreshForStaleAccounts(accounts: [AccountSnapshot],
+                                   lastRefreshAt: Date?,
+                                   now: Date = Date(),
+                                   cooldown: TimeInterval = accountStaleRefreshCooldown) -> Bool {
+    guard hasStaleOrResetAccount(accounts: accounts, now: now) else { return false }
+    guard let lastRefreshAt else { return true }
+    if now.timeIntervalSince(lastRefreshAt) >= cooldown {
+        return true
+    }
+    let lastEpoch = lastRefreshAt.timeIntervalSince1970
+    let nowEpoch = now.timeIntervalSince1970
+    for snap in accounts {
+        if snap.expiresAt > lastEpoch && snap.expiresAt <= nowEpoch {
+            return true
+        }
+        for window in snap.windows {
+            if let resetAt = window.resetAt, resetAt > lastEpoch && resetAt <= nowEpoch {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 /// B6: Display label for a provider in the accounts section.
@@ -958,13 +1046,63 @@ func nextQuotaBoundary(accounts: [AccountSnapshot], now: Date = Date()) -> Date?
 
 // MARK: - F5: Provider cost helpers
 
-/// F5: True when any provider row has a nil cost (so the legend should show
-/// even when the aggregate is known).
+/// True when a provider's rows are accounted for exclusively by subscription-included
+/// billing (no unknown-cost rows), so nil USD does not mean "unknown cost" (#11.3.1).
+private func isProviderSubscriptionIncludedOnly(rec: UsageRecord,
+                                                providerName: String,
+                                                usage: ProviderUsage) -> Bool {
+    if let providers = rec.details?.providers {
+        let matching: [ProviderDetail]
+        if rec.details?.providerKeySpace == "canonical" {
+            matching = providers[providerName].map { [$0] } ?? []
+        } else {
+            matching = providers.keys.sorted().compactMap { key in
+                cleanProvider(key) == providerName ? providers[key] : nil
+            }
+        }
+        if !matching.isEmpty {
+            let included = matching.reduce(0) { $0 + ($1.latestStatusRows?["included"] ?? 0) }
+            let unknown = matching.reduce(0) { $0 + ($1.latestStatusRows?["unknown"] ?? 0) }
+            if included > 0 && unknown == 0 {
+                return true
+            }
+            if matching.contains(where: { $0.latestStatusRows != nil }) {
+                return false
+            }
+        }
+    }
+    if let sub = usage.subscriptionTokens, sub > 0, let tok = usage.tokens, sub >= tok {
+        return true
+    }
+    return false
+}
+
+/// True when a provider row has genuinely unknown cost: neither estimated nor
+/// actual USD is observed, and the provider is not subscription-included (#11.3.1).
+func isProviderCostUnknown(rec: UsageRecord, providerName: String, usage: ProviderUsage) -> Bool {
+    let breakdown = resolveProviderCostBreakdown(rec: rec, providerName: providerName, usage: usage)
+    if breakdown.estimatedUsd != nil || breakdown.actualUsd != nil {
+        return false
+    }
+    return !isProviderSubscriptionIncludedOnly(rec: rec, providerName: providerName, usage: usage)
+}
+
+/// F5: True when any provider row has an unknown cost (so the legend should show
+/// even when the aggregate is known). Does not misclassify actual-cost-only or
+/// subscription-included providers as unknown cost (#11.3.1).
 func hasNilProviderCost(_ rec: UsageRecord) -> Bool {
     guard let providerUsage = rec.providerUsage else { return false }
-    return providerUsage.keys.contains { name in
-        resolveProviderCost(rec: rec, providerName: name, legacyCost: providerUsage[name]?.estimatedCostUsd) == nil
+    return providerUsage.contains { name, usage in
+        isProviderCostUnknown(rec: rec, providerName: name, usage: usage)
     }
+}
+
+/// Shared predicate for showing the "— Cost unavailable; not zero" legend in
+/// `totalsSection` and contract tests (#6).
+func shouldShowCostUnavailableLegend(_ rec: UsageRecord) -> Bool {
+    rec.details?.totals?.estimatedUsd == nil
+        || hasNilProviderCost(rec)
+        || hasNilWorkloadCost(rec)
 }
 
 // MARK: - t_d59ed1ce: qualified totals cost chip
@@ -980,13 +1118,13 @@ func hasUnknownCostContributor(_ rec: UsageRecord) -> Bool {
 }
 
 /// Count for the qualified help text: usage rows when unknown status is positive,
-/// otherwise nil-cost providers. Callers must name the matching unit.
-/// The fallback uses the same resolveProviderCost fold as the provider section.
+/// otherwise unknown-cost providers. Callers must name the matching unit.
+/// Excludes actual-cost-only and subscription-included providers (#11.3.1).
 func unknownCostContributorCount(_ rec: UsageRecord) -> Int {
     if let unknown = rec.details?.totals?.latestStatusRows?["unknown"], unknown > 0 { return unknown }
     guard let providerUsage = rec.providerUsage else { return 0 }
-    return providerUsage.keys.count { name in
-        resolveProviderCost(rec: rec, providerName: name, legacyCost: providerUsage[name]?.estimatedCostUsd) == nil
+    return providerUsage.count { name, usage in
+        isProviderCostUnknown(rec: rec, providerName: name, usage: usage)
     }
 }
 
@@ -1091,7 +1229,8 @@ func formatRowStatusBreakdown(_ statusRows: [String: Int]?) -> String? {
 func formatCallAvailability(calls: Int?, unknownCallRows: Int?) -> String {
     let callsText: String
     if let calls = calls {
-        callsText = "\(calls) reported calls"
+        let unit = calls == 1 ? "call" : "calls"
+        callsText = "\(calls) reported \(unit)"
     } else {
         callsText = "Calls unavailable"
     }
@@ -1149,7 +1288,7 @@ func collectionWarningLabel(_ code: String) -> String {
     case "store_unreadable": return "store unreadable"
     case "sqlite_error": return "SQLite read error"
     case "sqlite_budget_exceeded": return "SQLite op budget exceeded"
-    case "usage_rows_capped": return "20k row cap reached"
+    case "usage_rows_capped": return "usage row/group cap reached (500k rows / 20k groups)"
     case "session_days_capped": return "session day cap reached"
     case "model_buckets_folded": return "extra models folded"
     case "provider_buckets_folded": return "extra providers folded"
@@ -1263,25 +1402,42 @@ func skippedAccountsDiagnosticText(_ count: Int) -> String? {
     return "Skipped \(count) unreadable account quota \(plural) (schema mismatch)."
 }
 
-/// Blind Spot #1: Retain expired account snapshots across empty-`accounts` refreshes
-/// for the SAME launch scope so "Quota snapshots expired" persists until fresh
-/// snapshots arrive. Unexpired accounts that disappear on disk, or a launch-scope
-/// change, still clear to `[]`.
+/// Blind Spot #1 + #11.3.3: Retain expired account snapshots per-provider across
+/// refreshes for the SAME launch scope so expired providers stay visible with an
+/// explicit expired state until fresh snapshots arrive. Unexpired accounts that
+/// disappear on disk (deleted), or a launch-scope change, clear cleanly.
 func mergeRetainedAccounts(previous: [AccountSnapshot]?,
                            previousScope: CollectionLaunchScope?,
                            incoming: [AccountSnapshot],
                            incomingScope: CollectionLaunchScope,
                            now: Date = Date()) -> [AccountSnapshot] {
-    guard incoming.isEmpty else {
-        return incoming
-    }
     guard let prev = previous, !prev.isEmpty, previousScope == incomingScope else {
         return incoming
     }
-    if prev.allSatisfy({ !isSnapshotFresh($0, now: now) }) {
-        return prev
+    let incomingProviders = Set(incoming.map(\.provider))
+    // Providers that had a fresh snapshot in `previous` and disappeared from `incoming`
+    // were removed on disk rather than expiring past TTL — do not retain them.
+    let previouslyFreshProviders = Set(prev.filter { isSnapshotFresh($0, now: now) }.map(\.provider))
+    var retainedExpired: [AccountSnapshot] = []
+    var seenRetainedProviders = Set<String>()
+    for snap in prev {
+        guard !incomingProviders.contains(snap.provider),
+              !previouslyFreshProviders.contains(snap.provider),
+              !isSnapshotFresh(snap, now: now),
+              seenRetainedProviders.insert(snap.provider).inserted else {
+            continue
+        }
+        retainedExpired.append(snap)
     }
-    return incoming
+    return incoming + retainedExpired
+}
+
+/// Order account snapshots for rendering: fresh providers first, then expired
+/// providers, preserving relative order within each group (#8.9).
+func orderedAccountSnapshots(_ accounts: [AccountSnapshot], now: Date = Date()) -> [AccountSnapshot] {
+    let fresh = accounts.filter { isSnapshotFresh($0, now: now) }
+    let expired = accounts.filter { !isSnapshotFresh($0, now: now) }
+    return fresh + expired
 }
 
 // MARK: - B5: Usage receipt formatter
@@ -1443,7 +1599,17 @@ func formatUsageReceipt(_ rec: UsageRecord, loadState: UsageModel.LoadState,
             lines.append("Cache: \(cache.help)")
         }
     } else {
-        if isSaturated {
+        let fallbackTokens = totalsTokensDisplay(rec)
+        if fallbackTokens.value != "—" {
+            if fallbackTokens.isPartial {
+                let lowered = fallbackTokens.help.prefix(1).lowercased() + fallbackTokens.help.dropFirst()
+                lines.append("Recorded history: \(lowered)")
+            } else {
+                lines.append("Recorded history: \(fallbackTokens.help)")
+            }
+        } else if fallbackTokens.help.contains("exceeds display limit") {
+            lines.append("Recorded history: unavailable (count exceeds display limit)")
+        } else if isSaturated {
             lines.append("Recorded history: unavailable (counter saturated — exceeded 64-bit limit)")
         } else {
             lines.append("Recorded history: unavailable")
@@ -1643,11 +1809,12 @@ func formatWorkloadAccessibilitySummary(_ task: WorkloadEntry, saturated: Bool =
     var parts: [String] = [taskLabel(task.name)]
 
     if let calls = task.calls {
+        let callWord = calls == 1 ? "call" : "calls"
         if task.unknownCallRows > 0 {
             let plural = task.unknownCallRows == 1 ? "row" : "rows"
-            parts.append("\(calls) calls; call count unavailable for \(task.unknownCallRows) usage \(plural)")
+            parts.append("\(calls) \(callWord); call count unavailable for \(task.unknownCallRows) usage \(plural)")
         } else {
-            parts.append("\(calls) calls")
+            parts.append("\(calls) \(callWord)")
         }
     } else if task.unknownCallRows > 0 {
         let plural = task.unknownCallRows == 1 ? "row" : "rows"
@@ -2073,8 +2240,8 @@ struct CollectorError: LocalizedError {
 
 /// Result of one collector run, decoupled from how it was executed so
 /// lifecycle tests can drive synthetic outcomes (R1/I2).
-struct CollectorOutcome {
-    enum Kind: Equatable {
+struct CollectorOutcome: Sendable {
+    enum Kind: Equatable, Sendable {
         case success(Data)
         case failure(String)
         /// A3: collector exited 1 with the known "no Hermes Agent session store found"
@@ -2099,10 +2266,30 @@ struct SystemDeadlineClock: DeadlineClock {
 
 /// How the collector subprocess is spawned. Production uses /usr/bin/python3;
 /// tests substitute synthetic scripts (R1/I2).
-protocol CollectorExecuting {
+protocol CollectorExecuting: Sendable {
     /// Run the collector with the given timeout and output byte caps.
     /// Returns a completed outcome — never blocks past `timeout`.
     func run(timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome
+}
+
+private struct MissingCollectorExecutor: CollectorExecuting {
+    let reason: String
+
+    func run(timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome {
+        CollectorOutcome(kind: .failure(reason), elapsed: 0)
+    }
+}
+
+/// Resolve the default collector executor safely without force-unwrapping `Bundle.main.resourceURL` (#8.11).
+func defaultCollectorExecutor(resourceURL: URL? = Bundle.main.resourceURL) -> CollectorExecuting {
+    guard let resourceURL else {
+        return MissingCollectorExecutor(
+            reason: "Bundled collector script unavailable (missing app bundle resources)"
+        )
+    }
+    return PythonCollectorExecutor(
+        scriptPath: resourceURL.appendingPathComponent("collector/hermes-usage.py").path
+    )
 }
 
 enum CollectorRunner {
@@ -2123,14 +2310,21 @@ enum CollectorRunner {
 
     /// Shared outcome classification used by the real executor and tests.
     static func classify(exitStatus: Int32,
-                          timedOut: Bool,
-                          outputTruncated: Bool,
-                          data: Data,
-                          stderrText: String,
-                          elapsed: TimeInterval) -> CollectorOutcome {
+                         terminationReason: Process.TerminationReason = .exit,
+                         timedOut: Bool,
+                         outputTruncated: Bool,
+                         data: Data,
+                         stderrText: String,
+                         elapsed: TimeInterval) -> CollectorOutcome {
         if timedOut {
             return CollectorOutcome(kind: .failure(
                 "Collector timed out after \(Int(elapsed.rounded()))s and was terminated"),
+                elapsed: elapsed)
+        }
+        if terminationReason == .uncaughtSignal {
+            let err = trim(stderrText, to: 300)
+            return CollectorOutcome(kind: .failure(
+                "Collector terminated by signal \(exitStatus)\(err.isEmpty ? "" : ": \(err)")"),
                 elapsed: elapsed)
         }
         if exitStatus != 0 {
@@ -2197,9 +2391,15 @@ struct PythonCollectorExecutor: CollectorExecuting {
         let startUptime = ProcessInfo.processInfo.systemUptime
         let deadlineUptime = startUptime + max(0, timeout)
 
+        let exitSem = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in
+            exitSem.signal()
+        }
+
         do {
             try task.run()
         } catch {
+            task.terminationHandler = nil
             try? outPipe.fileHandleForReading.close()
             try? outPipe.fileHandleForWriting.close()
             try? errPipe.fileHandleForReading.close()
@@ -2215,6 +2415,7 @@ struct PythonCollectorExecutor: CollectorExecuting {
         try? errPipe.fileHandleForWriting.close()
 
         // Drain both pipes on background threads while the child runs.
+        // PipeReader.drain() takes exclusive ownership of closing each read handle (#8.4).
         let outReader = PipeReader(handle: outPipe.fileHandleForReading, cap: maxOutputBytes)
         let errReader = PipeReader(handle: errPipe.fileHandleForReading, cap: maxErrorBytes)
         let outThread = JoinableThread(name: "collector-stdout") { outReader.drain() }
@@ -2222,41 +2423,36 @@ struct PythonCollectorExecutor: CollectorExecuting {
         outThread.start()
         errThread.start()
 
-        var timedOut = false
-        while task.isRunning {
-            let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
-            if remaining <= 0 {
-                timedOut = true
-                break
-            }
-            task.waitUntilExit(withTimeout: min(0.05, remaining))
-        }
+        let waitRemaining = max(0, deadlineUptime - ProcessInfo.processInfo.systemUptime)
+        let exitedInTime = exitSem.wait(timeout: .now() + waitRemaining) == .success
 
-        func cancelAndCloseDrains() {
+        func cancelDrains() {
             outReader.cancel()
             errReader.cancel()
             _ = outThread.join(timeout: 0.5)
             _ = errThread.join(timeout: 0.5)
-            try? outPipe.fileHandleForReading.close()
-            try? errPipe.fileHandleForReading.close()
         }
 
-        if timedOut {
+        if !exitedInTime {
             task.terminate() // SIGTERM first, gentle shutdown
-            let killDeadline = ProcessInfo.processInfo.systemUptime + 2.0
-            while task.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
-                task.waitUntilExit(withTimeout: 0.05)
+            let terminatedGracefully = exitSem.wait(timeout: .now() + 2.0) == .success
+            if !terminatedGracefully && task.isRunning {
+                let pid = task.processIdentifier
+                if pid > 0 {
+                    kill(pid, SIGKILL)
+                }
             }
-            if task.isRunning {
-                kill(task.processIdentifier, SIGKILL)
-                task.waitUntilExit()
-            }
-            cancelAndCloseDrains()
+            task.waitUntilExit()
+            task.terminationHandler = nil
+            cancelDrains()
             let elapsed = ProcessInfo.processInfo.systemUptime - startUptime
             return CollectorOutcome(kind: .failure(
                 "Collector timed out after \(Int(elapsed.rounded()))s and was terminated"),
                 elapsed: elapsed)
         }
+
+        task.waitUntilExit()
+        task.terminationHandler = nil
 
         // Enforce the SAME monotonic deadline across both stdout and stderr drains.
         let outRemaining = max(0, deadlineUptime - ProcessInfo.processInfo.systemUptime)
@@ -2265,15 +2461,12 @@ struct PythonCollectorExecutor: CollectorExecuting {
         let errJoined = errThread.join(timeout: errRemaining)
 
         if !outJoined || !errJoined {
-            cancelAndCloseDrains()
+            cancelDrains()
             let elapsed = ProcessInfo.processInfo.systemUptime - startUptime
             return CollectorOutcome(kind: .failure(
                 "Collector timed out after \(Int(elapsed.rounded()))s while draining output"),
                 elapsed: elapsed)
         }
-
-        try? outPipe.fileHandleForReading.close()
-        try? errPipe.fileHandleForReading.close()
 
         let outResult = outReader.completedSnapshot()
         let errResult = errReader.completedSnapshot()
@@ -2287,6 +2480,7 @@ struct PythonCollectorExecutor: CollectorExecuting {
 
         return CollectorRunner.classify(
             exitStatus: task.terminationStatus,
+            terminationReason: task.terminationReason,
             timedOut: false,
             outputTruncated: outResult.truncated,
             data: outResult.data,
@@ -2298,11 +2492,11 @@ struct PythonCollectorExecutor: CollectorExecuting {
 /// Minimal joinable thread wrapper — blocks on a semaphore up to a monotonic
 /// timeout and reports whether the thread actually completed.
 final class JoinableThread {
-    private let body: () -> Void
+    private let body: @Sendable () -> Void
     private let done = DispatchSemaphore(value: 0)
     private let name: String
 
-    init(name: String, body: @escaping () -> Void) {
+    init(name: String, body: @escaping @Sendable () -> Void) {
         self.name = name
         self.body = body
     }
@@ -2326,7 +2520,8 @@ final class JoinableThread {
 /// Cancellable, synchronized POSIX pipe reader. Polls in short slices so
 /// cancellation returns promptly without closing an fd beneath a blocked
 /// read syscall or throwing uncatchable ObjC FileHandle exceptions.
-private final class PipeReader {
+/// `drain()` owns closing `handle` exclusively so no POSIX fd-reuse race can occur (#8.4).
+private final class PipeReader: @unchecked Sendable {
     private let handle: FileHandle
     private let cap: Int
     private let lock = NSLock()
@@ -2354,6 +2549,7 @@ private final class PipeReader {
     }
 
     func drain() {
+        defer { try? handle.close() }
         let fd = handle.fileDescriptor
         guard fd >= 0 else { return }
         var buf = [UInt8](repeating: 0, count: 16384)
@@ -2412,16 +2608,95 @@ private final class PipeReader {
     }
 }
 
-extension Process {
-    /// Waits for exit for at most `seconds` using a monotonic clock.
-    func waitUntilExit(withTimeout seconds: TimeInterval) {
-        let deadline = ProcessInfo.processInfo.systemUptime + max(0, seconds)
-        while isRunning && ProcessInfo.processInfo.systemUptime < deadline {
-            usleep(10_000) // 10 ms
+
+/// Thread-safe container for `UsageModel`'s RunLoop timers, notification observers,
+/// and active refresh task so `nonisolated deinit` can tear them down cleanly with
+/// zero Swift 6 `-warn-concurrency` warnings.
+private final class UsageModelLifecycleHandles: @unchecked Sendable {
+    private let lock = NSLock()
+    private var displayTimer: Timer?
+    private var refreshTimer: Timer?
+    private var quotaBoundaryTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
+    private var dayChangeObserver: NSObjectProtocol?
+    private var timeZoneObserver: NSObjectProtocol?
+    private var refreshTask: Task<Void, Never>?
+
+    func setDisplayTimer(_ timer: Timer?) {
+        lock.lock()
+        let old = displayTimer
+        displayTimer = timer
+        lock.unlock()
+        old?.invalidate()
+    }
+
+    func setRefreshTimer(_ timer: Timer?) {
+        lock.lock()
+        let old = refreshTimer
+        refreshTimer = timer
+        lock.unlock()
+        old?.invalidate()
+    }
+
+    func setQuotaBoundaryTimer(_ timer: Timer?) {
+        lock.lock()
+        let old = quotaBoundaryTimer
+        quotaBoundaryTimer = timer
+        lock.unlock()
+        old?.invalidate()
+    }
+
+    func setObservers(wake: NSObjectProtocol?, dayChange: NSObjectProtocol?, timeZone: NSObjectProtocol?) {
+        lock.lock()
+        wakeObserver = wake
+        dayChangeObserver = dayChange
+        timeZoneObserver = timeZone
+        lock.unlock()
+    }
+
+    func setRefreshTask(_ task: Task<Void, Never>?, cancelPrevious: Bool = false) {
+        lock.lock()
+        let old = refreshTask
+        refreshTask = task
+        lock.unlock()
+        if cancelPrevious {
+            old?.cancel()
+        }
+    }
+
+    func tearDown() {
+        lock.lock()
+        let task = refreshTask
+        let dTimer = displayTimer
+        let rTimer = refreshTimer
+        let qTimer = quotaBoundaryTimer
+        let wObs = wakeObserver
+        let dObs = dayChangeObserver
+        let tzObs = timeZoneObserver
+        refreshTask = nil
+        displayTimer = nil
+        refreshTimer = nil
+        quotaBoundaryTimer = nil
+        wakeObserver = nil
+        dayChangeObserver = nil
+        timeZoneObserver = nil
+        lock.unlock()
+
+        task?.cancel()
+        dTimer?.invalidate()
+        rTimer?.invalidate()
+        qTimer?.invalidate()
+        if let wObs {
+            NSWorkspace.shared.notificationCenter.removeObserver(wObs)
+        }
+        if let dObs {
+            NotificationCenter.default.removeObserver(dObs)
+        }
+        if let tzObs {
+            NotificationCenter.default.removeObserver(tzObs)
         }
     }
 }
-
 
 @MainActor
 final class UsageModel: ObservableObject {
@@ -2452,8 +2727,20 @@ final class UsageModel: ObservableObject {
     @Published var errorText: String?
     /// Collection timestamp (parsed from producer `updatedAt`, or receipt time for legacy records).
     @Published var updatedAt: Date?
-    /// Local accounting calendar day for the retained record (#7).
-    @Published var accountingDate: Date?
+    /// Raw local accounting calendar-day string ("YYYY-MM-DD") for the retained record (#7, #8.10).
+    @Published var accountingDateString: String?
+    /// Local accounting calendar day resolved in the current timezone (#7, #8.10).
+    /// Derived on demand from `accountingDateString` so westward timezone changes
+    /// never shift a previously parsed midnight Date onto the prior local day.
+    var accountingDate: Date? {
+        if let dayStr = accountingDateString, let parsed = dayParser.date(from: dayStr) {
+            return Calendar.current.startOfDay(for: parsed)
+        }
+        if let updatedAt {
+            return Calendar.current.startOfDay(for: updatedAt)
+        }
+        return nil
+    }
     @Published var isLoading = false
     @Published var loadState: LoadState = .initial
     /// True when the last refresh failed but we still show a previous record.
@@ -2471,15 +2758,16 @@ final class UsageModel: ObservableObject {
     private var startedOnce = false
     /// Scope under which `accounts` were most recently observed (Blind Spot #1).
     private var accountsLaunchScope: CollectionLaunchScope?
+    /// Timestamp when the most recent refresh completed, used to rate-limit
+    /// expired-account refreshes on repeated popover opens (#8.2).
+    private var lastRefreshCompletedAt: Date?
+    /// Dedicated non-cooperative GCD queue for blocking subprocess execution (#8.3).
+    private let collectorQueue = DispatchQueue(label: "com.hermes.usage.collector", qos: .utility)
+    private let lifecycleHandles = UsageModelLifecycleHandles()
     /// Executor injected for tests; production resolves from the bundle path
     /// (R1/I2 — lifecycle tests drive synthetic collectors through this).
     private let executor: CollectorExecuting
     private let collectorTimeout: TimeInterval
-    private var displayTimer: Timer?
-    private var refreshTimer: Timer?
-    private var quotaBoundaryTimer: Timer?
-    private var wakeObserver: NSObjectProtocol?
-    private var dayChangeObserver: NSObjectProtocol?
 
     var effectiveAccounts: [AccountSnapshot] {
         accounts ?? record?.accounts ?? []
@@ -2488,9 +2776,7 @@ final class UsageModel: ObservableObject {
     init(executor: CollectorExecuting? = nil,
          collectorTimeout: TimeInterval = CollectorRunner.defaultTimeout,
          launchScope: CollectionLaunchScope = captureLaunchScope()) {
-        self.executor = executor ?? PythonCollectorExecutor(
-            scriptPath: Bundle.main.resourceURL!
-                .appendingPathComponent("collector/hermes-usage.py").path)
+        self.executor = executor ?? defaultCollectorExecutor()
         self.collectorTimeout = collectorTimeout
         // A1: capture the effective environment once, before the first
         // collector run, so the scope label describes what the child will
@@ -2499,31 +2785,43 @@ final class UsageModel: ObservableObject {
         // Kick off collection immediately at launch, not on first popover open.
         startIfNeeded()
         // R7: start lightweight display clock (60s interval, no collection) on .common mode.
-        displayTimer = scheduleCommonTimer(interval: 60, repeats: true) { [weak self] in
+        lifecycleHandles.setDisplayTimer(scheduleCommonTimer(interval: 60, repeats: true) { [weak self] in
             Task { @MainActor in self?.displayTick += 1 }
-        }
-        // #9: explicit wake and calendar-day-change observers so quota resets,
-        // expiries, and day rollovers update immediately after sleep/midnight.
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        })
+        // #9 + #8.10 + #8.14: wake, calendar-day, and timezone observers call
+        // `refreshIfStale()` once (which already triggers `handleClockOrVisibilityEvent()`).
+        let wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.handleClockOrVisibilityEvent()
                 self?.refreshIfStale()
             }
         }
-        dayChangeObserver = NotificationCenter.default.addObserver(
+        let dayChangeObserver = NotificationCenter.default.addObserver(
             forName: .NSCalendarDayChanged,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.handleClockOrVisibilityEvent()
                 self?.refreshIfStale()
             }
         }
+        let timeZoneObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshIfStale()
+            }
+        }
+        lifecycleHandles.setObservers(
+            wake: wakeObserver,
+            dayChange: dayChangeObserver,
+            timeZone: timeZoneObserver
+        )
     }
 
     /// Schedule a timer on RunLoop.main in `.common` modes so display/quota/refresh
@@ -2539,15 +2837,7 @@ final class UsageModel: ObservableObject {
     }
 
     deinit {
-        displayTimer?.invalidate()
-        refreshTimer?.invalidate()
-        quotaBoundaryTimer?.invalidate()
-        if let obs = wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-        }
-        if let obs = dayChangeObserver {
-            NotificationCenter.default.removeObserver(obs)
-        }
+        lifecycleHandles.tearDown()
     }
 
     func startIfNeeded() {
@@ -2559,10 +2849,12 @@ final class UsageModel: ObservableObject {
     private let refreshInterval: TimeInterval = 900 // 15 min, matches Omarchy default
 
     func start() {
+        startedOnce = true
+        lifecycleHandles.setRefreshTimer(nil)
         refresh()
-        refreshTimer = scheduleCommonTimer(interval: refreshInterval, repeats: true) { [weak self] in
+        lifecycleHandles.setRefreshTimer(scheduleCommonTimer(interval: refreshInterval, repeats: true) { [weak self] in
             Task { @MainActor in self?.refresh() }
-        }
+        })
     }
 
     /// Recompute time-dependent state on popover show or system wake (#9).
@@ -2574,22 +2866,21 @@ final class UsageModel: ObservableObject {
     /// Schedule a one-shot timer for the earliest upcoming quota window reset or
     /// snapshot expiry so stale allowances disappear right at the boundary (#9).
     func rescheduleQuotaBoundaryTimer(now: Date = Date()) {
-        quotaBoundaryTimer?.invalidate()
-        quotaBoundaryTimer = nil
+        lifecycleHandles.setQuotaBoundaryTimer(nil)
         guard let boundary = nextQuotaBoundary(accounts: effectiveAccounts, now: now) else {
             return
         }
         let delay = max(0.05, boundary.timeIntervalSince(now) + 0.05)
-        quotaBoundaryTimer = scheduleCommonTimer(interval: delay, repeats: false) { [weak self] in
+        lifecycleHandles.setQuotaBoundaryTimer(scheduleCommonTimer(interval: delay, repeats: false) { [weak self] in
             Task { @MainActor in
                 self?.handleClockOrVisibilityEvent()
             }
-        }
+        })
     }
 
     /// Refresh on popover open/wake/midnight only when the data is stale (failed
     /// last time, older than the auto interval, from a previous day, or holding
-    /// expired/reset-crossed account snapshots) (R6: also retry initial failures).
+    /// newly expired/reset-crossed or cooldown-elapsed account snapshots) (R6, #8.2).
     func refreshIfStale(now: Date = Date()) {
         handleClockOrVisibilityEvent(now: now)
         guard !isLoading else { return }
@@ -2600,16 +2891,30 @@ final class UsageModel: ObservableObject {
         if case .noStores = loadState { refresh(); return }
         if case .unreadable = loadState { refresh(); return }
         if case .unrecognized = loadState { refresh(); return }
-        if isStale || isDayStale { refresh(); return }
-        if hasStaleOrResetAccount(accounts: effectiveAccounts, now: now) { refresh(); return }
+        if isStale || isDayStale(now: now) { refresh(); return }
+        if shouldRefreshForStaleAccounts(
+            accounts: effectiveAccounts,
+            lastRefreshAt: lastRefreshCompletedAt ?? updatedAt,
+            now: now
+        ) {
+            refresh()
+            return
+        }
         if let t = updatedAt, now.timeIntervalSince(t) >= refreshInterval { refresh() }
     }
 
-    /// True when the retained record's accounting day is not today (#7),
+    /// True when the retained record's accounting day is not today (#7, #8.10),
     /// so "today" numbers must not silently be yesterday's.
     var isDayStale: Bool {
-        guard let day = accountingDate ?? updatedAt else { return false }
-        return !Calendar.current.isDateInToday(day)
+        isDayStale(now: Date())
+    }
+
+    func isDayStale(now: Date) -> Bool {
+        isCalendarDayStale(
+            accountingDateString: accountingDateString,
+            updatedAt: updatedAt,
+            now: now
+        )
     }
 
     var menuBarWarning: Bool {
@@ -2626,8 +2931,8 @@ final class UsageModel: ObservableObject {
         return false
     }
 
-    /// Apply an incoming `accounts` update using Blind Spot #1 expired-snapshot
-    /// retention and #5.2 lossy skipped-account tracking.
+    /// Apply an incoming `accounts` update using Blind Spot #1 + #11.3.3 per-provider
+    /// expired-snapshot retention and #5.2 lossy skipped-account tracking.
     func applyAccountSnapshotUpdate(_ incoming: [AccountSnapshot],
                                     skippedCount: Int,
                                     scope: CollectionLaunchScope,
@@ -2651,127 +2956,150 @@ final class UsageModel: ObservableObject {
         loadState = .loading
         let executor = executor
         let timeout = collectorTimeout
-        Task.detached(priority: .utility) {
-            // R1: bounded capture + deadline; the executor always returns.
-            let outcome = executor.run(
-                timeout: timeout,
-                maxOutputBytes: CollectorRunner.maxOutputBytes,
-                maxErrorBytes: CollectorRunner.maxErrorBytes)
-            await MainActor.run {
-                self.isLoading = false
-                let receivedAt = Date()
-                switch outcome.kind {
-                case .success(let data):
-                    let decoder = JSONDecoder()
-                    if let rec = try? decoder.decode(UsageRecord.self, from: data) {
-                        // A6: validate minimum record contract before accepting as fresh
-                        if !self.isValidRecord(rec) {
-                            let msg = "Usage format not recognized"
-                            self.isStale = (self.record != nil)
-                            self.errorText = msg
-                            self.loadState = self.record != nil ? .stale(msg) : .unrecognized(msg)
-                            return
-                        }
-                        // #8 + #5.2 + Blind Spot #1: accept valid quota observations
-                        // independently of local store readability, retaining expired
-                        // snapshots across empty refreshes for the same scope.
-                        if let incomingAccounts = rec.accounts {
-                            self.applyAccountSnapshotUpdate(
-                                incomingAccounts,
-                                skippedCount: rec.skippedAccountCount,
-                                scope: self.launchScope,
-                                now: receivedAt
-                            )
-                        } else {
-                            self.skippedAccountCount = rec.skippedAccountCount
-                        }
-                        // R6 + A3 + #6.15: distinguish genuine emptiness from unreadable stores
-                        if rec.hasLocalStats == false {
-                            if classifyCollectionWarnings(rec).isPartialCollection {
-                                let msg = "Couldn't read local usage"
-                                if self.record != nil {
-                                    self.isStale = true
-                                    self.loadState = .stale(msg)
-                                    self.errorText = msg
-                                } else {
-                                    self.loadState = .unreadable(msg)
-                                    self.isStale = false
-                                    self.errorText = msg
-                                    // F2: do NOT set record or updatedAt — an unreadable
-                                    // envelope is not valid local usage data (accounts above
-                                    // are tracked independently per #8).
-                                }
-                            } else {
-                                self.loadState = .noData
-                                self.record = rec
-                                self.updatedAt = recordCollectedAt(rec, fallbackReceivedAt: receivedAt)
-                                self.accountingDate = recordAccountingDate(rec, fallbackReceivedAt: receivedAt)
-                                self.isStale = false
-                                self.errorText = nil
-                            }
-                        } else {
-                            self.loadState = .success
-                            self.record = rec
-                            self.updatedAt = recordCollectedAt(rec, fallbackReceivedAt: receivedAt)
-                            self.accountingDate = recordAccountingDate(rec, fallbackReceivedAt: receivedAt)
-                            self.isStale = false
-                            self.errorText = nil
-                        }
-                    } else {
-                        // #12 + #8 + #5.2: if full local-usage decode failed (e.g., an overflowing
-                        // integer in a legacy/external payload), still extract independently
-                        // valid quota observations when the producer identity matches.
-                        if let quotaEnv = try? decoder.decode(QuotaFallbackEnvelope.self, from: data),
-                           quotaEnv.id == "hermes",
-                           quotaEnv.name == "Hermes Agent",
-                           quotaEnv.schemaVersion == 1,
-                           quotaEnv.hasLocalStats != nil {
-                            if let incomingAccounts = quotaEnv.accounts {
-                                self.applyAccountSnapshotUpdate(
-                                    incomingAccounts,
-                                    skippedCount: quotaEnv.skippedAccountCount,
-                                    scope: self.launchScope,
-                                    now: receivedAt
-                                )
-                            } else if quotaEnv.skippedAccountCount > 0 {
-                                self.skippedAccountCount = quotaEnv.skippedAccountCount
-                            }
-                        }
-                        self.isStale = (self.record != nil)
-                        self.errorText = "Could not parse collector output"
-                        self.loadState = self.record != nil ? .stale("Could not parse collector output") : .failed("Could not parse collector output")
-                    }
-                case .noStores(let diagnostic):
-                    // A3: no stores found — distinct from generic failure
-                    self.isStale = (self.record != nil)
-                    self.errorText = diagnostic
-                    self.loadState = self.record != nil ? .stale(diagnostic) : .noStores(diagnostic)
-                case .failure(let message):
-                    self.isStale = (self.record != nil)
-                    self.errorText = message
-                    self.loadState = self.record != nil ? .stale(message) : .failed(message)
+        let queue = collectorQueue
+        let task = Task { [weak self] in
+            // R1 + #8.3: offload blocking subprocess execution to a dedicated GCD queue
+            // so Swift Concurrency's cooperative thread pool is never blocked.
+            let outcome: CollectorOutcome = await withCheckedContinuation { continuation in
+                queue.async {
+                    let result = executor.run(
+                        timeout: timeout,
+                        maxOutputBytes: CollectorRunner.maxOutputBytes,
+                        maxErrorBytes: CollectorRunner.maxErrorBytes
+                    )
+                    continuation.resume(returning: result)
                 }
             }
+            guard !Task.isCancelled, let self else { return }
+            self.applyRefreshOutcome(outcome)
+        }
+        lifecycleHandles.setRefreshTask(task, cancelPrevious: true)
+    }
+
+    private func applyRefreshOutcome(_ outcome: CollectorOutcome) {
+        lifecycleHandles.setRefreshTask(nil)
+        self.isLoading = false
+        let receivedAt = Date()
+        self.lastRefreshCompletedAt = receivedAt
+        switch outcome.kind {
+        case .success(let data):
+            let decoder = JSONDecoder()
+            if let rec = try? decoder.decode(UsageRecord.self, from: data) {
+                // A6 + #8.13: validate minimum record contract and pass structured failure details.
+                if let validationError = validateRecordContract(rec) {
+                    self.isStale = (self.record != nil)
+                    self.errorText = validationError
+                    self.loadState = self.record != nil ? .stale(validationError) : .unrecognized(validationError)
+                    return
+                }
+                // #8 + #5.2 + Blind Spot #1: accept valid quota observations
+                // independently of local store readability, retaining expired
+                // snapshots per-provider across refreshes for the same scope.
+                if let incomingAccounts = rec.accounts {
+                    self.applyAccountSnapshotUpdate(
+                        incomingAccounts,
+                        skippedCount: rec.skippedAccountCount,
+                        scope: self.launchScope,
+                        now: receivedAt
+                    )
+                } else {
+                    self.skippedAccountCount = rec.skippedAccountCount
+                }
+                // R6 + A3 + #6.15 + #8.13: distinguish genuine emptiness from unreadable stores
+                if rec.hasLocalStats == false {
+                    let warningSummary = classifyCollectionWarnings(rec)
+                    if warningSummary.isPartialCollection {
+                        let msg: String
+                        if !warningSummary.contextReasons.isEmpty {
+                            msg = "Couldn't read local usage: \(warningSummary.contextReasons.joined(separator: "; "))"
+                        } else if rec.details?.truncated == true {
+                            msg = "Couldn't read local usage: collection truncated before any stores could be read"
+                        } else {
+                            msg = "Couldn't read local usage"
+                        }
+                        if self.record != nil {
+                            self.isStale = true
+                            self.loadState = .stale(msg)
+                            self.errorText = msg
+                        } else {
+                            self.loadState = .unreadable(msg)
+                            self.isStale = false
+                            self.errorText = msg
+                            // F2: do NOT set record or updatedAt — an unreadable
+                            // envelope is not valid local usage data (accounts above
+                            // are tracked independently per #8).
+                        }
+                    } else {
+                        self.loadState = .noData
+                        self.record = rec
+                        self.updatedAt = recordCollectedAt(rec, fallbackReceivedAt: receivedAt)
+                        self.accountingDateString = recordAccountingDateString(rec)
+                        self.isStale = false
+                        self.errorText = nil
+                    }
+                } else {
+                    self.loadState = .success
+                    self.record = rec
+                    self.updatedAt = recordCollectedAt(rec, fallbackReceivedAt: receivedAt)
+                    self.accountingDateString = recordAccountingDateString(rec)
+                    self.isStale = false
+                    self.errorText = nil
+                }
+            } else {
+                // #12 + #8 + #5.2: if full local-usage decode failed (e.g., an overflowing
+                // integer in a legacy/external payload), still extract independently
+                // valid quota observations when the producer identity matches.
+                if let quotaEnv = try? decoder.decode(QuotaFallbackEnvelope.self, from: data),
+                   quotaEnv.id == "hermes",
+                   quotaEnv.name == "Hermes Agent",
+                   quotaEnv.schemaVersion == 1,
+                   quotaEnv.hasLocalStats != nil,
+                   let incomingAccounts = quotaEnv.accounts {
+                    self.applyAccountSnapshotUpdate(
+                        incomingAccounts,
+                        skippedCount: quotaEnv.skippedAccountCount,
+                        scope: self.launchScope,
+                        now: receivedAt
+                    )
+                }
+                self.isStale = (self.record != nil)
+                self.errorText = "Could not parse collector output"
+                self.loadState = self.record != nil ? .stale("Could not parse collector output") : .failed("Could not parse collector output")
+            }
+        case .noStores(let diagnostic):
+            // A3 + #11.3.3: no stores found — retain prior local stats as stale, but do
+            // not falsely mark a quota-only (hasLocalStats == false) setup as stale.
+            let hasPriorLocalStats = (self.record != nil && self.record?.hasLocalStats != false)
+            self.isStale = hasPriorLocalStats
+            self.errorText = diagnostic
+            self.loadState = hasPriorLocalStats ? .stale(diagnostic) : .noStores(diagnostic)
+        case .failure(let message):
+            self.isStale = (self.record != nil)
+            self.errorText = message
+            self.loadState = self.record != nil ? .stale(message) : .failed(message)
         }
     }
 
-    /// A6: validate the minimum supported record contract before accepting a
-    /// result as fresh. The bundled producer always emits id="hermes",
-    /// name="Hermes Agent", schemaVersion=1, hasLocalStats and bounded-history
-    /// metadata (collector hermes-usage.py:52-53, 601-610, 644-659). A record
-    /// that does not match this identity is not from a compatible producer —
-    /// reject it and retain any previous valid record as stale.
-    private func isValidRecord(_ rec: UsageRecord) -> Bool {
-        // Producer identity: the bundled collector always emits these exact
-        // values (hermes-usage.py:52-53, 601-604). A record with a different
-        // id/name or missing schemaVersion is not from Hermes.
-        guard rec.id == "hermes" else { return false }
-        guard rec.name == "Hermes Agent" else { return false }
-        guard rec.schemaVersion == 1 else { return false }
-        // hasLocalStats distinguishes "no data yet" (false) from "has data"
-        // (true). An object without it cannot be classified.
-        guard rec.hasLocalStats != nil else { return false }
-        return true
+    /// A6 + #8.13: validate the minimum supported record contract before accepting a
+    /// result as fresh. Returns `nil` when valid, or a structured diagnostic naming
+    /// the failed field(s).
+    private func validateRecordContract(_ rec: UsageRecord) -> String? {
+        var reasons: [String] = []
+        if rec.id != "hermes" {
+            reasons.append("unexpected id '\(rec.id ?? "nil")' (expected 'hermes')")
+        }
+        if rec.name != "Hermes Agent" {
+            reasons.append("unexpected name '\(rec.name ?? "nil")' (expected 'Hermes Agent')")
+        }
+        if rec.schemaVersion != 1 {
+            let got = rec.schemaVersion.map(String.init) ?? "nil"
+            reasons.append("unsupported schemaVersion \(got) (expected 1)")
+        }
+        if rec.hasLocalStats == nil {
+            reasons.append("missing required field 'hasLocalStats'")
+        }
+        guard !reasons.isEmpty else { return nil }
+        return "Usage format not recognized: \(reasons.joined(separator: "; "))"
     }
 }
 
@@ -3335,6 +3663,83 @@ func aboutUpdatePresentation(
     }
 }
 
+/// Tracks whether the popover should display manual-check feedback (`.checking` /
+/// `.upToDate`). Resets on popover close (`onDisappear`), on non-check states, and
+/// when a subsequent silent background check starts after a prior manual check
+/// already settled on `.upToDate` (#8.8).
+enum ManualUpdateCheckBannerState: Equatable {
+    case inactive
+    case awaitingResult
+    case showingUpToDate
+
+    var showsFeedback: Bool {
+        self != .inactive
+    }
+
+    mutating func beginManualCheck() {
+        self = .awaitingResult
+    }
+
+    mutating func reset() {
+        self = .inactive
+    }
+
+    mutating func handleUpdaterStateChange(_ state: UpdateState) {
+        switch state {
+        case .checking:
+            // Keep feedback active only for the in-flight manual check; a new
+            // `.checking` transition after `.upToDate` is a background check.
+            if self != .awaitingResult {
+                self = .inactive
+            }
+        case .upToDate:
+            if self == .awaitingResult {
+                self = .showingUpToDate
+            }
+        case .idle, .available, .downloading, .verifying, .installing, .failed:
+            self = .inactive
+        }
+    }
+}
+
+/// Pure routing decision for `ContentView.mainContent` (#8.1).
+/// Routes `.loading` (when retained `record` or `accounts` exist), `.success`,
+/// and `.stale` through the exact same `.populated` structural branch so
+/// refreshes never collapse expanded `DisclosureGroup`s.
+enum MainContentRoute: Equatable {
+    case loadingPlaceholder
+    case populated
+    case noStores(String)
+    case unreadable(String)
+    case unrecognized(String)
+    case failed(String)
+    case noData
+}
+
+func mainContentRoute(loadState: UsageModel.LoadState,
+                      record: UsageRecord?,
+                      accounts: [AccountSnapshot]) -> MainContentRoute {
+    if shouldShowLoadingPlaceholder(loadState: loadState, record: record, accounts: accounts) {
+        return .loadingPlaceholder
+    }
+    switch loadState {
+    case .initial:
+        return .loadingPlaceholder
+    case .loading, .success, .stale:
+        return .populated
+    case .noStores(let diagnostic):
+        return .noStores(diagnostic)
+    case .unreadable(let diagnostic):
+        return .unreadable(diagnostic)
+    case .unrecognized(let diagnostic):
+        return .unrecognized(diagnostic)
+    case .failed(let diagnostic):
+        return .failed(diagnostic)
+    case .noData:
+        return .noData
+    }
+}
+
 /// Production routing predicate for full-panel loading placeholder (#5.12).
 /// Only blocks the panel when no retained local record or account snapshots exist;
 /// subsequent refreshes keep existing content visible alongside the header spinner.
@@ -3427,6 +3832,17 @@ func totalsTokensDisplay(_ rec: UsageRecord) -> (value: String, help: String, is
                 true)
     }
     return (compactTokens(Double(sum)), exactTokens(sum), false)
+}
+
+/// Production display helper for the Collected-history Reported calls chip (#8.14).
+/// Formats large call counts compactly via `compactTokens` so the 90pt chip never
+/// clips, while preserving exact count and proper singular/plural in help and AX.
+func totalsCallsDisplay(_ rec: UsageRecord) -> (value: String, help: String) {
+    guard let calls = rec.details?.totals?.calls else {
+        return ("—", "Reported calls unavailable")
+    }
+    let unit = calls == 1 ? "call" : "calls"
+    return (compactTokens(Double(calls)), "\(tokenCountString(calls)) reported \(unit)")
 }
 
 /// Production display helper for a provider row's token column (#21, A7, R3 #3, #5.3).
@@ -3631,13 +4047,12 @@ struct WeekBars: View {
     let palettePrimary: Color
     let paletteSecondary: Color
     var saturated: Bool = false
+    /// Stored calendar-day string ("YYYY-MM-DD") so SwiftUI struct diffing
+    /// re-renders the "Today" highlight across midnight (#8.6).
+    var todayString: String = dayParser.string(from: Date())
 
     private var maxTokens: Double {
         max(Double(days.compactMap { $0.messageCount }.max() ?? 0), 1)
-    }
-
-    private var todayString: String {
-        dayParser.string(from: Date())
     }
 
     var body: some View {
@@ -3719,7 +4134,7 @@ struct ContentView: View {
     @State private var clipboardCopied = false
     @State private var clipboardError: String?
     @State private var feedbackTimer: DispatchWorkItem?
-    @State private var manualUpdateCheckRequested = false
+    @State private var manualUpdateCheckState: ManualUpdateCheckBannerState = .inactive
 
     // MARK: - Opaque appearance-specific palette (from AppPalette single source of truth)
     private var panelBackground: Color {
@@ -3830,11 +4245,19 @@ struct ContentView: View {
         }
         .frame(width: 340)
         .background(panelBackground)
+        .onChange(of: updater.state) { newState in
+            manualUpdateCheckState.handleUpdaterStateChange(newState)
+        }
+        .onDisappear {
+            manualUpdateCheckState.reset()
+            feedbackTimer?.cancel()
+            feedbackTimer = nil
+        }
     }
 
-    /// A3/A6/#8/#21: route the main content area to the correct state-specific view.
-    /// Account quotas are routed independently via shouldShowAccountsSection so
-    /// unreadable/empty local stores never suppress valid quota observations.
+    /// A3/A6/#8/#21/#8.1: route the main content area to the correct state-specific view.
+    /// `.loading` (with retained record/accounts), `.success`, and `.stale` share one
+    /// `.populated` structural branch so refreshes never collapse expanded DisclosureGroups.
     @ViewBuilder
     private var mainContent: some View {
         let effectiveAccounts = model.effectiveAccounts
@@ -3845,17 +4268,17 @@ struct ContentView: View {
             accounts: effectiveAccounts,
             skippedAccountCount: skippedAccounts
         )
-        switch model.loadState {
-        case .initial:
+        switch mainContentRoute(
+            loadState: model.loadState,
+            record: model.record,
+            accounts: effectiveAccounts
+        ) {
+        case .loadingPlaceholder:
             ProgressView("Loading usage…")
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
-        case .loading:
-            if shouldShowLoadingPlaceholder(loadState: model.loadState, record: model.record, accounts: effectiveAccounts) {
-                ProgressView("Loading usage…")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
-            } else if let rec = model.record {
+        case .populated:
+            if let rec = model.record {
                 if rec.hasLocalStats == false {
                     emptySection
                     if showAccounts {
@@ -3899,28 +4322,6 @@ struct ContentView: View {
         case .noData:
             emptySection
             if showAccounts {
-                accountsSection(accounts: effectiveAccounts, skippedCount: skippedAccounts)
-            }
-        case .success, .stale:
-            if let rec = model.record {
-                if rec.hasLocalStats == false {
-                    emptySection
-                    if showAccounts {
-                        accountsSection(accounts: effectiveAccounts, skippedCount: skippedAccounts)
-                    }
-                } else {
-                    collectionWarningBanner(rec)
-                    todaySection(rec)
-                    weekSection(rec)
-                    totalsSection(rec)
-                    modelsSection(rec)
-                    providersSection(rec)
-                    if showAccounts {
-                        accountsSection(accounts: effectiveAccounts, skippedCount: skippedAccounts)
-                    }
-                    workloadsSection(rec)
-                }
-            } else if showAccounts {
                 accountsSection(accounts: effectiveAccounts, skippedCount: skippedAccounts)
             }
         }
@@ -3997,7 +4398,7 @@ struct ContentView: View {
             dismissedForSessionVersion: updater.dismissedForSessionVersion,
             skippedVersion: updater.skippedVersion,
             isFailureDismissed: isFailureDismissed,
-            showManualCheckFeedback: manualUpdateCheckRequested
+            showManualCheckFeedback: manualUpdateCheckState.showsFeedback
         )
     }
 
@@ -4027,7 +4428,7 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     if let primaryTitle = banner.primaryActionTitle {
                         Button(primaryTitle) {
-                            manualUpdateCheckRequested = false
+                            manualUpdateCheckState.reset()
                             updater.installAvailableUpdate()
                         }
                         .buttonStyle(.borderedProminent)
@@ -4045,7 +4446,7 @@ struct ContentView: View {
                     Spacer(minLength: 4)
                     if banner.showLater {
                         Button("Later") {
-                            manualUpdateCheckRequested = false
+                            manualUpdateCheckState.reset()
                             updater.dismissForSession()
                         }
                         .buttonStyle(.plain)
@@ -4055,7 +4456,7 @@ struct ContentView: View {
                     }
                     if banner.showSkip, let release = updater.availableRelease {
                         Button("Skip") {
-                            manualUpdateCheckRequested = false
+                            manualUpdateCheckState.reset()
                             updater.skipVersion(release.version)
                         }
                         .buttonStyle(.plain)
@@ -4106,7 +4507,7 @@ struct ContentView: View {
                     Spacer(minLength: 4)
                     if banner.showDismiss {
                         Button("Dismiss") {
-                            manualUpdateCheckRequested = false
+                            manualUpdateCheckState.reset()
                         }
                         .buttonStyle(.plain)
                         .font(.caption2)
@@ -4136,10 +4537,10 @@ struct ContentView: View {
                     if let primaryTitle = banner.primaryActionTitle {
                         Button(primaryTitle) {
                             if case .failed(_, let release) = updater.state, release != nil {
-                                manualUpdateCheckRequested = false
+                                manualUpdateCheckState.reset()
                                 updater.installAvailableUpdate()
                             } else {
-                                manualUpdateCheckRequested = true
+                                manualUpdateCheckState.beginManualCheck()
                                 updater.checkNow(userInitiated: true)
                             }
                         }
@@ -4161,7 +4562,7 @@ struct ContentView: View {
                     Spacer(minLength: 4)
                     if banner.showDismiss {
                         Button("Dismiss") {
-                            manualUpdateCheckRequested = false
+                            manualUpdateCheckState.reset()
                             updater.dismissForSession()
                         }
                         .buttonStyle(.plain)
@@ -4500,7 +4901,8 @@ struct ContentView: View {
                     days: days,
                     palettePrimary: palettePrimary,
                     paletteSecondary: paletteSecondary,
-                    saturated: warningSummary.isSaturated
+                    saturated: warningSummary.isSaturated,
+                    todayString: dayParser.string(from: Date())
                 )
                 if let summary = weekSummary(days: days, saturated: warningSummary.isSaturated) {
                     Rectangle()
@@ -4554,11 +4956,10 @@ struct ContentView: View {
                 let totalsTokens = totalsTokensDisplay(rec)
                 totalChip("Tokens", totalsTokens.value, help: totalsTokens.help,
                           accessibilityLabel: "Tokens: \(totalsTokens.help)")
-                // F6: "Reported calls" not "Calls"
-                let callsValue = rec.details?.totals?.calls.map(String.init) ?? "—"
-                let callsHelp = rec.details?.totals?.calls.map { "\(tokenCountString($0)) reported calls" } ?? "Reported calls unavailable"
-                totalChip("Reported calls", callsValue, help: callsHelp,
-                          accessibilityLabel: "Reported calls: \(callsHelp)")
+                // F6 + #8.14: "Reported calls" compact display with exact singular/plural help
+                let callsDisplay = totalsCallsDisplay(rec)
+                totalChip("Reported calls", callsDisplay.value, help: callsDisplay.help,
+                          accessibilityLabel: "Reported calls: \(callsDisplay.help)")
                 // t_d59ed1ce + #1: qualified (floored) when a contributing provider's cost is
                 // unknown — the chip never presents a partial sum as exact or overstates a floor.
                 let costChipValue = totalsCostChipText(rec)
@@ -4654,7 +5055,7 @@ struct ContentView: View {
                 Text("Estimated, not necessarily billed charges.")
                     .font(.caption2)
                     .foregroundStyle(paletteSecondary)
-                if rec.details?.totals?.estimatedUsd == nil || hasNilProviderCost(rec) || hasNilWorkloadCost(rec) {
+                if shouldShowCostUnavailableLegend(rec) {
                     Text("— Cost unavailable; not zero")
                         .font(.caption2)
                         .foregroundStyle(paletteSecondary)
@@ -4783,7 +5184,7 @@ struct ContentView: View {
         let total = rec.modelUsage?.count ?? rows.count
         let warningSummary = classifyCollectionWarnings(rec)
         let isSaturated = warningSummary.isSaturated
-        let displayNames = disambiguatedModelNames(rows.map(\.0))
+        let displayNames = disambiguatedModelNames(allRows.map(\.0))
         let toggleDisplay = collapsedModelsToggleDisplay(
             allRows: allRows,
             modelUsage: rec.modelUsage,
@@ -4836,13 +5237,15 @@ struct ContentView: View {
                                                             .monospacedDigit()
                                                             .lineLimit(1)
                                                     }
-                                                    .frame(width: 136, alignment: .leading)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .frame(minWidth: 136, alignment: .leading)
                                                     HStack(spacing: 3) {
                                                         Text("Out:")
                                                         Text(modelComponentDisplay(mu.outputTokens, partial: mu.isComponentPartial("outputTokens")))
                                                             .monospacedDigit()
                                                             .lineLimit(1)
                                                     }
+                                                    .fixedSize(horizontal: true, vertical: false)
                                                     .frame(maxWidth: .infinity, alignment: .leading)
                                                 }
                                                 HStack(spacing: 8) {
@@ -4852,13 +5255,15 @@ struct ContentView: View {
                                                             .monospacedDigit()
                                                             .lineLimit(1)
                                                     }
-                                                    .frame(width: 136, alignment: .leading)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .frame(minWidth: 136, alignment: .leading)
                                                     HStack(spacing: 3) {
                                                         Text("Cache write:")
                                                         Text(modelComponentDisplay(mu.cacheCreationInputTokens, partial: mu.isComponentPartial("cacheCreationInputTokens")))
                                                             .monospacedDigit()
                                                             .lineLimit(1)
                                                     }
+                                                    .fixedSize(horizontal: true, vertical: false)
                                                     .frame(maxWidth: .infinity, alignment: .leading)
                                                 }
                                                 if let reasoning = mu.reasoningTokens, reasoning > 0 {
@@ -5070,13 +5475,14 @@ struct ContentView: View {
     private func accountsSection(accounts: [AccountSnapshot], skippedCount: Int = 0) -> some View {
         _ = model.displayTick
         let now = Date()
-        let freshAccounts = accounts.filter { isSnapshotFresh($0, now: now) }
-        let total = accounts.count
+        let orderedAccounts = orderedAccountSnapshots(accounts, now: now)
+        let freshCount = orderedAccounts.count { isSnapshotFresh($0, now: now) }
+        let total = orderedAccounts.count
 
         return sectionCard(spacing: 0) {
             DisclosureGroup {
                 VStack(alignment: .leading, spacing: 8) {
-                    if accounts.isEmpty {
+                    if orderedAccounts.isEmpty {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("No quota snapshot available")
                                 .font(.caption.weight(.medium))
@@ -5086,18 +5492,22 @@ struct ContentView: View {
                                 .foregroundStyle(paletteSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                    } else if freshAccounts.isEmpty {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Quota snapshots expired")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(palettePrimary)
-                            Text("All observed quotas are past their freshness window (\(Int(accountQuotaTTL / 60)) min). Refresh to re-observe.")
-                                .font(.caption2)
-                                .foregroundStyle(paletteSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
                     } else {
-                        ForEach(Array(freshAccounts.enumerated()), id: \.offset) { idx, snap in
+                        if freshCount == 0 {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Quota snapshots expired")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(palettePrimary)
+                                Text("All observed quotas are past their freshness window (\(Int(accountQuotaTTL / 60)) min). Refresh to re-observe.")
+                                    .font(.caption2)
+                                    .foregroundStyle(paletteSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Rectangle()
+                                .fill(hairlineDivider)
+                                .frame(height: 0.75)
+                        }
+                        ForEach(Array(orderedAccounts.enumerated()), id: \.offset) { idx, snap in
                             if idx > 0 {
                                 Rectangle()
                                     .fill(hairlineDivider)
@@ -5128,15 +5538,17 @@ struct ContentView: View {
         }
     }
 
-    /// B6 + #9 + #16 + #36: Render a single account snapshot row showing quota
-    /// windows and/or USD credit independently, using one shared `now` timestamp
+    /// B6 + #9 + #16 + #36 + #8.9: Render a single account snapshot row showing quota
+    /// windows and/or USD credit independently when fresh, or an explicit expired state
+    /// (never showing stale allowances) when past TTL, using one shared `now` timestamp
     /// for both visual content and AX label.
     private func accountSnapshotRow(_ snap: AccountSnapshot, now: Date) -> some View {
+        let isFresh = isSnapshotFresh(snap, now: now)
         let accessDisplay = accountAccessStatusDisplay(snap)
         let hasWindows = !snap.windows.isEmpty
         let hasCredit = (snap.remainingUsd != nil && snap.currency == "USD")
         return VStack(alignment: .leading, spacing: 6) {
-            // Provider name, inline plan pill, and access status
+            // Provider name, inline plan pill, and access/expired status
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(accountProviderLabel(snap.provider))
                     .font(.caption.weight(.semibold))
@@ -5152,7 +5564,17 @@ struct ContentView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                if hasAccessRestriction(snap), let accessDisplay {
+                if !isFresh {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock.badge.exclamationmark")
+                            .font(.caption2)
+                            .foregroundStyle(paletteAccentOrange)
+                            .accessibilityHidden(true)
+                        Text("Expired")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(paletteSecondary)
+                    }
+                } else if hasAccessRestriction(snap), let accessDisplay {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption2)
@@ -5169,8 +5591,13 @@ struct ContentView: View {
                 }
             }
 
-            // Quota windows AND/OR USD credit (rendered independently per #36)
-            if snap.available && (hasWindows || hasCredit) {
+            // Quota windows AND/OR USD credit (rendered independently per #36; omitted when expired per #8.9)
+            if !isFresh {
+                Text("Quota snapshot expired — refresh to re-observe.")
+                    .font(.caption2)
+                    .foregroundStyle(paletteSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if snap.available && (hasWindows || hasCredit) {
                 if hasWindows {
                     ForEach(Array(snap.windows.enumerated()), id: \.offset) { _, window in
                         if isWindowResetPassed(window, now: now) {
@@ -5421,14 +5848,15 @@ struct ContentView: View {
                     // single plist read the receipt uses; nothing about the
                     // copied receipt or its announcement changes.
                     Button("About Hermes Usage") {
+                        NSApplication.shared.activate(ignoringOtherApps: true)
                         openWindow(id: "about")
                     }
                     Button(updateMenuItemTitle(state: updater.state, skippedVersion: updater.skippedVersion)) {
                         if shouldInstallFromUpdateMenu(state: updater.state, skippedVersion: updater.skippedVersion) {
-                            manualUpdateCheckRequested = false
+                            manualUpdateCheckState.reset()
                             updater.installAvailableUpdate()
                         } else {
-                            manualUpdateCheckRequested = true
+                            manualUpdateCheckState.beginManualCheck()
                             updater.checkNow(userInitiated: true)
                         }
                     }
@@ -5505,17 +5933,6 @@ struct ContentView: View {
             return "\(dayLabel) data · \(relativeAgeFormatter.localizedString(for: t, relativeTo: Date()))"
         }
         return "Updated \(relativeAgeFormatter.localizedString(for: t, relativeTo: Date())) · auto 15 min"
-    }
-}
-
-extension ContentView {
-    var startOnAppear: some View {
-        onAppear {
-            model.startIfNeeded()
-            model.refreshIfStale()
-            updater.start()
-            updater.checkIfDue()
-        }
     }
 }
 

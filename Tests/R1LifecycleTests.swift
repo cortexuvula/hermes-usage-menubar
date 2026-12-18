@@ -534,6 +534,23 @@ struct R1Tests {
             }
         }
 
+        print("R1/#8.14: uncaught signal termination distinguished from normal exit status")
+        do {
+            let sigScript = writeScript("""
+            import os, signal
+            os.kill(os.getpid(), signal.SIGKILL)
+            """)
+            let out = PythonCollectorExecutor(scriptPath: sigScript)
+                .run(timeout: 10, maxOutputBytes: CollectorRunner.maxOutputBytes,
+                     maxErrorBytes: CollectorRunner.maxErrorBytes)
+            if case .failure(let msg) = out.kind {
+                expect(msg.contains("signal 9") && !msg.contains("exit 9"),
+                       "R1/#8.14: SIGKILL classified as signal 9, not exit 9: \(msg)")
+            } else {
+                expect(false, "R1/#8.14: expected failure on SIGKILL, got \(out.kind)")
+            }
+        }
+
         print("")
         print("\(passes) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
