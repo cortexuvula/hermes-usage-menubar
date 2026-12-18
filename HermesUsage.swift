@@ -4245,7 +4245,7 @@ struct ContentView: View {
         }
         .frame(width: 340)
         .background(panelBackground)
-        .onChange(of: updater.state) { newState in
+        .onReceive(updater.$state) { newState in
             manualUpdateCheckState.handleUpdaterStateChange(newState)
         }
         .onDisappear {
