@@ -18,17 +18,24 @@ public enum AutoUpdaterDefaults {
     public static let expectedAssetName = "HermesUsage-notarized-stapled.zip"
     public static let expectedAppName = "HermesUsage.app"
     public static let expectedBundleIdentifier = "ca.andrehugo.hermes-usage"
+    public static let expectedTeamIDInfoPlistKey = "HermesUsageExpectedTeamID"
 
     public static let metadataTimeoutSeconds: TimeInterval = 15
     public static let downloadTimeoutSeconds: TimeInterval = 120
     public static let maxMetadataBytes: Int = 2 * 1024 * 1024 // 2 MiB
     public static let maxDownloadBytes: Int64 = 50 * 1024 * 1024 // 50 MiB
+    public static let maxExtractedBytes: Int64 = 150 * 1024 * 1024 // 150 MiB
+    public static let maxArchiveEntries: Int = 2_000
     public static let maxRedirects: Int = 5
 
     public static let checkIntervalSeconds: TimeInterval = 86_400 // 24 hours
     public static let schedulerTickIntervalSeconds: TimeInterval = 3_600 // 1 hour
+    public static let defaultBackgroundErrorBackoffSeconds: TimeInterval = 900 // 15 minutes
+    public static let defaultRateLimitBackoffSeconds: TimeInterval = 3_600 // 1 hour
+    public static let maxBackoffSeconds: TimeInterval = 86_400 // 24 hours
 
     public static let lastUpdateCheckAtKey = "ca.andrehugo.hermes-usage.lastUpdateCheckAt"
+    public static let nextBackgroundRetryAtKey = "ca.andrehugo.hermes-usage.nextBackgroundRetryAt"
     public static let skippedVersionKey = "ca.andrehugo.hermes-usage.skippedUpdateVersion"
 
     public static let trustedDownloadHosts: Set<String> = [
@@ -119,6 +126,7 @@ public enum AutoUpdaterError: Error, LocalizedError, Equatable, Sendable {
     case missingReleaseAsset(String)
     case invalidDigest(String)
     case httpError(statusCode: Int, message: String)
+    case rateLimited(statusCode: Int, retryAfter: TimeInterval?, message: String)
     case invalidResponse(String)
     case tooManyRedirects
     case downloadTooLarge(maxBytes: Int64)
@@ -130,6 +138,7 @@ public enum AutoUpdaterError: Error, LocalizedError, Equatable, Sendable {
     case codeSignatureInvalid(String)
     case gatekeeperRejected(String)
     case missingTeamIdentifier
+    case unpinnedTeamIdentifier
     case teamIdentifierMismatch(expected: String, actual: String)
     case cannotInstallInPlace(reason: String)
     case installLaunchFailed(String)
@@ -146,6 +155,8 @@ public enum AutoUpdaterError: Error, LocalizedError, Equatable, Sendable {
         case .invalidDigest(let raw):
             return "Invalid SHA-256 asset digest format: \(raw)"
         case .httpError(let statusCode, let message):
+            return "GitHub returned HTTP \(statusCode): \(message)"
+        case .rateLimited(let statusCode, _, let message):
             return "GitHub returned HTTP \(statusCode): \(message)"
         case .invalidResponse(let detail):
             return "Invalid response from update server: \(detail)"
@@ -170,6 +181,8 @@ public enum AutoUpdaterError: Error, LocalizedError, Equatable, Sendable {
             return "Downloaded app failed macOS Gatekeeper notarization check: \(detail)"
         case .missingTeamIdentifier:
             return "Downloaded app is missing a Developer ID Team Identifier."
+        case .unpinnedTeamIdentifier:
+            return "Cannot verify Team Identifier pinning because this app has no Developer ID Team Identifier and no expected Team Identifier is configured."
         case .teamIdentifierMismatch(let expected, let actual):
             return "Downloaded app Team Identifier (\(actual)) does not match this app (\(expected))."
         case .cannotInstallInPlace(let reason):
@@ -627,22 +640,25 @@ public protocol UpdateTransport: Sendable {
     ) async throws -> URL
 }
 
-public final class URLSessionUpdateTransport: UpdateTransport, Sendable {
+public final class URLSessionUpdateTransport: UpdateTransport, @unchecked Sendable {
     public let endpointURL: URL
     public let metadataTimeout: TimeInterval
     public let downloadTimeout: TimeInterval
     public let maxDownloadBytes: Int64
+    private let configureSession: (@Sendable (URLSessionConfiguration) -> Void)?
 
     public init(
         endpointURL: URL = AutoUpdaterDefaults.latestReleaseAPIURL,
         metadataTimeout: TimeInterval = AutoUpdaterDefaults.metadataTimeoutSeconds,
         downloadTimeout: TimeInterval = AutoUpdaterDefaults.downloadTimeoutSeconds,
-        maxDownloadBytes: Int64 = AutoUpdaterDefaults.maxDownloadBytes
+        maxDownloadBytes: Int64 = AutoUpdaterDefaults.maxDownloadBytes,
+        configureSession: (@Sendable (URLSessionConfiguration) -> Void)? = nil
     ) {
         self.endpointURL = endpointURL
         self.metadataTimeout = metadataTimeout
         self.downloadTimeout = downloadTimeout
         self.maxDownloadBytes = maxDownloadBytes
+        self.configureSession = configureSession
     }
 
     public func fetchLatestRelease(userAgentVersion: String) async throws -> UpdateRelease? {
@@ -657,9 +673,10 @@ public final class URLSessionUpdateTransport: UpdateTransport, Sendable {
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue("HermesUsage/\(userAgentVersion)", forHTTPHeaderField: "User-Agent")
 
-        let config = Self.makeEphemeralConfiguration(timeout: metadataTimeout)
+        let config = Self.makeEphemeralConfiguration(timeout: metadataTimeout, configureSession: configureSession)
         let delegate = SafeMetadataSessionDelegate(maxBytes: AutoUpdaterDefaults.maxMetadataBytes)
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let queue = Self.makeSerialDelegateQueue(label: "ca.andrehugo.hermes-usage.metadata")
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
 
         let (data, httpResponse) = try await delegate.perform(request: request, session: session)
 
@@ -669,17 +686,128 @@ public final class URLSessionUpdateTransport: UpdateTransport, Sendable {
         case 404:
             // No published release exists yet on GitHub.
             return nil
-        case 403, 429:
-            throw AutoUpdaterError.httpError(
-                statusCode: httpResponse.statusCode,
-                message: "GitHub API rate limit exceeded; try again later."
-            )
         default:
-            throw AutoUpdaterError.httpError(
+            throw Self.classifyErrorResponse(
                 statusCode: httpResponse.statusCode,
-                message: HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)
+                headers: httpResponse.allHeaderFields,
+                body: data,
+                now: Date()
             )
         }
+    }
+
+    /// Classifies non-2xx/404 GitHub API responses, distinguishing true rate-limit exhaustion
+    /// (`429`, or `403` with `X-RateLimit-Remaining: 0`, `Retry-After`, or rate-limit body text)
+    /// from ordinary HTTP `403 Forbidden` errors, and parsing `Retry-After` / `X-RateLimit-Reset`.
+    public static func classifyErrorResponse(
+        statusCode: Int,
+        headers: [AnyHashable: Any],
+        body: Data = Data(),
+        now: Date = Date()
+    ) -> AutoUpdaterError {
+        let retryAfterHeader = headerValue(named: "Retry-After", in: headers)
+        let remainingHeader = headerValue(named: "X-RateLimit-Remaining", in: headers)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resetHeader = headerValue(named: "X-RateLimit-Reset", in: headers)
+
+        let parsedRetryAfter = parseRetryAfterSeconds(
+            retryAfterHeader: retryAfterHeader,
+            rateLimitResetHeader: resetHeader,
+            now: now
+        )
+
+        if statusCode == 429 {
+            return .rateLimited(
+                statusCode: 429,
+                retryAfter: parsedRetryAfter,
+                message: "GitHub API rate limit exceeded; try again later."
+            )
+        }
+
+        if statusCode == 403 {
+            let bodyLower = String(decoding: body, as: UTF8.self).lowercased()
+            let isRateLimited = (remainingHeader == "0")
+                || (retryAfterHeader != nil)
+                || bodyLower.contains("rate limit")
+            if isRateLimited {
+                return .rateLimited(
+                    statusCode: 403,
+                    retryAfter: parsedRetryAfter,
+                    message: "GitHub API rate limit exceeded; try again later."
+                )
+            }
+            return .httpError(
+                statusCode: 403,
+                message: HTTPURLResponse.localizedString(forStatusCode: 403)
+            )
+        }
+
+        return .httpError(
+            statusCode: statusCode,
+            message: HTTPURLResponse.localizedString(forStatusCode: statusCode)
+        )
+    }
+
+    /// Parses `Retry-After` (delta-seconds or HTTP-date) or `X-RateLimit-Reset` (Unix epoch)
+    /// into a positive delay clamped to `[1, AutoUpdaterDefaults.maxBackoffSeconds]`.
+    public static func parseRetryAfterSeconds(
+        retryAfterHeader: String?,
+        rateLimitResetHeader: String?,
+        now: Date = Date()
+    ) -> TimeInterval? {
+        if let rawRetry = retryAfterHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRetry.isEmpty {
+            if let seconds = TimeInterval(rawRetry), seconds.isFinite, seconds > 0 {
+                return min(max(seconds, 1), AutoUpdaterDefaults.maxBackoffSeconds)
+            }
+            if let date = parseHTTPDate(rawRetry) {
+                let delta = date.timeIntervalSince(now)
+                if delta.isFinite, delta > 0 {
+                    return min(max(delta, 1), AutoUpdaterDefaults.maxBackoffSeconds)
+                }
+            }
+        }
+        if let rawReset = rateLimitResetHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawReset.isEmpty,
+           let epoch = TimeInterval(rawReset),
+           epoch.isFinite
+        {
+            let delta = epoch - now.timeIntervalSince1970
+            if delta > 0 {
+                return min(max(delta, 1), AutoUpdaterDefaults.maxBackoffSeconds)
+            }
+        }
+        return nil
+    }
+
+    private static func headerValue(named target: String, in headers: [AnyHashable: Any]) -> String? {
+        let lowerTarget = target.lowercased()
+        for (k, v) in headers {
+            if String(describing: k).lowercased() == lowerTarget {
+                if let str = v as? String {
+                    return str
+                }
+                return String(describing: v)
+            }
+        }
+        return nil
+    }
+
+    private static func parseHTTPDate(_ raw: String) -> Date? {
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy",
+        ]
+        for fmt in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = fmt
+            if let date = formatter.date(from: raw) {
+                return date
+            }
+        }
+        return nil
     }
 
     public func downloadAsset(
@@ -706,18 +834,22 @@ public final class URLSessionUpdateTransport: UpdateTransport, Sendable {
             isDirectory: false
         )
 
-        let config = Self.makeEphemeralConfiguration(timeout: downloadTimeout)
+        let config = Self.makeEphemeralConfiguration(timeout: downloadTimeout, configureSession: configureSession)
         let delegate = StreamingDownloadSessionDelegate(
             destinationURL: destinationURL,
             maxBytes: maxDownloadBytes,
             expectedSHA256: normalizedExpectedSHA256
         )
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let queue = Self.makeSerialDelegateQueue(label: "ca.andrehugo.hermes-usage.download")
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
 
         return try await delegate.perform(request: request, session: session)
     }
 
-    private static func makeEphemeralConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
+    private static func makeEphemeralConfiguration(
+        timeout: TimeInterval,
+        configureSession: (@Sendable (URLSessionConfiguration) -> Void)?
+    ) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
@@ -727,7 +859,15 @@ public final class URLSessionUpdateTransport: UpdateTransport, Sendable {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout
+        configureSession?(config)
         return config
+    }
+
+    private static func makeSerialDelegateQueue(label: String) -> OperationQueue {
+        let queue = OperationQueue()
+        queue.name = label
+        queue.maxConcurrentOperationCount = 1
+        return queue
     }
 }
 
@@ -1022,8 +1162,11 @@ private final class StreamingDownloadSessionDelegate: NSObject, URLSessionDataDe
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        // Delegate callbacks are strictly serialized on URLSession's serial OperationQueue,
+        // so `fileHandle` and `hasher` are never touched concurrently with `didCompleteWithError`.
+        // Keep disk I/O outside `lock` so `onCancel` on @MainActor is never blocked by writes.
         lock.lock()
-        guard storedError == nil, let handle = fileHandle else {
+        guard storedError == nil, !cancelled, let handle = fileHandle else {
             lock.unlock()
             return
         }
@@ -1033,13 +1176,15 @@ private final class StreamingDownloadSessionDelegate: NSObject, URLSessionDataDe
             fail(AutoUpdaterError.downloadTooLarge(maxBytes: maxBytes), task: dataTask)
             return
         }
+        lock.unlock()
+
         do {
             try handle.write(contentsOf: data)
             hasher.update(data: data)
+            lock.lock()
             bytesWritten = nextTotal
             lock.unlock()
         } catch {
-            lock.unlock()
             fail(AutoUpdaterError.fileSystemError("Failed writing download chunk: \(error.localizedDescription)"), task: dataTask)
         }
     }
@@ -1115,125 +1260,360 @@ private final class StreamingDownloadSessionDelegate: NSObject, URLSessionDataDe
     }
 }
 
-// MARK: - Subprocess Execution Helper (Deadlock-Safe)
+// MARK: - Subprocess Execution Helper (Deadlock-Safe, Cancellation-Aware)
 
-private struct SubprocessResult: Sendable {
+internal struct SubprocessResult: Sendable {
     let terminationStatus: Int32
     let stdout: String
     let stderr: String
     let timedOut: Bool
 }
 
-private enum SubprocessRunner {
+internal enum SubprocessRunner {
     static let maxCapturedBytes = 512 * 1024
 
     static func run(
         executablePath: String,
         arguments: [String],
-        timeout: TimeInterval = 60
+        timeout: TimeInterval = 60,
+        maxCapturedBytes: Int = SubprocessRunner.maxCapturedBytes,
+        environment: [String: String]? = nil
     ) async throws -> SubprocessResult {
-        try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executablePath)
-                process.arguments = arguments
+        let control = SubprocessControl()
 
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                process.standardOutput = outPipe
-                process.standardError = errPipe
-                process.standardInput = FileHandle.nullDevice
-
-                let group = DispatchGroup()
-                let outBox = LockedDataBox(cap: maxCapturedBytes)
-                let errBox = LockedDataBox(cap: maxCapturedBytes)
-
-                do {
-                    try process.run()
-                } catch {
-                    cont.resume(throwing: AutoUpdaterError.fileSystemError(
-                        "Failed to launch \(executablePath): \(error.localizedDescription)"
-                    ))
-                    return
-                }
-
-                // Close parent write ends immediately so EOF is observed cleanly.
-                try? outPipe.fileHandleForWriting.close()
-                try? errPipe.fileHandleForWriting.close()
-
-                group.enter()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    defer { group.leave() }
-                    readAll(from: outPipe.fileHandleForReading, into: outBox)
-                }
-
-                group.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
-                    defer { group.leave() }
-                    readAll(from: errPipe.fileHandleForReading, into: errBox)
-                }
-
-                let timeoutFlag = LockedBoolBox()
-                let timeoutWork = DispatchWorkItem {
-                    if process.isRunning {
-                        timeoutFlag.setTrue()
-                        process.terminate()
-                        Thread.sleep(forTimeInterval: 0.25)
-                        if process.isRunning {
-                            kill(process.processIdentifier, SIGKILL)
-                        }
+                    if control.isCancelled || Task.isCancelled {
+                        cont.resume(throwing: CancellationError())
+                        return
                     }
+
+                    var outFDs: [Int32] = [-1, -1]
+                    var errFDs: [Int32] = [-1, -1]
+                    guard Darwin.pipe(&outFDs) == 0 else {
+                        let e = errno
+                        cont.resume(throwing: AutoUpdaterError.fileSystemError(
+                            "Failed to create stdout pipe for \(executablePath) (errno \(e))."
+                        ))
+                        return
+                    }
+                    guard Darwin.pipe(&errFDs) == 0 else {
+                        let e = errno
+                        Darwin.close(outFDs[0])
+                        Darwin.close(outFDs[1])
+                        cont.resume(throwing: AutoUpdaterError.fileSystemError(
+                            "Failed to create stderr pipe for \(executablePath) (errno \(e))."
+                        ))
+                        return
+                    }
+
+                    _ = Darwin.fcntl(outFDs[0], F_SETFD, FD_CLOEXEC)
+                    _ = Darwin.fcntl(outFDs[1], F_SETFD, FD_CLOEXEC)
+                    _ = Darwin.fcntl(errFDs[0], F_SETFD, FD_CLOEXEC)
+                    _ = Darwin.fcntl(errFDs[1], F_SETFD, FD_CLOEXEC)
+
+                    let nullFD = Darwin.open("/dev/null", O_RDONLY | O_CLOEXEC)
+                    if nullFD < 0 {
+                        let e = errno
+                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
+                        Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                        cont.resume(throwing: AutoUpdaterError.fileSystemError(
+                            "Failed to open /dev/null for \(executablePath) (errno \(e))."
+                        ))
+                        return
+                    }
+
+                    var fileActions: posix_spawn_file_actions_t?
+                    posix_spawn_file_actions_init(&fileActions)
+                    defer { posix_spawn_file_actions_destroy(&fileActions) }
+                    posix_spawn_file_actions_adddup2(&fileActions, nullFD, STDIN_FILENO)
+                    posix_spawn_file_actions_adddup2(&fileActions, outFDs[1], STDOUT_FILENO)
+                    posix_spawn_file_actions_adddup2(&fileActions, errFDs[1], STDERR_FILENO)
+
+                    var attr: posix_spawnattr_t?
+                    posix_spawnattr_init(&attr)
+                    defer { posix_spawnattr_destroy(&attr) }
+                    let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+                    posix_spawnattr_setflags(&attr, flags)
+                    posix_spawnattr_setpgroup(&attr, 0)
+
+                    let argvStrings = [executablePath] + arguments
+                    let envDict = environment ?? ProcessInfo.processInfo.environment
+                    let envStrings = envDict.map { "\($0.key)=\($0.value)" }
+
+                    let argvC = argvStrings.map { strdup($0) } + [nil]
+                    let envC = envStrings.map { strdup($0) } + [nil]
+                    defer {
+                        for p in argvC { free(p) }
+                        for p in envC { free(p) }
+                    }
+
+                    var pid: pid_t = 0
+                    let spawnRC = Darwin.posix_spawn(
+                        &pid,
+                        executablePath,
+                        &fileActions,
+                        &attr,
+                        argvC,
+                        envC
+                    )
+
+                    // Close parent-side child ends immediately regardless of spawn outcome.
+                    Darwin.close(nullFD)
+                    Darwin.close(outFDs[1])
+                    Darwin.close(errFDs[1])
+
+                    guard spawnRC == 0 else {
+                        Darwin.close(outFDs[0])
+                        Darwin.close(errFDs[0])
+                        cont.resume(throwing: AutoUpdaterError.fileSystemError(
+                            "Failed to launch \(executablePath): \(String(cString: strerror(spawnRC)))"
+                        ))
+                        return
+                    }
+
+                    // Register running PID; if cancellation raced with spawn, signal immediately.
+                    control.markRunning(pid: pid)
+
+                    let group = DispatchGroup()
+                    let outBox = LockedDataBox(cap: maxCapturedBytes)
+                    let errBox = LockedDataBox(cap: maxCapturedBytes)
+                    let outReadFD = outFDs[0]
+                    let errReadFD = errFDs[0]
+
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        defer { group.leave() }
+                        readAll(fromFD: outReadFD, into: outBox, control: control)
+                    }
+
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        defer { group.leave() }
+                        readAll(fromFD: errReadFD, into: errBox, control: control)
+                    }
+
+                    let timeoutWork = DispatchWorkItem {
+                        control.markTimedOut()
+                    }
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                        deadline: .now() + timeout,
+                        execute: timeoutWork
+                    )
+
+                    // Wait without reaping first (WNOWAIT) so `control.markExited()` transitions
+                    // under lock BEFORE the PID can ever be recycled by the kernel.
+                    var sigInfo = siginfo_t()
+                    while true {
+                        let wrc = Darwin.waitid(P_PID, id_t(pid), &sigInfo, WEXITED | WNOWAIT)
+                        if wrc == 0 { break }
+                        if errno == EINTR { continue }
+                        break
+                    }
+
+                    let (didTimeout, wasCancelled) = control.markExited()
+                    timeoutWork.cancel()
+
+                    // Now reap the zombie cleanly.
+                    var rawStatus: Int32 = 0
+                    while true {
+                        let r = Darwin.waitpid(pid, &rawStatus, 0)
+                        if r >= 0 { break }
+                        if errno == EINTR { continue }
+                        break
+                    }
+
+                    // Drain readers cleanly; if a grandchild somehow escaped the process group and
+                    // still holds stdout/stderr FDs after exit, ask the poll()-based readers to stop
+                    // so `group.wait()` never hangs forever (and readers close their own FDs safely).
+                    let drainGrace: TimeInterval = (didTimeout || wasCancelled) ? 0.25 : 2.0
+                    if group.wait(timeout: .now() + drainGrace) == .timedOut {
+                        control.requestStopReading()
+                        _ = group.wait(timeout: .now() + 0.5)
+                    }
+
+                    if wasCancelled {
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+
+                    let exitStatus: Int32
+                    if (rawStatus & 0x7F) == 0 {
+                        exitStatus = (rawStatus >> 8) & 0xFF
+                    } else {
+                        exitStatus = 128 + (rawStatus & 0x7F)
+                    }
+
+                    // UTF-8 safe decoding: never wipes the entire buffer if truncation splits a multibyte sequence.
+                    let stdoutStr = String(decoding: outBox.snapshot(), as: UTF8.self)
+                    let stderrStr = String(decoding: errBox.snapshot(), as: UTF8.self)
+
+                    cont.resume(returning: SubprocessResult(
+                        terminationStatus: exitStatus,
+                        stdout: stdoutStr,
+                        stderr: stderrStr,
+                        timedOut: didTimeout
+                    ))
                 }
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(
-                    deadline: .now() + timeout,
-                    execute: timeoutWork
-                )
-
-                process.waitUntilExit()
-                timeoutWork.cancel()
-                let didTimeout = timeoutFlag.value
-
-                group.wait()
-
-                let stdoutStr = String(data: outBox.snapshot(), encoding: .utf8) ?? ""
-                let stderrStr = String(data: errBox.snapshot(), encoding: .utf8) ?? ""
-
-                cont.resume(returning: SubprocessResult(
-                    terminationStatus: process.terminationStatus,
-                    stdout: stdoutStr,
-                    stderr: stderrStr,
-                    timedOut: didTimeout
-                ))
             }
+        } onCancel: {
+            control.cancel()
         }
     }
 
-    private static func readAll(from handle: FileHandle, into box: LockedDataBox) {
-        defer { try? handle.close() }
+    private static func readAll(fromFD fd: Int32, into box: LockedDataBox, control: SubprocessControl) {
+        defer { Darwin.close(fd) }
+        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+
         while true {
-            guard let chunk = try? handle.read(upToCount: 16 * 1024), !chunk.isEmpty else {
+            if control.shouldStopReading {
                 break
             }
-            box.append(chunk)
+            pfd.revents = 0
+            let prc = Darwin.poll(&pfd, 1, 50)
+            if prc < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if prc == 0 {
+                continue
+            }
+            if (pfd.revents & Int16(POLLIN | POLLHUP)) != 0 {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 {
+                    box.append(Data(buf[0..<n]))
+                } else if n == 0 {
+                    break
+                } else {
+                    if errno == EINTR { continue }
+                    break
+                }
+            } else if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                break
+            }
         }
     }
 }
 
-private final class LockedBoolBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
+private final class SubprocessControl: @unchecked Sendable {
+    private enum Phase {
+        case pending
+        case running(pid: pid_t)
+        case exited
+    }
 
-    func setTrue() {
+    private let lock = NSLock()
+    private var phase: Phase = .pending
+    private var cancelled = false
+    private var timedOut = false
+    private var stopReading = false
+    private var killScheduled = false
+    private let exitSemaphore = DispatchSemaphore(value: 0)
+
+    var isCancelled: Bool {
         lock.lock()
-        flag = true
+        let v = cancelled
+        lock.unlock()
+        return v
+    }
+
+    var shouldStopReading: Bool {
+        lock.lock()
+        let v = stopReading
+        lock.unlock()
+        return v
+    }
+
+    func requestStopReading() {
+        lock.lock()
+        stopReading = true
         lock.unlock()
     }
 
-    var value: Bool {
+    func markRunning(pid: pid_t) {
+        var shouldKillNow = false
         lock.lock()
-        let v = flag
+        phase = .running(pid: pid)
+        if cancelled && !killScheduled {
+            killScheduled = true
+            shouldKillNow = true
+        }
         lock.unlock()
-        return v
+
+        if shouldKillNow {
+            terminateProcessGroup(pid: pid)
+        }
+    }
+
+    func cancel() {
+        var pidToKill: pid_t?
+        lock.lock()
+        cancelled = true
+        if case .running(let pid) = phase, !killScheduled {
+            killScheduled = true
+            pidToKill = pid
+        }
+        lock.unlock()
+
+        if let pid = pidToKill {
+            terminateProcessGroup(pid: pid)
+        }
+    }
+
+    func markTimedOut() {
+        var pidToKill: pid_t?
+        lock.lock()
+        guard case .running(let pid) = phase else {
+            lock.unlock()
+            return
+        }
+        timedOut = true
+        if !killScheduled {
+            killScheduled = true
+            pidToKill = pid
+        }
+        lock.unlock()
+
+        if let pid = pidToKill {
+            terminateProcessGroup(pid: pid)
+        }
+    }
+
+    func markExited() -> (timedOut: Bool, cancelled: Bool) {
+        lock.lock()
+        phase = .exited
+        let result = (timedOut, cancelled)
+        lock.unlock()
+        exitSemaphore.signal()
+        exitSemaphore.signal()
+        return result
+    }
+
+    private func terminateProcessGroup(pid: pid_t) {
+        // Send SIGTERM under lock while phase is guaranteed .running(pid) (not yet reaped).
+        lock.lock()
+        if case .running(let currentPID) = phase, currentPID == pid {
+            _ = Darwin.kill(-pid, SIGTERM)
+            _ = Darwin.kill(pid, SIGTERM)
+        } else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        // Escalate to SIGKILL asynchronously after 250ms only if still running (never post-reap).
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            _ = self.exitSemaphore.wait(timeout: .now() + 0.25)
+            self.lock.lock()
+            if case .running(let currentPID) = self.phase, currentPID == pid {
+                _ = Darwin.kill(-pid, SIGKILL)
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+            self.lock.unlock()
+        }
     }
 }
 
@@ -1301,16 +1681,36 @@ public struct InspectedAppBundle: Equatable, Sendable {
     public let version: SemVer
 }
 
+public struct ZipArchiveSummary: Equatable, Sendable {
+    public let entryCount: Int
+    public let uncompressedBytes: Int64
+
+    public init(entryCount: Int, uncompressedBytes: Int64) {
+        self.entryCount = entryCount
+        self.uncompressedBytes = uncompressedBytes
+    }
+}
+
 public final class LiveUpdateVerifier: UpdateVerifier, Sendable {
     public let expectedAppName: String
     public let expectedBundleIdentifier: String
+    public let expectedTeamIdentifier: String?
+    public let maxExtractedBytes: Int64
+    public let maxArchiveEntries: Int
 
     public init(
         expectedAppName: String = AutoUpdaterDefaults.expectedAppName,
-        expectedBundleIdentifier: String = AutoUpdaterDefaults.expectedBundleIdentifier
+        expectedBundleIdentifier: String = AutoUpdaterDefaults.expectedBundleIdentifier,
+        expectedTeamIdentifier: String? = nil,
+        maxExtractedBytes: Int64 = AutoUpdaterDefaults.maxExtractedBytes,
+        maxArchiveEntries: Int = AutoUpdaterDefaults.maxArchiveEntries
     ) {
         self.expectedAppName = expectedAppName
         self.expectedBundleIdentifier = expectedBundleIdentifier
+        let trimmedTeam = expectedTeamIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.expectedTeamIdentifier = (trimmedTeam?.isEmpty == false) ? trimmedTeam : nil
+        self.maxExtractedBytes = maxExtractedBytes
+        self.maxArchiveEntries = maxArchiveEntries
     }
 
     public func verify(
@@ -1320,6 +1720,9 @@ public final class LiveUpdateVerifier: UpdateVerifier, Sendable {
     ) async throws -> VerifiedUpdate {
         let stagingRoot = try UpdateSecurity.createPrivateTempDirectory(prefix: "hermes-usage-stage")
         do {
+            // 0. Pre-extraction zip bomb guard: inspect total uncompressed size and entry count
+            _ = try await inspectArchiveLimits(zipURL: zipURL)
+
             // 1. Extract zip with /usr/bin/ditto -x -k <zip> <stagingRoot>
             let extractResult = try await SubprocessRunner.run(
                 executablePath: "/usr/bin/ditto",
@@ -1348,23 +1751,38 @@ public final class LiveUpdateVerifier: UpdateVerifier, Sendable {
                 throw AutoUpdaterError.codeSignatureInvalid(detail.isEmpty ? "codesign exited \(codesignResult.terminationStatus)" : detail)
             }
 
-            // 4. Gatekeeper / notarization acceptance verification
+            // 4. Gatekeeper / notarization acceptance verification (rejects assessments disabled)
             let spctlResult = try await SubprocessRunner.run(
                 executablePath: "/usr/sbin/spctl",
                 arguments: ["-a", "-vv", "-t", "exec", inspected.extractedAppURL.path],
                 timeout: 30
             )
-            guard !spctlResult.timedOut, spctlResult.terminationStatus == 0 else {
-                let detail = Self.combinedOutput(spctlResult)
-                throw AutoUpdaterError.gatekeeperRejected(detail.isEmpty ? "spctl exited \(spctlResult.terminationStatus)" : detail)
+            let spctlOutput = Self.combinedOutput(spctlResult)
+            guard !spctlResult.timedOut,
+                  spctlResult.terminationStatus == 0,
+                  Self.isGatekeeperOutputAccepted(spctlOutput)
+            else {
+                throw AutoUpdaterError.gatekeeperRejected(spctlOutput.isEmpty ? "spctl exited \(spctlResult.terminationStatus)" : spctlOutput)
             }
 
-            // 5. Team ID extraction and pinning against the currently running app
-            let extractedTeamID = try await readTeamIdentifier(ofAppAt: inspected.extractedAppURL)
+            // 5. Inspect extracted codesign metadata: require Developer ID Application authority + Team ID
+            let extractedDetails = try await readCodesignMetadata(ofAppAt: inspected.extractedAppURL)
+            guard Self.hasDeveloperIDApplicationAuthority(inCodesignOutput: extractedDetails) else {
+                throw AutoUpdaterError.codeSignatureInvalid(
+                    "Downloaded app is not signed with a Developer ID Application authority."
+                )
+            }
+            let extractedTeamID = Self.parseTeamIdentifier(fromCodesignOutput: extractedDetails)
+
+            // 6. Fail-closed Team ID pinning against expected Team ID (injected or stamped in Info.plist)
+            //    and/or the currently running signed app bundle.
+            let configuredExpectedTeamID = expectedTeamIdentifier
+                ?? Self.readExpectedTeamIdentifier(fromBundleAt: runningAppURL)
             let runningTeamID = try await readTeamIdentifierIfApp(at: runningAppURL)
             let verifiedTeamID = try Self.verifyTeamIdentifierPinning(
                 extractedTeamID: extractedTeamID,
-                runningTeamID: runningTeamID
+                runningTeamID: runningTeamID,
+                expectedTeamID: configuredExpectedTeamID
             )
 
             return VerifiedUpdate(
@@ -1380,14 +1798,83 @@ public final class LiveUpdateVerifier: UpdateVerifier, Sendable {
         }
     }
 
-    /// Extracts a zip with `/usr/bin/ditto` into a staging directory and inspects the bundle
-    /// structure, `CFBundleIdentifier`, and `CFBundleShortVersionString` (without running
-    /// codesign/spctl). Exposed so unit tests can exercise real zip extraction + plist checks.
+    /// Inspects a zip archive's entry count and total uncompressed size via `/usr/bin/unzip -Zt`
+    /// before extraction to prevent zip-bomb disk exhaustion.
+    public func inspectArchiveLimits(
+        zipURL: URL,
+        maxUncompressedBytes: Int64? = nil,
+        maxEntries: Int? = nil
+    ) async throws -> ZipArchiveSummary {
+        let byteCap = maxUncompressedBytes ?? maxExtractedBytes
+        let entryCap = maxEntries ?? maxArchiveEntries
+
+        let result = try await SubprocessRunner.run(
+            executablePath: "/usr/bin/unzip",
+            arguments: ["-Zt", zipURL.path],
+            timeout: 20
+        )
+        guard !result.timedOut, result.terminationStatus == 0 else {
+            let detail = Self.combinedOutput(result)
+            throw AutoUpdaterError.extractionFailed(
+                detail.isEmpty ? "unzip -Zt exited \(result.terminationStatus)" : detail
+            )
+        }
+        guard let summary = Self.parseUnzipSummary(result.stdout) else {
+            throw AutoUpdaterError.extractionFailed(
+                "Unable to inspect zip archive uncompressed size and entry count before extraction."
+            )
+        }
+        guard summary.entryCount > 0 else {
+            throw AutoUpdaterError.extractionFailed("Update archive is empty.")
+        }
+        guard summary.entryCount <= entryCap else {
+            throw AutoUpdaterError.extractionFailed(
+                "Update archive contains too many entries (\(summary.entryCount) > \(entryCap))."
+            )
+        }
+        guard summary.uncompressedBytes <= byteCap else {
+            throw AutoUpdaterError.extractionFailed(
+                "Update archive uncompressed size (\(summary.uncompressedBytes) bytes) exceeds safety limit (\(byteCap) bytes)."
+            )
+        }
+        return summary
+    }
+
+    /// Parses the summary line produced by `/usr/bin/unzip -Zt <archive>` (e.g.
+    /// `"5 files, 337 bytes uncompressed, 185 bytes compressed:  45.1%"` or `"1 file, 1 bytes uncompressed, ..."`).
+    public static func parseUnzipSummary(_ output: String) -> ZipArchiveSummary? {
+        let pattern = #"^\s*([0-9]+)\s+files?,\s+([0-9]+)\s+bytes\s+uncompressed\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            return nil
+        }
+        var matched: ZipArchiveSummary?
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            guard let m = regex.firstMatch(in: line, options: [], range: range),
+                  m.numberOfRanges == 3,
+                  let countRange = Range(m.range(at: 1), in: line),
+                  let bytesRange = Range(m.range(at: 2), in: line),
+                  let count = Int(line[countRange]),
+                  let bytes = Int64(line[bytesRange])
+            else {
+                continue
+            }
+            matched = ZipArchiveSummary(entryCount: count, uncompressedBytes: bytes)
+        }
+        return matched
+    }
+
+    /// Extracts a zip with `/usr/bin/ditto` into a staging directory (after enforcing pre-extraction
+    /// zip limits) and inspects the bundle structure, `CFBundleIdentifier`, and
+    /// `CFBundleShortVersionString` (without running codesign/spctl).
     public func extractAndInspectBundle(
         zipURL: URL,
         expectedVersion: SemVer,
         stagingRoot: URL
     ) async throws -> InspectedAppBundle {
+        _ = try await inspectArchiveLimits(zipURL: zipURL)
+
         let extractResult = try await SubprocessRunner.run(
             executablePath: "/usr/bin/ditto",
             arguments: ["-x", "-k", zipURL.path, stagingRoot.path],
@@ -1487,24 +1974,48 @@ public final class LiveUpdateVerifier: UpdateVerifier, Sendable {
         )
     }
 
-    /// Enforces Team ID presence on the downloaded app and strict pinning against the
-    /// currently running signed app (when the running app has a real Team ID).
+    /// Enforces Team ID presence on the downloaded app and fail-closed pinning against
+    /// `expectedTeamID` (injected or stamped in `HermesUsageExpectedTeamID`) and/or `runningTeamID`.
+    /// Fails closed with `.unpinnedTeamIdentifier` when neither `expectedTeamID` nor `runningTeamID`
+    /// is available (unless `allowUnpinned` is explicitly enabled for tests).
     public static func verifyTeamIdentifierPinning(
         extractedTeamID: String?,
-        runningTeamID: String?
+        runningTeamID: String?,
+        expectedTeamID: String? = nil,
+        allowUnpinned: Bool = false
     ) throws -> String {
-        guard let extractedTeamID, !extractedTeamID.isEmpty else {
+        let normalizedExtracted = extractedTeamID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let normalizedExtracted, !normalizedExtracted.isEmpty else {
             throw AutoUpdaterError.missingTeamIdentifier
         }
-        if let runningTeamID, !runningTeamID.isEmpty {
-            guard extractedTeamID == runningTeamID else {
+
+        let normalizedExpected = expectedTeamID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedRunning = runningTeamID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasExpected = (normalizedExpected?.isEmpty == false)
+        let hasRunning = (normalizedRunning?.isEmpty == false)
+
+        if let expected = normalizedExpected, !expected.isEmpty {
+            guard normalizedExtracted == expected else {
                 throw AutoUpdaterError.teamIdentifierMismatch(
-                    expected: runningTeamID,
-                    actual: extractedTeamID
+                    expected: expected,
+                    actual: normalizedExtracted
                 )
             }
         }
-        return extractedTeamID
+        if let running = normalizedRunning, !running.isEmpty {
+            guard normalizedExtracted == running else {
+                throw AutoUpdaterError.teamIdentifierMismatch(
+                    expected: running,
+                    actual: normalizedExtracted
+                )
+            }
+        }
+
+        if !hasExpected && !hasRunning && !allowUnpinned {
+            throw AutoUpdaterError.unpinnedTeamIdentifier
+        }
+
+        return normalizedExtracted
     }
 
     /// Parses `TeamIdentifier=<TEAM_ID>` from `codesign -dvv` output.
@@ -1523,18 +2034,73 @@ public final class LiveUpdateVerifier: UpdateVerifier, Sendable {
         return nil
     }
 
-    private func readTeamIdentifier(ofAppAt appURL: URL) async throws -> String? {
+    /// Returns true only when `codesign -dvv` output includes an `Authority=Developer ID Application` entry.
+    public static func hasDeveloperIDApplicationAuthority(inCodesignOutput output: String) -> Bool {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("Authority=") else { continue }
+            let value = String(line.dropFirst("Authority=".count))
+                .trimmingCharacters(in: .whitespaces)
+            if value == "Developer ID Application" || value.hasPrefix("Developer ID Application:") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns true only when `spctl -a -vv -t exec` output explicitly reports `accepted`
+    /// and does NOT indicate disabled Gatekeeper assessments (`assessments disabled`) or rejection.
+    public static func isGatekeeperOutputAccepted(_ output: String) -> Bool {
+        let lower = output.lowercased()
+        if lower.contains("assessments disabled") || lower.contains(": rejected") {
+            return false
+        }
+        for rawLine in lower.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed == "accepted" || trimmed.hasSuffix(": accepted") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Reads the optional `HermesUsageExpectedTeamID` key from a bundle's `Contents/Info.plist`.
+    public static func readExpectedTeamIdentifier(fromBundleAt bundleURL: URL) -> String? {
+        guard bundleURL.isFileURL else { return nil }
+        let infoPlistURL = bundleURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Info.plist", isDirectory: false)
+        var st = stat()
+        guard Darwin.lstat(infoPlistURL.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              let data = try? Data(contentsOf: infoPlistURL),
+              let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let dict = obj as? [String: Any],
+              let raw = dict[AutoUpdaterDefaults.expectedTeamIDInfoPlistKey] as? String
+        else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Runs `codesign -dvv` and fails closed on timeout or non-zero exit status.
+    private func readCodesignMetadata(ofAppAt appURL: URL) async throws -> String {
         let result = try await SubprocessRunner.run(
             executablePath: "/usr/bin/codesign",
             arguments: ["-dvv", appURL.path],
             timeout: 20
         )
+        let output = Self.combinedOutput(result)
         guard !result.timedOut, result.terminationStatus == 0 else {
-            return nil
+            let detail = output.isEmpty ? "codesign -dvv exited \(result.terminationStatus)" : output
+            throw AutoUpdaterError.codeSignatureInvalid(detail)
         }
-        return Self.parseTeamIdentifier(fromCodesignOutput: Self.combinedOutput(result))
+        return output
     }
 
+    /// Reads the Team ID of the running `.app` bundle, failing closed if `codesign -dvv` fails
+    /// or times out (distinguishing command failure from `TeamIdentifier=not set`).
     private func readTeamIdentifierIfApp(at bundleURL: URL) async throws -> String? {
         guard bundleURL.isFileURL, bundleURL.pathExtension == "app" else {
             return nil
@@ -1545,7 +2111,8 @@ public final class LiveUpdateVerifier: UpdateVerifier, Sendable {
         else {
             return nil
         }
-        return try await readTeamIdentifier(ofAppAt: bundleURL)
+        let output = try await readCodesignMetadata(ofAppAt: bundleURL)
+        return Self.parseTeamIdentifier(fromCodesignOutput: output)
     }
 
     private static func combinedOutput(_ result: SubprocessResult) -> String {
@@ -1574,28 +2141,77 @@ public struct LiveUpdateInstaller: UpdateInstaller, Sendable {
     /// Static POSIX `/bin/sh` helper script. All paths and PID are passed strictly as positional
     /// parameters `$1..$4` with zero shell or AppleScript string interpolation.
     public static let installHelperScript: String = #"""
-trap '' HUP
+trap '' HUP INT TERM
 PID="$1"
 TARGET="$2"
 STAGED="$3"
 STAGING_ROOT="$4"
 
+SIBLING_TMP=""
+BACKUP_DIR=""
+BACKUP_APP=""
+TARGET_MOVED=0
+INSTALLED=0
+RELAUNCH_TARGET=0
+
+log() {
+  TS="$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo 'now')"
+  printf '[%s] hermes-updater: %s\n' "$TS" "$1" >&2
+}
+
+restore_target_if_moved() {
+  if [ "$TARGET_MOVED" -eq 1 ] && [ -n "$BACKUP_APP" ] && [ -d "$BACKUP_APP" ] && [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ]; then
+    if /bin/mv -- "$BACKUP_APP" "$TARGET" 2>&1; then
+      TARGET_MOVED=0
+      log "restored original bundle to $TARGET"
+    else
+      log "ERROR: failed to restore backup from $BACKUP_APP to $TARGET"
+    fi
+  fi
+}
+
 cleanup() {
+  if [ "$INSTALLED" -ne 1 ]; then
+    restore_target_if_moved
+  fi
+  if [ -n "$SIBLING_TMP" ] && [ -d "$SIBLING_TMP" ]; then
+    /bin/rm -rf -- "$SIBLING_TMP" 2>&1 || log "warning: failed to remove sibling staging dir $SIBLING_TMP"
+  fi
+  if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+    if [ "$TARGET_MOVED" -eq 0 ] && [ -d "$TARGET" ]; then
+      /bin/rm -rf -- "$BACKUP_DIR" 2>&1 || log "warning: failed to remove backup dir $BACKUP_DIR"
+    else
+      log "preserving backup directory $BACKUP_DIR because $TARGET could not be confirmed"
+    fi
+  fi
   if [ -n "$STAGING_ROOT" ] && [ -d "$STAGING_ROOT" ]; then
-    /bin/rm -rf -- "$STAGING_ROOT" >/dev/null 2>&1 || true
+    /bin/rm -rf -- "$STAGING_ROOT" 2>&1 || log "warning: failed to remove staging root $STAGING_ROOT"
+  fi
+  if [ "$RELAUNCH_TARGET" -eq 1 ] && [ -d "$TARGET" ] && [ ! -L "$TARGET" ]; then
+    if [ "${HERMES_USAGE_TEST_NO_OPEN:-0}" != "1" ]; then
+      /usr/bin/open "$TARGET" 2>&1 || log "warning: failed to relaunch $TARGET"
+    fi
   fi
 }
 trap cleanup EXIT
 
 if [ -z "$PID" ] || [ -z "$TARGET" ] || [ -z "$STAGED" ] || [ -z "$STAGING_ROOT" ]; then
+  log "missing required arguments"
   exit 2
 fi
 if [ -L "$TARGET" ] || [ ! -d "$TARGET" ] || [ -L "$STAGED" ] || [ ! -d "$STAGED" ]; then
+  log "invalid target ($TARGET) or staged ($STAGED) bundle path"
   exit 3
 fi
 
+MAX_WAIT=75
+case "${HERMES_USAGE_INSTALLER_WAIT_STEPS:-}" in
+  ''|*[!0-9]*) ;;
+  *) MAX_WAIT="$HERMES_USAGE_INSTALLER_WAIT_STEPS" ;;
+esac
+
 WAITED=0
-while [ "$WAITED" -lt 75 ]; do
+while [ "$WAITED" -lt "$MAX_WAIT" ]; do
   if ! /bin/kill -0 "$PID" 2>/dev/null; then
     break
   fi
@@ -1603,53 +2219,164 @@ while [ "$WAITED" -lt 75 ]; do
   WAITED=$((WAITED + 1))
 done
 
-PARENT_DIR="$(/usr/bin/dirname -- "$TARGET")"
-APP_NAME="$(/usr/bin/basename -- "$TARGET")"
-BACKUP="${PARENT_DIR}/.${APP_NAME}.update-backup.$$"
-if [ -e "$BACKUP" ]; then
-  BACKUP="${PARENT_DIR}/.${APP_NAME}.update-backup.$$.1"
+if /bin/kill -0 "$PID" 2>/dev/null; then
+  log "previous app process $PID did not exit within wait window; aborting without overwriting live app"
+  exit 7
 fi
 
-INSTALLED=0
-if /bin/mv -- "$TARGET" "$BACKUP" 2>/dev/null; then
-  if /usr/bin/ditto "$STAGED" "$TARGET" 2>/dev/null; then
-    /bin/rm -rf -- "$BACKUP" 2>/dev/null || true
-    INSTALLED=1
+# Old process has exited; always relaunch $TARGET (new or restored) on exit so the app never vanishes.
+RELAUNCH_TARGET=1
+
+PARENT_DIR="$(/usr/bin/dirname -- "$TARGET")"
+APP_NAME="$(/usr/bin/basename -- "$TARGET")"
+
+# 1. Stage verified bundle into a unique sibling temp dir inside $PARENT_DIR, then atomically swap
+#    using macOS renamex_np(RENAME_SWAP) (with exact-path two-step rename fallback).
+SIBLING_TMP="$(/usr/bin/mktemp -d "${PARENT_DIR}/.${APP_NAME}.update-stage.XXXXXX" 2>/dev/null || true)"
+if [ -n "$SIBLING_TMP" ] && [ -d "$SIBLING_TMP" ]; then
+  SIBLING_APP="${SIBLING_TMP}/${APP_NAME}"
+  if /usr/bin/ditto -- "$STAGED" "$SIBLING_APP" 2>&1; then
+    SWAP_RC=20
+    if [ -x /usr/bin/python3 ]; then
+      SWAP_RC=0
+      /usr/bin/python3 -I -B - "$SIBLING_APP" "$TARGET" <<'PY' || SWAP_RC=$?
+import ctypes, errno, os, sys
+
+sibling_app, target = sys.argv[1], sys.argv[2]
+RENAME_SWAP = 0x00000002
+
+def inode_of(path):
+    try:
+        st = os.lstat(path)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+new_ino = inode_of(sibling_app)
+if new_ino is None:
+    sys.stderr.write("staged sibling bundle disappeared before swap\n")
+    sys.exit(22)
+
+libc = ctypes.CDLL("libSystem.B.dylib", use_errno=True)
+libc.renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+libc.renamex_np.restype = ctypes.c_int
+rc = libc.renamex_np(os.fsencode(sibling_app), os.fsencode(target), RENAME_SWAP)
+if rc == 0:
+    if inode_of(target) != new_ino:
+        sys.stderr.write("atomic swap returned 0 but target inode could not be confirmed\n")
+        sys.exit(22)
+    sys.exit(0)
+
+err = ctypes.get_errno()
+if err in (errno.ENOTSUP, errno.ENOSYS, errno.EINVAL):
+    sys.exit(20)
+if err in (errno.EACCES, errno.EPERM):
+    sys.stderr.write(f"atomic swap blocked by permissions (errno {err})\n")
+    sys.exit(21)
+sys.stderr.write(f"atomic swap failed (errno {err})\n")
+sys.exit(22)
+PY
+    fi
+
+    if [ "$SWAP_RC" -eq 0 ]; then
+      INSTALLED=1
+      log "atomically swapped updated bundle into $TARGET"
+    elif [ "$SWAP_RC" -eq 20 ]; then
+      BACKUP_DIR="$(/usr/bin/mktemp -d "${PARENT_DIR}/.${APP_NAME}.update-backup.XXXXXX" 2>/dev/null || true)"
+      BACKUP_APP="${BACKUP_DIR}/${APP_NAME}"
+      if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] && [ ! -e "$BACKUP_APP" ] && [ ! -L "$BACKUP_APP" ]; then
+        if /bin/mv -- "$TARGET" "$BACKUP_APP" 2>&1; then
+          TARGET_MOVED=1
+          if /bin/mv -- "$SIBLING_APP" "$TARGET" 2>&1; then
+            INSTALLED=1
+            TARGET_MOVED=0
+            log "installed updated bundle via two-step sibling rename into $TARGET"
+          else
+            log "failed to move sibling staged bundle into $TARGET; restoring backup"
+            restore_target_if_moved
+            exit 4
+          fi
+        else
+          log "failed to move $TARGET to unique backup $BACKUP_APP; falling back to Finder"
+        fi
+      else
+        log "failed to create unique backup directory under $PARENT_DIR"
+      fi
+    else
+      log "atomic swap unavailable or denied (rc=$SWAP_RC); falling back to Finder"
+    fi
   else
-    /bin/rm -rf -- "$TARGET" 2>/dev/null || true
-    /bin/mv -- "$BACKUP" "$TARGET" 2>/dev/null || true
-    exit 4
+    log "failed to stage bundle copy into sibling directory $SIBLING_TMP; falling back to Finder"
   fi
 else
+  log "could not create sibling staging directory in $PARENT_DIR; falling back to Finder"
+fi
+
+# 2. Finder AppleEvents fallback (for macOS App Management TCC protected destinations)
+if [ "$INSTALLED" -ne 1 ]; then
+  restore_target_if_moved
+  if [ -n "$SIBLING_TMP" ] && [ -d "$SIBLING_TMP" ]; then
+    /bin/rm -rf -- "$SIBLING_TMP" 2>&1 || true
+    SIBLING_TMP=""
+  fi
+
   FINDER_SRC="$STAGED"
   STAGED_NAME="$(/usr/bin/basename -- "$STAGED")"
   if [ "$APP_NAME" != "$STAGED_NAME" ]; then
     ALT_STAGED="${STAGING_ROOT}/${APP_NAME}"
-    if /bin/mv -- "$STAGED" "$ALT_STAGED" 2>/dev/null; then
+    if [ -e "$ALT_STAGED" ] || [ -L "$ALT_STAGED" ]; then
+      log "refusing Finder fallback: alternate staged path already exists at $ALT_STAGED"
+      exit 5
+    fi
+    if /bin/mv -- "$STAGED" "$ALT_STAGED" 2>&1; then
       FINDER_SRC="$ALT_STAGED"
+    else
+      log "failed to rename staged bundle to match target name '$APP_NAME'; aborting Finder fallback to avoid duplicate app"
+      exit 5
     fi
   fi
+
   if /usr/bin/osascript \
     -e 'on run argv' \
     -e 'set stagedPath to POSIX file (item 1 of argv)' \
     -e 'set destFolder to POSIX file (item 2 of argv)' \
     -e 'tell application "Finder" to duplicate stagedPath to destFolder with replacing' \
     -e 'end run' \
-    -- "$FINDER_SRC" "$PARENT_DIR" >/dev/null 2>&1; then
+    -- "$FINDER_SRC" "$PARENT_DIR" 2>&1; then
     INSTALLED=1
+    log "installed updated bundle via Finder fallback into $TARGET"
   else
+    log "Finder fallback failed; existing bundle preserved and will be relaunched"
     exit 5
   fi
 fi
 
 if [ "$INSTALLED" -ne 1 ]; then
+  log "update installation did not complete"
   exit 6
 fi
 
 /usr/bin/xattr -dr com.apple.quarantine -- "$TARGET" 2>/dev/null || true
-/usr/bin/open "$TARGET" >/dev/null 2>&1 || true
 exit 0
 """#
+
+    /// Default path for the detached installer helper's diagnostic log file.
+    public static func defaultInstallLogURL() -> URL {
+        if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let appCacheDir = cachesDir.appendingPathComponent(
+                AutoUpdaterDefaults.expectedBundleIdentifier,
+                isDirectory: true
+            )
+            try? FileManager.default.createDirectory(
+                at: appCacheDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            return appCacheDir.appendingPathComponent("updater-install.log", isDirectory: false)
+        }
+        return FileManager.default.temporaryDirectory
+            .appendingPathComponent("hermes-usage-install.log", isDirectory: false)
+    }
 
     /// Builds exact arguments for `/bin/sh` with the static script and positional arguments `$1..$4`.
     public static func buildInstallHelperArguments(
@@ -1784,22 +2511,70 @@ exit 0
             throw AutoUpdaterError.installLaunchFailed("Refusing to launch installer with unsafe staging root.")
         }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = Self.buildInstallHelperArguments(
+        let helperArgs = Self.buildInstallHelperArguments(
             pid: currentPID,
             targetAppURL: targetBundleURL,
             stagedAppURL: verifiedUpdate.extractedAppURL,
             stagingRootURL: verifiedUpdate.stagingRootURL
         )
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
 
-        do {
-            try process.run()
-        } catch {
-            throw AutoUpdaterError.installLaunchFailed(error.localizedDescription)
+        let nullFD = Darwin.open("/dev/null", O_RDONLY | O_CLOEXEC)
+        guard nullFD >= 0 else {
+            throw AutoUpdaterError.installLaunchFailed("Unable to open /dev/null (errno \(errno)).")
+        }
+        defer { Darwin.close(nullFD) }
+
+        let logURL = Self.defaultInstallLogURL()
+        var logFD = Darwin.open(logURL.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+        if logFD < 0 {
+            let fallbackLog = FileManager.default.temporaryDirectory
+                .appendingPathComponent("hermes-usage-install.log", isDirectory: false)
+            logFD = Darwin.open(fallbackLog.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+        }
+        if logFD < 0 {
+            logFD = Darwin.open("/dev/null", O_WRONLY | O_CLOEXEC)
+        }
+        guard logFD >= 0 else {
+            throw AutoUpdaterError.installLaunchFailed("Unable to open installer log descriptor (errno \(errno)).")
+        }
+        defer { Darwin.close(logFD) }
+
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        posix_spawn_file_actions_adddup2(&fileActions, nullFD, STDIN_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, logFD, STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, logFD, STDERR_FILENO)
+
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        // Detach helper into its own session (setsid) so parent termination/signals never abort the swap.
+        let flags = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        posix_spawnattr_setflags(&attr, flags)
+
+        let argvStrings = ["/bin/sh"] + helperArgs
+        let envStrings = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
+        let argvC = argvStrings.map { strdup($0) } + [nil]
+        let envC = envStrings.map { strdup($0) } + [nil]
+        defer {
+            for p in argvC { free(p) }
+            for p in envC { free(p) }
+        }
+
+        var childPID: pid_t = 0
+        let spawnRC = Darwin.posix_spawn(
+            &childPID,
+            "/bin/sh",
+            &fileActions,
+            &attr,
+            argvC,
+            envC
+        )
+        guard spawnRC == 0 else {
+            throw AutoUpdaterError.installLaunchFailed(
+                "posix_spawn(/bin/sh) failed: \(String(cString: strerror(spawnRC)))"
+            )
         }
     }
 }
@@ -1886,6 +2661,7 @@ private final class SchedulerResourceHandles: @unchecked Sendable {
 public final class AutoUpdater: ObservableObject {
     @Published public private(set) var state: UpdateState = .idle
     @Published public private(set) var lastCheckedAt: Date?
+    @Published public private(set) var nextBackgroundRetryAt: Date?
     @Published public private(set) var dismissedForSessionVersion: SemVer?
     @Published public private(set) var skippedVersion: SemVer?
     @Published private var isFailureDismissed: Bool = false
@@ -1903,6 +2679,7 @@ public final class AutoUpdater: ObservableObject {
     private let onTerminate: @MainActor () -> Void
     private let openURLHandler: @MainActor (URL) -> Void
 
+    private var consecutiveBackgroundFailures: Int = 0
     private let schedulerHandles = SchedulerResourceHandles()
 
     public init(
@@ -1934,6 +2711,11 @@ public final class AutoUpdater: ObservableObject {
            storedTimestamp > 0
         {
             self.lastCheckedAt = Date(timeIntervalSince1970: storedTimestamp)
+        }
+        if let storedRetryAt = userDefaults.object(forKey: AutoUpdaterDefaults.nextBackgroundRetryAtKey) as? Double,
+           storedRetryAt > 0
+        {
+            self.nextBackgroundRetryAt = Date(timeIntervalSince1970: storedRetryAt)
         }
         if let storedSkipped = userDefaults.string(forKey: AutoUpdaterDefaults.skippedVersionKey) {
             self.skippedVersion = SemVer(parsing: storedSkipped)
@@ -1996,9 +2778,9 @@ public final class AutoUpdater: ObservableObject {
     }
 
     /// True if automatic once-a-day update checks are active for this build.
-    /// Untagged/dev (`0.0.0`) and unparseable version builds do not auto-nag.
+    /// Non-release channel builds, untagged/dev (`0.0.0`), and unparseable version builds do not auto-nag.
     public var isAutomaticCheckEnabled: Bool {
-        guard let currentVersion else { return false }
+        guard isReleaseChannel, let currentVersion else { return false }
         return currentVersion != SemVer(0, 0, 0)
     }
 
@@ -2036,15 +2818,21 @@ public final class AutoUpdater: ObservableObject {
         schedulerHandles.tearDown()
     }
 
-    /// Performs an automatic check at most once every 24 hours (`86_400` seconds).
-    /// Skips automatic checks on untagged/dev (`0.0.0`) or invalid version builds.
-    /// Never interrupts an active `.checking`/`.downloading`/`.verifying`/`.installing` operation.
+    /// Performs an automatic check at most once every 24 hours (`86_400` seconds), honoring any
+    /// failure/rate-limit backoff window. Skips automatic checks on non-release, untagged/dev
+    /// (`0.0.0`), or invalid version builds. Never interrupts an active operation.
     @discardableResult
     public func checkIfDue() -> Task<Void, Never>? {
         guard !isBusy else { return nil }
         guard isAutomaticCheckEnabled else { return nil }
 
         let now = nowProvider()
+        if let retryAt = nextBackgroundRetryAt {
+            let remaining = retryAt.timeIntervalSince(now)
+            if remaining > 0 && remaining <= AutoUpdaterDefaults.maxBackoffSeconds {
+                return nil
+            }
+        }
         if let lastCheckedAt {
             let elapsed = now.timeIntervalSince(lastCheckedAt)
             if elapsed >= 0 && elapsed < AutoUpdaterDefaults.checkIntervalSeconds {
@@ -2055,7 +2843,7 @@ public final class AutoUpdater: ObservableObject {
         return checkNow(userInitiated: false)
     }
 
-    /// Checks GitHub for the latest release immediately, bypassing the 24-hour throttle.
+    /// Checks GitHub for the latest release immediately, bypassing the 24-hour throttle and backoff.
     /// Never interrupts an active `.checking`/`.downloading`/`.verifying`/`.installing` operation.
     @discardableResult
     public func checkNow(userInitiated: Bool = true) -> Task<Void, Never>? {
@@ -2070,13 +2858,14 @@ public final class AutoUpdater: ObservableObject {
 
         let userAgentVersion = currentVersion?.displayString ?? currentVersionDisplay
         let transport = self.transport
+        let schedulerHandles = self.schedulerHandles
 
         let task = Task { [weak self] in
-            guard let self else { return }
-            defer { self.schedulerHandles.setActiveTask(nil) }
+            defer { schedulerHandles.setActiveTask(nil) }
 
             do {
                 let latest = try await transport.fetchLatestRelease(userAgentVersion: userAgentVersion)
+                guard let self else { return }
                 if Task.isCancelled {
                     self.state = previousState
                     return
@@ -2084,6 +2873,7 @@ public final class AutoUpdater: ObservableObject {
 
                 let checkedAt = self.nowProvider()
                 self.recordLastCheckedAt(checkedAt)
+                self.clearBackgroundBackoff()
 
                 guard let release = latest else {
                     self.state = .upToDate(checkedAt: checkedAt, latestVersion: nil)
@@ -2108,14 +2898,21 @@ public final class AutoUpdater: ObservableObject {
                     self.state = .upToDate(checkedAt: checkedAt, latestVersion: release.version)
                 }
             } catch is CancellationError {
-                self.state = previousState
+                self?.state = previousState
             } catch {
+                guard let self else { return }
+                if case .rateLimited(_, let retryAfter, _) = error as? AutoUpdaterError {
+                    self.recordBackgroundBackoff(explicitRetryAfter: retryAfter, isRateLimited: true)
+                } else if !userInitiated {
+                    self.recordBackgroundBackoff(explicitRetryAfter: nil, isRateLimited: false)
+                }
+
                 if userInitiated {
                     self.isFailureDismissed = false
                     self.state = .failed(message: error.localizedDescription, release: nil)
                 } else {
                     // Background check errors (e.g., offline right after wake) should not spam
-                    // the user or consume the 24h window.
+                    // the user or consume the 24h window, while backoff prevents tight retry loops.
                     self.state = previousState
                 }
             }
@@ -2132,6 +2929,9 @@ public final class AutoUpdater: ObservableObject {
         guard let release = availableRelease else { return nil }
 
         isFailureDismissed = false
+        if dismissedForSessionVersion == release.version {
+            dismissedForSessionVersion = nil
+        }
 
         // Pre-flight installability check before spending bandwidth downloading the archive.
         if case .failure(let preflightError) = installer.canInstallInPlace(targetBundleURL: bundleURL) {
@@ -2147,10 +2947,10 @@ public final class AutoUpdater: ObservableObject {
         let installer = self.installer
         let bundleURL = self.bundleURL
         let currentPID = ProcessInfo.processInfo.processIdentifier
+        let schedulerHandles = self.schedulerHandles
 
         let task = Task { [weak self] in
-            guard let self else { return }
-            defer { self.schedulerHandles.setActiveTask(nil) }
+            defer { schedulerHandles.setActiveTask(nil) }
 
             var downloadDir: URL?
             var verifiedStagingRoot: URL?
@@ -2169,7 +2969,8 @@ public final class AutoUpdater: ObservableObject {
                 )
 
                 try Task.checkCancellation()
-                self.state = .verifying(release)
+                guard self != nil else { throw CancellationError() }
+                self?.state = .verifying(release)
 
                 let verified = try await verifier.verify(
                     zipURL: zipURL,
@@ -2183,7 +2984,8 @@ public final class AutoUpdater: ObservableObject {
                 downloadDir = nil
 
                 try Task.checkCancellation()
-                self.state = .installing(release)
+                guard self != nil else { throw CancellationError() }
+                self?.state = .installing(release)
 
                 try installer.launchInstallAndRelaunch(
                     verifiedUpdate: verified,
@@ -2193,7 +2995,7 @@ public final class AutoUpdater: ObservableObject {
                 // Ownership of stagingRoot now belongs to the detached install helper.
                 verifiedStagingRoot = nil
 
-                self.onTerminate()
+                self?.onTerminate()
             } catch is CancellationError {
                 if let downloadDir {
                     try? FileManager.default.removeItem(at: downloadDir)
@@ -2201,7 +3003,7 @@ public final class AutoUpdater: ObservableObject {
                 if let verifiedStagingRoot {
                     try? FileManager.default.removeItem(at: verifiedStagingRoot)
                 }
-                self.state = .available(release)
+                self?.state = .available(release)
             } catch {
                 if let downloadDir {
                     try? FileManager.default.removeItem(at: downloadDir)
@@ -2209,7 +3011,11 @@ public final class AutoUpdater: ObservableObject {
                 if let verifiedStagingRoot {
                     try? FileManager.default.removeItem(at: verifiedStagingRoot)
                 }
+                guard let self else { return }
                 self.isFailureDismissed = false
+                if self.dismissedForSessionVersion == release.version {
+                    self.dismissedForSessionVersion = nil
+                }
                 self.state = .failed(message: error.localizedDescription, release: release)
             }
         }
@@ -2256,6 +3062,31 @@ public final class AutoUpdater: ObservableObject {
     private func recordLastCheckedAt(_ date: Date) {
         lastCheckedAt = date
         userDefaults.set(date.timeIntervalSince1970, forKey: AutoUpdaterDefaults.lastUpdateCheckAtKey)
+    }
+
+    private func recordBackgroundBackoff(explicitRetryAfter: TimeInterval?, isRateLimited: Bool) {
+        consecutiveBackgroundFailures = min(consecutiveBackgroundFailures + 1, 10)
+        let delay: TimeInterval
+        if let explicitRetryAfter, explicitRetryAfter.isFinite, explicitRetryAfter > 0 {
+            delay = min(max(explicitRetryAfter, 1), AutoUpdaterDefaults.maxBackoffSeconds)
+        } else if isRateLimited {
+            delay = AutoUpdaterDefaults.defaultRateLimitBackoffSeconds
+        } else {
+            let multiplier = pow(2.0, Double(max(0, consecutiveBackgroundFailures - 1)))
+            delay = min(
+                AutoUpdaterDefaults.defaultBackgroundErrorBackoffSeconds * multiplier,
+                AutoUpdaterDefaults.maxBackoffSeconds
+            )
+        }
+        let retryAt = nowProvider().addingTimeInterval(delay)
+        nextBackgroundRetryAt = retryAt
+        userDefaults.set(retryAt.timeIntervalSince1970, forKey: AutoUpdaterDefaults.nextBackgroundRetryAtKey)
+    }
+
+    private func clearBackgroundBackoff() {
+        consecutiveBackgroundFailures = 0
+        nextBackgroundRetryAt = nil
+        userDefaults.removeObject(forKey: AutoUpdaterDefaults.nextBackgroundRetryAtKey)
     }
 
     private func clearSkippedVersion() {

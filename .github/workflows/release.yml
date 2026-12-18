@@ -92,13 +92,8 @@ jobs:
             cat /tmp/openssl-probe.log
             OSSL="openssl -legacy"
           fi
-          $OSSL pkcs12 -in "$CERT_P12" -passin fd:3 -passout fd:4 \
-            -out "$RUNNER_TEMP/combined.pem" 2>/tmp/openssl.log \
-            3< <(printf '%s' "$P12_PASSWORD") \
-            4< <(printf '%s' "$KEYCHAIN_PASSWORD") \
-            || { echo "::error::openssl pkcs12 extraction failed:"; cat /tmp/openssl.log; exit 1; }
           $OSSL pkcs12 -in "$CERT_P12" -passin fd:3 \
-            -nokeys -out "$RUNNER_TEMP/cert.pem" 2>>/tmp/openssl.log \
+            -nokeys -out "$RUNNER_TEMP/cert.pem" 2>/tmp/openssl.log \
             3< <(printf '%s' "$P12_PASSWORD") \
             || { echo "::error::openssl cert extraction failed:"; cat /tmp/openssl.log; exit 1; }
           # Key alone: -nocerts avoids the duplicate-cert collision entirely.
@@ -108,15 +103,11 @@ jobs:
             4< <(printf '%s' "$KEYCHAIN_PASSWORD") \
             || { echo "::error::openssl key extraction failed:"; cat /tmp/openssl.log; exit 1; }
           ls -la "$RUNNER_TEMP"/*.pem
-          # Import certificates first, then the key from the combined PEM.
-          # The combined PEM re-contains the certs, so 'already exists' is
-          # EXPECTED — tolerate it (the private key still imports) and let
-          # the find-identity gate below prove the identity is complete.
+          # Import certificates first, then the private key separately (no duplicate cert collision).
           security import "$RUNNER_TEMP/cert.pem" -k "$KEYCHAIN_PATH" -T /usr/bin/codesign
-          # Key separately (no certs inside → no duplicate collision).
           security import "$RUNNER_TEMP/key.pem" -k "$KEYCHAIN_PATH" \
             -P "$KEYCHAIN_PASSWORD" -T /usr/bin/codesign
-          rm -f "$RUNNER_TEMP/combined.pem" "$RUNNER_TEMP/cert.pem" "$RUNNER_TEMP/key.pem"
+          rm -f "$RUNNER_TEMP/cert.pem" "$RUNNER_TEMP/key.pem"
           # Partition list MUST come after import and must use the keychain
           # password; run with the keychain as the final arg (partition-list
           # can block on UI if the keychain is not yet in the search list).
@@ -143,6 +134,7 @@ jobs:
       - name: Build with hardened runtime + Developer ID signature
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          HERMES_USAGE_EXPECTED_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           HERMES_USAGE_BUILD_DIR: ${{ runner.temp }}/pkg
           HERMES_USAGE_INSTALL_DIR: ${{ runner.temp }}/apps
           # Env, not inline interpolation: keeps the dispatch input out of the
@@ -169,8 +161,9 @@ jobs:
           APP="$RUNNER_TEMP/pkg/HermesUsage.app"
           test -f "$APP/Contents/Resources/LICENSE" \
             || { echo "::error::LICENSE missing from built app bundle"; exit 1; }
+          plutil -lint HermesUsage.entitlements
           codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" \
-            --options runtime --timestamp "$APP"
+            --options runtime --entitlements HermesUsage.entitlements --timestamp "$APP"
 
       # ---- Constraint 3: notarization is a REAL step ---------------------
       # Two explicitly separate paths:
@@ -273,9 +266,16 @@ jobs:
           codesign -dvv "$APP" 2>&1 | tee /tmp/codesign-dvv.txt
           grep -qxF "TeamIdentifier=$APPLE_TEAM_ID" /tmp/codesign-dvv.txt \
             || { echo "::error::TeamIdentifier mismatch (expected exact line 'TeamIdentifier=$APPLE_TEAM_ID')"; exit 1; }
+          STAMPED_TEAM_ID="$(plutil -extract HermesUsageExpectedTeamID raw "$APP/Contents/Info.plist" 2>/dev/null || true)"
+          if [ "$STAMPED_TEAM_ID" != "$APPLE_TEAM_ID" ]; then
+            echo "::error::Info.plist HermesUsageExpectedTeamID mismatch (expected '$APPLE_TEAM_ID', got '$STAMPED_TEAM_ID')"
+            exit 1
+          fi
 
           echo "== authority chain =="
-          codesign -d --extract-certificates "$APP" 2>/dev/null || true
+          CERT_EXTRACT_DIR="$RUNNER_TEMP/extracted-certs"
+          mkdir -p "$CERT_EXTRACT_DIR"
+          (cd "$CERT_EXTRACT_DIR" && codesign -d --extract-certificates "$APP" 2>/dev/null) || true
           security find-certificate -a -p "$RUNNER_TEMP/build.keychain" > /tmp/keychain-certs.pem || true
           # Print the chain from the detached requirements for the record.
           codesign -d --verbose=4 "$APP" 2>&1 | grep -E "Authority|TeamIdentifier|Identifier=" | tee /tmp/chain.txt
@@ -283,6 +283,10 @@ jobs:
             || { echo "::error::authority chain missing Developer ID Application"; exit 1; }
           grep -q "Developer ID Certification Authority" /tmp/chain.txt \
             || { echo "::error::authority chain missing Developer ID CA"; exit 1; }
+
+          echo "== entitlements check =="
+          codesign -d --entitlements :- "$APP" 2>/dev/null | grep -q "com.apple.security.automation.apple-events" \
+            || { echo "::error::apple-events entitlement missing from signed bundle"; exit 1; }
 
           echo "== hardening check (runtime flag in code directory) =="
           codesign -d --verbose=4 "$APP" 2>&1 | grep -q "runtime" \
@@ -421,8 +425,12 @@ jobs:
           Limits (by design): usage numbers are device-wide across profiles, daily attribution is estimated, accessibility is AX-verified only."
           gh release view "$TAG" --json assets,isDraft --jq '{assets: [.assets[].name], isDraft}'
 
-      - name: Cleanup keychain
+      - name: Cleanup keychain and signing materials
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/build.keychain" || true
-          rm -f "$RUNNER_TEMP/build_certificate.p12"
+          rm -f "$RUNNER_TEMP/build_certificate.p12" \
+                "$RUNNER_TEMP"/*.pem \
+                "$RUNNER_TEMP"/AuthKey_*.p8 \
+                /tmp/keychain-certs.pem
+          rm -rf "$RUNNER_TEMP/extracted-certs"

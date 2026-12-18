@@ -134,10 +134,11 @@ PYTHON_BIN="${PYTHON:-python3}"
 APP="$BUILD_DIR_OUT/HermesUsage.app"
 INSTALL_APP="$INSTALL_DIR/HermesUsage.app"
 
-# ---- Version & release-channel stamping ---------------------------------
+# ---- Version, release-channel, & Team ID stamping -----------------------
 BUNDLE_SHORT_VERSION="${1:-${HERMES_USAGE_SHORT_VERSION:-}}"
 BUNDLE_BUILD_VERSION="${2:-${HERMES_USAGE_BUILD_VERSION:-}}"
 RELEASE_CHANNEL="${HERMES_USAGE_RELEASE_CHANNEL:-}"
+EXPECTED_TEAM_ID="${HERMES_USAGE_EXPECTED_TEAM_ID:-}"
 
 if [ -z "$BUNDLE_SHORT_VERSION" ]; then
   BUNDLE_SHORT_VERSION="0.0.0"
@@ -155,9 +156,10 @@ if [ -z "$BUNDLE_BUILD_VERSION" ]; then
   fi
 fi
 
-# Validate version & channel BEFORE any output or directory is touched.
-[[ "$BUNDLE_SHORT_VERSION" =~ ^[0-9]+(\.[0-9]+){2}$ ]] \
-  || fail "invalid CFBundleShortVersionString '$BUNDLE_SHORT_VERSION' — required format is three period-separated integers (digits and periods only)"
+# Validate version, channel, and Team ID BEFORE any output or directory is touched.
+SEMVER_COMPONENT='(0|[1-9][0-9]*)'
+[[ "$BUNDLE_SHORT_VERSION" =~ ^${SEMVER_COMPONENT}\.${SEMVER_COMPONENT}\.${SEMVER_COMPONENT}$ ]] \
+  || fail "invalid CFBundleShortVersionString '$BUNDLE_SHORT_VERSION' — required format is three period-separated non-negative integers without leading zeros (e.g. 1.2.3)"
 [[ "$BUNDLE_BUILD_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] \
   || fail "invalid CFBundleVersion '$BUNDLE_BUILD_VERSION' — required format is one to three period-separated integers (digits and periods only)"
 if [ -n "$RELEASE_CHANNEL" ]; then
@@ -165,6 +167,10 @@ if [ -n "$RELEASE_CHANNEL" ]; then
     || fail "invalid HERMES_USAGE_RELEASE_CHANNEL '$RELEASE_CHANNEL' — only 'release' or empty is supported"
   [ "$BUNDLE_SHORT_VERSION" != "0.0.0" ] \
     || fail "invalid HERMES_USAGE_RELEASE_CHANNEL 'release' with untagged version 0.0.0"
+fi
+if [ -n "$EXPECTED_TEAM_ID" ]; then
+  [[ "$EXPECTED_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] \
+    || fail "invalid HERMES_USAGE_EXPECTED_TEAM_ID '$EXPECTED_TEAM_ID' — expected a 10-character uppercase alphanumeric Apple Team ID"
 fi
 
 # ---- Destination safety guards (filesystem identity + APFS case-aware) ---
@@ -181,14 +187,18 @@ if [ -L "$INSTALL_APP" ]; then
 fi
 
 # Never overwrite the live ~/Applications/HermesUsage.app from a non-canonical
-# checkout — covers install AND build destinations, trailing slashes, symlink
-# aliases, AND case-insensitive APFS spellings (R1 #40, R2 #1).
-if ! path_helper same "$SCRIPT_DIR" "$CANONICAL_PATH"; then
-  if path_helper overlap "$INSTALL_APP" "$LIVE_APP_PATH"; then
-    fail "refusing to install to live app destination $INSTALL_APP from non-canonical checkout $SCRIPT_DIR — set HERMES_USAGE_INSTALL_DIR"
-  fi
-  if path_helper overlap "$APP" "$LIVE_APP_PATH"; then
-    fail "refusing to build into live app destination $APP from non-canonical checkout $SCRIPT_DIR — set HERMES_USAGE_BUILD_DIR"
+# checkout (checking BOTH $SCRIPT_DIR and $SRC) unless explicitly allowed via
+# HERMES_USAGE_ALLOW_LIVE_INSTALL=1 — covers install AND build destinations,
+# trailing slashes, symlink aliases, AND case-insensitive APFS spellings (R1 #40, R2 #1).
+if [ "${HERMES_USAGE_ALLOW_LIVE_INSTALL:-0}" != "1" ]; then
+  if ! path_helper same "$SCRIPT_DIR" "$CANONICAL_PATH" \
+     || ! path_helper same "$SRC" "$CANONICAL_PATH"; then
+    if path_helper overlap "$INSTALL_APP" "$LIVE_APP_PATH"; then
+      fail "refusing to install to live app destination $INSTALL_APP from non-canonical checkout (script=$SCRIPT_DIR, src=$SRC) — set HERMES_USAGE_INSTALL_DIR or HERMES_USAGE_ALLOW_LIVE_INSTALL=1"
+    fi
+    if path_helper overlap "$APP" "$LIVE_APP_PATH"; then
+      fail "refusing to build into live app destination $APP from non-canonical checkout (script=$SCRIPT_DIR, src=$SRC) — set HERMES_USAGE_BUILD_DIR or HERMES_USAGE_ALLOW_LIVE_INSTALL=1"
+    fi
   fi
 fi
 
@@ -219,7 +229,18 @@ command -v "$PYTHON_BIN" >/dev/null 2>&1 || fail "Python interpreter '$PYTHON_BI
 
 # ---- Build and verify inside a private staging directory -----------------
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hermes-usage-build.XXXXXX")"
-trap 'rm -rf "$STAGE_DIR"' EXIT
+ACTIVE_TMP_PARENT=""
+cleanup_temps() {
+  if [ -n "${ACTIVE_TMP_PARENT:-}" ] && [ -d "$ACTIVE_TMP_PARENT" ]; then
+    rm -rf "$ACTIVE_TMP_PARENT" || echo "build.sh: warning: failed to remove sibling staging dir $ACTIVE_TMP_PARENT" >&2
+  fi
+  if [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ]; then
+    rm -rf "$STAGE_DIR" || echo "build.sh: warning: failed to remove staging dir $STAGE_DIR" >&2
+  fi
+}
+trap cleanup_temps EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 STAGE_APP="$STAGE_DIR/HermesUsage.app"
 STAGE_CONTENTS="$STAGE_APP/Contents"
@@ -238,9 +259,12 @@ cp "$COLLECTOR_SRC/collector/hermes-usage.py" "$STAGE_RES/collector/hermes-usage
 cp "$COLLECTOR_SRC/hermes-usage-export/quota_io.py" "$STAGE_RES/hermes-usage-export/quota_io.py"
 cp "$SRC/LICENSE" "$STAGE_RES/LICENSE"
 
-RELEASE_CHANNEL_XML=""
+EXTRA_PLIST_XML=""
 if [ "$RELEASE_CHANNEL" = "release" ]; then
-  RELEASE_CHANNEL_XML="    <key>HermesUsageReleaseChannel</key><string>release</string>"
+  EXTRA_PLIST_XML="${EXTRA_PLIST_XML}    <key>HermesUsageReleaseChannel</key><string>release</string>"$'\n'
+fi
+if [ -n "$EXPECTED_TEAM_ID" ]; then
+  EXTRA_PLIST_XML="${EXTRA_PLIST_XML}    <key>HermesUsageExpectedTeamID</key><string>${EXPECTED_TEAM_ID}</string>"$'\n'
 fi
 
 echo "==> Writing Info.plist (version ${BUNDLE_SHORT_VERSION}, build ${BUNDLE_BUILD_VERSION})..."
@@ -261,8 +285,8 @@ cat > "$STAGE_CONTENTS/Info.plist" <<PLIST
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string>MIT — port of r0b0tlab/omarchy-hermes-usage</string>
-${RELEASE_CHANNEL_XML}
-</dict>
+    <key>NSAppleEventsUsageDescription</key><string>Hermes Usage uses Finder only as a fallback to complete in-place app updates when direct replacement is blocked by macOS permissions.</string>
+${EXTRA_PLIST_XML}</dict>
 </plist>
 PLIST
 
@@ -316,15 +340,18 @@ publish_bundle() {
 
   local tmp_parent tmp_app
   tmp_parent="$(mktemp -d "$dst_dir/.HermesUsage.new.XXXXXX")" || fail "cannot create sibling staging dir in $dst_dir"
+  ACTIVE_TMP_PARENT="$tmp_parent"
   tmp_app="$tmp_parent/HermesUsage.app"
 
-  if ! cp -R "$src_app" "$tmp_app"; then
-    rm -rf "$tmp_parent"
+  if ! /usr/bin/ditto -- "$src_app" "$tmp_app"; then
+    rm -rf "$tmp_parent" || echo "build.sh: warning: failed to remove $tmp_parent" >&2
+    ACTIVE_TMP_PARENT=""
     fail "failed to copy bundle into sibling staging dir under $dst_dir (previous bundle preserved)"
   fi
   if ! plutil -lint "$tmp_app/Contents/Info.plist" >/dev/null 2>&1 \
      || ! codesign --verify --deep --strict "$tmp_app" >/dev/null 2>&1; then
-    rm -rf "$tmp_parent"
+    rm -rf "$tmp_parent" || echo "build.sh: warning: failed to remove $tmp_parent" >&2
+    ACTIVE_TMP_PARENT=""
     fail "copied sibling bundle failed verification under $dst_dir (previous bundle preserved)"
   fi
 
@@ -346,6 +373,16 @@ def inode_of(path):
     except OSError:
         return None
 
+def safe_rmtree(path, label):
+    if not os.path.exists(path) and not os.path.islink(path):
+        return
+    errors = []
+    def onerror(func, p, exc_info):
+        errors.append(f"{p}: {exc_info[1]}")
+    shutil.rmtree(path, onerror=onerror)
+    if errors:
+        sys.stderr.write(f"build.sh: warning: failed to clean up {label} ({path}): {'; '.join(errors[:3])}\n")
+
 def fail_msg(msg):
     sys.stderr.write(f"build.sh: {msg}\n")
     sys.exit(1)
@@ -365,7 +402,7 @@ try:
         st_dst = None
 
     if st_dst is not None and stat.S_ISLNK(st_dst.st_mode):
-        shutil.rmtree(tmp_parent, ignore_errors=True)
+        safe_rmtree(tmp_parent, "sibling staging dir")
         fail_msg(f"refusing to publish over symlink bundle entry {dst_app}")
 
     if st_dst is None:
@@ -373,12 +410,12 @@ try:
         try:
             os.rename(tmp_app, dst_app)
         except OSError as exc:
-            shutil.rmtree(tmp_parent, ignore_errors=True)
+            safe_rmtree(tmp_parent, "sibling staging dir")
             fail_msg(f"failed to move new bundle into {dst_app}: {exc}")
         if inode_of(dst_app) != new_ino:
-            shutil.rmtree(tmp_parent, ignore_errors=True)
+            safe_rmtree(tmp_parent, "sibling staging dir")
             fail_msg(f"published bundle could not be confirmed at exact destination {dst_app}")
-        shutil.rmtree(tmp_parent, ignore_errors=True)
+        safe_rmtree(tmp_parent, "sibling staging dir")
         sys.exit(0)
 
     old_ino = (st_dst.st_dev, st_dst.st_ino)
@@ -391,12 +428,12 @@ try:
     if rc == 0:
         if inode_of(dst_app) != new_ino:
             fail_msg(f"atomic swap succeeded but new bundle not confirmed at {dst_app}; old copy kept in {tmp_parent}")
-        shutil.rmtree(tmp_parent, ignore_errors=True)
+        safe_rmtree(tmp_parent, "swapped old bundle")
         sys.exit(0)
 
     err = ctypes.get_errno()
     if err not in (errno.ENOTSUP, errno.ENOSYS, errno.EINVAL):
-        shutil.rmtree(tmp_parent, ignore_errors=True)
+        safe_rmtree(tmp_parent, "sibling staging dir")
         fail_msg(f"failed to atomically swap new bundle into {dst_app} (errno {err}; previous bundle untouched)")
 
     # Exact-path two-step rename fallback when RENAME_SWAP is unsupported.
@@ -405,8 +442,8 @@ try:
     try:
         os.rename(dst_app, backup_app)
     except OSError as exc:
-        shutil.rmtree(tmp_parent, ignore_errors=True)
-        shutil.rmtree(backup_parent, ignore_errors=True)
+        safe_rmtree(tmp_parent, "sibling staging dir")
+        safe_rmtree(backup_parent, "backup dir")
         fail_msg(f"failed to move existing bundle aside at {dst_app}: {exc}")
 
     try:
@@ -419,26 +456,28 @@ try:
             restored = (inode_of(dst_app) == old_ino)
         except OSError:
             restored = False
-        shutil.rmtree(tmp_parent, ignore_errors=True)
+        safe_rmtree(tmp_parent, "sibling staging dir")
         if restored:
-            shutil.rmtree(backup_parent, ignore_errors=True)
+            safe_rmtree(backup_parent, "backup dir")
             fail_msg(f"failed to replace {dst_app} ({exc}); previous bundle restored")
         else:
             fail_msg(f"failed to replace {dst_app} ({exc}) AND restore could not be confirmed — previous bundle retained at {backup_app}")
 
     if inode_of(dst_app) != new_ino:
-        shutil.rmtree(tmp_parent, ignore_errors=True)
+        safe_rmtree(tmp_parent, "sibling staging dir")
         fail_msg(f"new bundle not confirmed at exact destination {dst_app} — previous bundle retained at {backup_app}")
 
-    shutil.rmtree(backup_parent, ignore_errors=True)
-    shutil.rmtree(tmp_parent, ignore_errors=True)
+    safe_rmtree(backup_parent, "backup dir")
+    safe_rmtree(tmp_parent, "sibling staging dir")
 finally:
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
     finally:
         os.close(lock_fd)
 PY
-  if [ "$pub_rc" -ne 0 ]; then
+  if [ "$pub_rc" -eq 0 ]; then
+    ACTIVE_TMP_PARENT=""
+  else
     exit "$pub_rc"
   fi
 }

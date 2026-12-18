@@ -73,6 +73,97 @@ private func makeEphemeralUserDefaults() -> (UserDefaults, String) {
     return (defaults, suite)
 }
 
+/// Deterministic async gate to eliminate fixed sleep() calls in concurrency tests.
+private final class AsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { cont in
+            lock.lock()
+            if opened {
+                lock.unlock()
+                cont.resume()
+            } else {
+                waiters.append(cont)
+                lock.unlock()
+            }
+        }
+    }
+
+    func open() {
+        lock.lock()
+        opened = true
+        let pending = waiters
+        waiters.removeAll()
+        lock.unlock()
+        for cont in pending {
+            cont.resume()
+        }
+    }
+}
+
+/// Deterministic condition poller with a generous ceiling so tests finish in milliseconds
+/// without fixed sleeps or Swift-6-incompatible `RunLoop.run` calls inside async contexts.
+@MainActor
+private func waitUntil(timeout: TimeInterval = 2.0, _ predicate: @escaping @MainActor () -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !predicate() {
+        if Date() >= deadline { return false }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    return true
+}
+
+private final class MockURLProtocolStore: @unchecked Sendable {
+    static let shared = MockURLProtocolStore()
+    private let lock = NSLock()
+    private var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    func set(_ block: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?) {
+        lock.lock()
+        handler = block
+        lock.unlock()
+    }
+
+    func current() -> (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))? {
+        lock.lock()
+        let h = handler
+        lock.unlock()
+        return h
+    }
+}
+
+/// Mock URLProtocol for testing URLSessionUpdateTransport HTTP status, headers, redirects, and streaming.
+private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+    static func setHandler(_ block: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?) {
+        MockURLProtocolStore.shared.set(block)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let currentHandler = MockURLProtocolStore.shared.current() else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try currentHandler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !data.isEmpty {
+                client?.urlProtocol(self, didLoad: data)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
 // MARK: - Mocks
 
 private final class MockTransport: UpdateTransport, @unchecked Sendable {
@@ -722,9 +813,33 @@ private func testDailyThrottleAndScheduling() async {
     expect(devUpdater.state == .available(release14), "0.0.0 manual checkNow() offers latest release")
     expect(devUpdater.isUpdateBannerVisible, "0.0.0 manual checkNow() makes update banner visible")
 
-    // Busy guard: active check is never interrupted by concurrent checkIfDue / checkNow
+    // Versioned non-release build (isReleaseChannel == false) skips checkIfDue(), works on manual checkNow()
+    let (nonRelDefaults, nonRelSuite) = makeEphemeralUserDefaults()
+    defer { nonRelDefaults.removePersistentDomain(forName: nonRelSuite) }
+    let nonRelTransport = MockTransport(fetchHandler: { _ in release14 })
+    let nonRelUpdater = AutoUpdater(
+        currentVersionString: "1.3.1",
+        isReleaseChannel: false,
+        userDefaults: nonRelDefaults,
+        nowProvider: { now },
+        transport: nonRelTransport,
+        verifier: MockVerifier(),
+        installer: MockInstaller(),
+        onTerminate: {}
+    )
+    expect(!nonRelUpdater.isAutomaticCheckEnabled, "versioned non-release build disables automatic daily checks")
+    expect(nonRelUpdater.checkIfDue() == nil, "versioned non-release checkIfDue() does not run")
+    expect(nonRelTransport.fetchCount == 0, "versioned non-release checkIfDue() makes 0 network calls")
+    await nonRelUpdater.checkNow(userInitiated: true)?.value
+    expect(nonRelTransport.fetchCount == 1 && nonRelUpdater.state == .available(release14),
+           "versioned non-release manual checkNow() still fetches and surfaces release")
+
+    // Busy guard (deterministic gate): active check is never interrupted by concurrent checkIfDue / checkNow
+    let fetchStarted = AsyncGate()
+    let releaseFetch = AsyncGate()
     let slowTransport = MockTransport(fetchHandler: { _ in
-        try await Task.sleep(nanoseconds: 100_000_000)
+        fetchStarted.open()
+        await releaseFetch.wait()
         return release14
     })
     let (busyDefaults, busySuite) = makeEphemeralUserDefaults()
@@ -740,15 +855,18 @@ private func testDailyThrottleAndScheduling() async {
         onTerminate: {}
     )
     let inFlight = busyUpdater.checkNow(userInitiated: true)
+    await fetchStarted.wait()
     expect(busyUpdater.state == .checking, "state immediately transitions to .checking")
     expect(busyUpdater.checkIfDue() == nil, "checkIfDue() does not interrupt active check")
     expect(busyUpdater.checkNow(userInitiated: true) == nil, "checkNow() does not interrupt active check")
+    releaseFetch.open()
     await inFlight?.value
     expect(slowTransport.fetchCount == 1, "only one fetch ran while busy")
 
-    // Background error stays quiet and doesn't consume 24h window; manual error shows .failed
+    // Background error stays quiet, doesn't consume 24h window, AND backs off to avoid hammering
     let (errDefaults, errSuite) = makeEphemeralUserDefaults()
     defer { errDefaults.removePersistentDomain(forName: errSuite) }
+    var errNow = Date(timeIntervalSince1970: 1_761_000_000)
     let failingTransport = MockTransport(fetchHandler: { _ in
         throw AutoUpdaterError.httpError(statusCode: 503, message: "Service Unavailable")
     })
@@ -756,7 +874,7 @@ private func testDailyThrottleAndScheduling() async {
         currentVersionString: "1.3.1",
         isReleaseChannel: true,
         userDefaults: errDefaults,
-        nowProvider: { now },
+        nowProvider: { errNow },
         transport: failingTransport,
         verifier: MockVerifier(),
         installer: MockInstaller(),
@@ -765,7 +883,19 @@ private func testDailyThrottleAndScheduling() async {
     await errUpdater.checkIfDue()?.value
     expect(errUpdater.state == .idle, "background check error does not pop .failed banner")
     expect(errUpdater.lastCheckedAt == nil, "background check error does not consume 24h throttle")
+    expect(errUpdater.nextBackgroundRetryAt == errNow.addingTimeInterval(AutoUpdaterDefaults.defaultBackgroundErrorBackoffSeconds),
+           "background check error records initial 15-minute backoff")
+    expect(errUpdater.checkIfDue() == nil, "checkIfDue() respects background failure backoff")
+    expect(failingTransport.fetchCount == 1, "backed-off checkIfDue() makes 0 extra network calls")
 
+    // Advancing past 15-minute backoff allows retry; second failure doubles backoff to 30 minutes
+    errNow = errNow.addingTimeInterval(AutoUpdaterDefaults.defaultBackgroundErrorBackoffSeconds + 1)
+    await errUpdater.checkIfDue()?.value
+    expect(failingTransport.fetchCount == 2, "checkIfDue() retries once backoff elapses")
+    expect(errUpdater.nextBackgroundRetryAt == errNow.addingTimeInterval(AutoUpdaterDefaults.defaultBackgroundErrorBackoffSeconds * 2),
+           "consecutive background error doubles backoff to 30 minutes")
+
+    // Manual checkNow bypasses backoff and surfaces .failed
     await errUpdater.checkNow(userInitiated: true)?.value
     if case .failed(let msg, let rel) = errUpdater.state {
         expect(msg.contains("503") && rel == nil, "manual check error transitions to .failed")
@@ -774,7 +904,52 @@ private func testDailyThrottleAndScheduling() async {
     }
     expect(errUpdater.isUpdateBannerVisible, "manual check failure makes banner visible")
 
-    // start() / stop() idempotency and wake notification scheduling
+    // Rate-limited error honors explicit Retry-After / X-RateLimit-Reset backoff
+    failingTransport.fetchHandler = { _ in
+        throw AutoUpdaterError.rateLimited(statusCode: 403, retryAfter: 300, message: "GitHub API rate limit exceeded")
+    }
+    errNow = errNow.addingTimeInterval(10_000)
+    await errUpdater.checkIfDue()?.value
+    expect(errUpdater.nextBackgroundRetryAt == errNow.addingTimeInterval(300),
+           "rateLimited error honors explicit 300s Retry-After backoff")
+    errNow = errNow.addingTimeInterval(299)
+    expect(errUpdater.checkIfDue() == nil, "checkIfDue() still throttled at 299s of 300s rate-limit backoff")
+    errNow = errNow.addingTimeInterval(2)
+    failingTransport.fetchHandler = { _ in release14 }
+    await errUpdater.checkIfDue()?.value
+    expect(errUpdater.nextBackgroundRetryAt == nil, "successful check clears background backoff")
+    expect(errUpdater.state == .available(release14), "successful check after backoff surfaces available release")
+
+    // Weak self across await: deinit is not blocked while checkNow is suspended
+    do {
+        let deinitFetchStarted = AsyncGate()
+        let deinitReleaseFetch = AsyncGate()
+        let deinitTransport = MockTransport(fetchHandler: { _ in
+            deinitFetchStarted.open()
+            await deinitReleaseFetch.wait()
+            return release14
+        })
+        let (dDefaults, dSuite) = makeEphemeralUserDefaults()
+        defer { dDefaults.removePersistentDomain(forName: dSuite) }
+        weak var weakUpdater: AutoUpdater?
+        var strongUpdater: AutoUpdater? = AutoUpdater(
+            currentVersionString: "1.3.1",
+            isReleaseChannel: true,
+            userDefaults: dDefaults,
+            transport: deinitTransport,
+            verifier: MockVerifier(),
+            installer: MockInstaller(),
+            onTerminate: {}
+        )
+        weakUpdater = strongUpdater
+        _ = strongUpdater?.checkNow(userInitiated: true)
+        await deinitFetchStarted.wait()
+        strongUpdater = nil
+        expect(weakUpdater == nil, "AutoUpdater deinitializes cleanly while checkNow is suspended at await")
+        deinitReleaseFetch.open()
+    }
+
+    // start() / stop() idempotency and wake notification scheduling (deterministic wait, no fixed sleep)
     let (schedDefaults, schedSuite) = makeEphemeralUserDefaults()
     defer { schedDefaults.removePersistentDomain(forName: schedSuite) }
     var schedNow = Date(timeIntervalSince1970: 1_765_000_000)
@@ -791,20 +966,22 @@ private func testDailyThrottleAndScheduling() async {
     )
     schedUpdater.start()
     schedUpdater.start() // idempotent
-    try? await Task.sleep(nanoseconds: 50_000_000)
-    expect(schedTransport.fetchCount == 1, "start() triggers initial due check once (idempotent)")
+    let firstFired = await waitUntil { schedTransport.fetchCount == 1 && !schedUpdater.isBusy }
+    expect(firstFired && schedTransport.fetchCount == 1, "start() triggers initial due check once (idempotent)")
 
     // Advance past 24h and post wake notification -> triggers checkIfDue()
     schedNow = schedNow.addingTimeInterval(86_405)
     NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-    try? await Task.sleep(nanoseconds: 50_000_000)
-    expect(schedTransport.fetchCount == 2, "didWakeNotification triggers checkIfDue() after 24h")
+    let wakeFired = await waitUntil { schedTransport.fetchCount == 2 && !schedUpdater.isBusy }
+    expect(wakeFired && schedTransport.fetchCount == 2, "didWakeNotification triggers checkIfDue() after 24h")
 
     // After stop(), wake notification no longer triggers checks
     schedUpdater.stop()
     schedNow = schedNow.addingTimeInterval(86_405)
     NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-    try? await Task.sleep(nanoseconds: 50_000_000)
+    for _ in 0..<5 {
+        await Task.yield()
+    }
     expect(schedTransport.fetchCount == 2, "stop() detaches wake notification observer")
 }
 
@@ -1051,9 +1228,14 @@ private func testInstallPipelineAndCleanup(workspace: TempWorkspace) async {
             expect(!FileManager.default.fileExists(atPath: dlDir.path), "download temp dir cleaned up on verifier failure")
         }
 
-        // Dismissing failure banner hides it; retrying install succeeds
+        // Dismissing failure banner hides it; retrying install clears dismissedForSessionVersion so retry failures are visible!
         updater.dismissForSession()
         expect(!updater.isUpdateBannerVisible, "dismissForSession hides .failed banner")
+        expect(updater.dismissedForSessionVersion == release14.version, "dismissForSession records dismissedForSessionVersion")
+
+        await updater.installAvailableUpdate()?.value
+        expect(updater.dismissedForSessionVersion == nil, "retry installAvailableUpdate clears matching dismissedForSessionVersion")
+        expect(updater.isUpdateBannerVisible, "retry failure remains visible in popover after earlier dismissal")
     }
 
     // 5e. Installer launch failure cleans up BOTH download dir AND verified staging root
@@ -1180,16 +1362,18 @@ private func testInstallerPreflightAndHelperArgs(workspace: TempWorkspace) {
     expect(!script.contains("4242"), "static script never interpolates PID")
     expect(script.contains("PID=\"$1\"") && script.contains("TARGET=\"$2\"") && script.contains("STAGED=\"$3\"") && script.contains("STAGING_ROOT=\"$4\""),
            "script binds strictly from positional $1..$4")
-    expect(script.contains("/bin/mv -- \"$TARGET\" \"$BACKUP\"") && script.contains("/usr/bin/ditto \"$STAGED\" \"$TARGET\""),
-           "script performs atomic backup + ditto swap with -- terminator")
-    expect(script.contains("/bin/mv -- \"$BACKUP\" \"$TARGET\""), "script rolls back backup if ditto fails")
+    expect(script.contains("trap '' HUP INT TERM"), "script protects against HUP, INT, and TERM signals")
+    expect(script.contains("renamex_np") && script.contains("RENAME_SWAP") && script.contains("/usr/bin/mktemp -d"),
+           "script stages into unique sibling dir and swaps atomically via renamex_np(RENAME_SWAP)")
+    expect(script.contains("/bin/mv -- \"$BACKUP_APP\" \"$TARGET\""), "script restores backup on failure")
     expect(script.contains("/bin/rm -rf -- \"$STAGING_ROOT\"") && script.contains("/usr/bin/dirname -- \"$TARGET\"") && script.contains("/usr/bin/basename -- \"$TARGET\""),
            "script uses -- terminators for rm, dirname, and basename")
     expect(script.contains("on run argv") && script.contains("item 1 of argv") && script.contains("item 2 of argv"),
            "Finder osascript fallback passes paths strictly via argv with zero interpolation")
     expect(script.contains("/usr/bin/xattr -dr com.apple.quarantine -- \"$TARGET\""), "script clears quarantine xattr with -- terminator")
-    expect(script.contains("/usr/bin/open \"$TARGET\""), "script relaunches updated app")
-    expect(script.contains("trap cleanup EXIT"), "script cleans up staging root on exit")
+    expect(script.contains("/usr/bin/open \"$TARGET\""), "script relaunches app via cleanup trap on both success and failure")
+    expect(script.contains("trap cleanup EXIT"), "script cleans up and relaunches on exit")
+    expect(script.contains("exit 7"), "script aborts cleanly when old PID does not exit within wait window")
 
     // Verify helper script passes strict /bin/sh -n syntax validation
     do {
@@ -1205,6 +1389,123 @@ private func testInstallerPreflightAndHelperArgs(workspace: TempWorkspace) {
         expect(proc.terminationStatus == 0, "installHelperScript passes /bin/sh -n syntax check")
     } catch {
         expect(false, "failed to run /bin/sh -n syntax check: \(error)")
+    }
+
+    // 6b. Execute installHelperScript against real temp mock bundles (HERMES_USAGE_TEST_NO_OPEN=1)
+    do {
+        // Obtain a guaranteed-dead PID by spawning and reaping /usr/bin/true
+        let deadProc = Process()
+        deadProc.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try deadProc.run()
+        deadProc.waitUntilExit()
+        let deadPID = deadProc.processIdentifier
+
+        let installRoot = workspace.root.appendingPathComponent("HelperExecHappy", isDirectory: true)
+        let targetApp = try createSyntheticApp(in: installRoot, appName: "HermesUsage.app", shortVersion: "1.3.1")
+        try Data("v1".utf8).write(to: targetApp.appendingPathComponent("Contents/marker.txt"))
+
+        let stagingRoot = workspace.root.appendingPathComponent("HelperExecStage", isDirectory: true)
+        let stagedApp = try createSyntheticApp(in: stagingRoot, appName: "HermesUsage.app", shortVersion: "1.4.0")
+        try Data("v2".utf8).write(to: stagedApp.appendingPathComponent("Contents/marker.txt"))
+
+        let helperProc = Process()
+        helperProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helperProc.arguments = LiveUpdateInstaller.buildInstallHelperArguments(
+            pid: deadPID,
+            targetAppURL: targetApp,
+            stagedAppURL: stagedApp,
+            stagingRootURL: stagingRoot
+        )
+        var env = ProcessInfo.processInfo.environment
+        env["HERMES_USAGE_TEST_NO_OPEN"] = "1"
+        helperProc.environment = env
+        let errPipe = Pipe()
+        helperProc.standardOutput = FileHandle.nullDevice
+        helperProc.standardError = errPipe
+        try helperProc.run()
+        helperProc.waitUntilExit()
+        let helperLog = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+
+        expect(helperProc.terminationStatus == 0, "installHelperScript happy path exits 0 (\(helperLog.trimmingCharacters(in: .whitespacesAndNewlines)))")
+        let markerAfter = try? String(contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+        expect(markerAfter == "v2", "installHelperScript atomically replaced target bundle with staged bundle")
+        expect(!FileManager.default.fileExists(atPath: stagingRoot.path), "installHelperScript cleaned up stagingRoot")
+        let remainingEntries = (try? FileManager.default.contentsOfDirectory(atPath: installRoot.path)) ?? []
+        expect(remainingEntries == ["HermesUsage.app"], "no stray sibling temp/backup dirs left in parent directory (got \(remainingEntries))")
+    } catch {
+        expect(false, "installHelperScript happy-path execution test failed: \(error)")
+    }
+
+    // 6c. Live PID still running past wait window -> aborts cleanly (exit 7) without overwriting target
+    do {
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["10"]
+        try sleeper.run()
+        defer {
+            sleeper.terminate()
+            sleeper.waitUntilExit()
+        }
+
+        let liveRoot = workspace.root.appendingPathComponent("HelperExecLivePID", isDirectory: true)
+        let targetApp = try createSyntheticApp(in: liveRoot, appName: "HermesUsage.app", shortVersion: "1.3.1")
+        try Data("v1-live".utf8).write(to: targetApp.appendingPathComponent("Contents/marker.txt"))
+
+        let stagingRoot = workspace.root.appendingPathComponent("HelperExecLiveStage", isDirectory: true)
+        let stagedApp = try createSyntheticApp(in: stagingRoot, appName: "HermesUsage.app", shortVersion: "1.4.0")
+        try Data("v2-new".utf8).write(to: stagedApp.appendingPathComponent("Contents/marker.txt"))
+
+        let helperProc = Process()
+        helperProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helperProc.arguments = LiveUpdateInstaller.buildInstallHelperArguments(
+            pid: sleeper.processIdentifier,
+            targetAppURL: targetApp,
+            stagedAppURL: stagedApp,
+            stagingRootURL: stagingRoot
+        )
+        var env = ProcessInfo.processInfo.environment
+        env["HERMES_USAGE_TEST_NO_OPEN"] = "1"
+        env["HERMES_USAGE_INSTALLER_WAIT_STEPS"] = "2"
+        helperProc.environment = env
+        helperProc.standardOutput = FileHandle.nullDevice
+        helperProc.standardError = FileHandle.nullDevice
+        try helperProc.run()
+        helperProc.waitUntilExit()
+
+        expect(helperProc.terminationStatus == 7, "installHelperScript exits 7 when old PID does not terminate")
+        let markerAfter = try? String(contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+        expect(markerAfter == "v1-live", "live running app bundle is NOT overwritten when PID wait times out")
+    } catch {
+        expect(false, "installHelperScript live-PID abort test failed: \(error)")
+    }
+
+    // 6d. Symlink target rejected by installHelperScript (exit 3)
+    do {
+        let symRoot = workspace.root.appendingPathComponent("HelperExecSymlink", isDirectory: true)
+        let realApp = try createSyntheticApp(in: symRoot, appName: "Real.app", shortVersion: "1.3.1")
+        let linkApp = symRoot.appendingPathComponent("HermesUsage.app")
+        try FileManager.default.createSymbolicLink(at: linkApp, withDestinationURL: realApp)
+        let stagingRoot = workspace.root.appendingPathComponent("HelperExecSymStage", isDirectory: true)
+        let stagedApp = try createSyntheticApp(in: stagingRoot, appName: "HermesUsage.app", shortVersion: "1.4.0")
+
+        let helperProc = Process()
+        helperProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helperProc.arguments = LiveUpdateInstaller.buildInstallHelperArguments(
+            pid: 999_999,
+            targetAppURL: linkApp,
+            stagedAppURL: stagedApp,
+            stagingRootURL: stagingRoot
+        )
+        var env = ProcessInfo.processInfo.environment
+        env["HERMES_USAGE_TEST_NO_OPEN"] = "1"
+        helperProc.environment = env
+        helperProc.standardOutput = FileHandle.nullDevice
+        helperProc.standardError = FileHandle.nullDevice
+        try helperProc.run()
+        helperProc.waitUntilExit()
+        expect(helperProc.terminationStatus == 3, "installHelperScript rejects symlink target with exit 3")
+    } catch {
+        expect(false, "installHelperScript symlink rejection test failed: \(error)")
     }
 }
 
@@ -1291,6 +1592,54 @@ private func testLiveUpdateVerifierWithRealZips(workspace: TempWorkspace) async 
         expect(false, "symlink test setup failed: \(error)")
     }
 
+    // 7c-2. Symlinked Contents/ and symlinked Contents/Info.plist rejected
+    do {
+        let stageContentsSym = try UpdateSecurity.createPrivateTempDirectory(prefix: "test-stage-contents-sym")
+        defer { try? FileManager.default.removeItem(at: stageContentsSym) }
+        let outsideContents = workspace.root.appendingPathComponent("OutsideContents", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideContents, withIntermediateDirectories: true)
+        let appDir = stageContentsSym.appendingPathComponent("HermesUsage.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: appDir.appendingPathComponent("Contents"),
+            withDestinationURL: outsideContents
+        )
+        do {
+            _ = try verifier.inspectExtractedBundle(in: stageContentsSym, expectedVersion: SemVer(1, 4, 0))
+            expect(false, "symlinked Contents/ should throw")
+        } catch let err as AutoUpdaterError {
+            if case .invalidBundle = err {
+                expect(true, "rejects symlinked Contents/ directory")
+            } else {
+                expect(false, "expected invalidBundle for symlinked Contents/, got \(err)")
+            }
+        }
+
+        let stagePlistSym = try UpdateSecurity.createPrivateTempDirectory(prefix: "test-stage-plist-sym")
+        defer { try? FileManager.default.removeItem(at: stagePlistSym) }
+        let appDir2 = stagePlistSym.appendingPathComponent("HermesUsage.app", isDirectory: true)
+        let contentsDir2 = appDir2.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contentsDir2, withIntermediateDirectories: true)
+        let outsidePlist = workspace.root.appendingPathComponent("outside-Info.plist")
+        try Data("<plist/>".utf8).write(to: outsidePlist)
+        try FileManager.default.createSymbolicLink(
+            at: contentsDir2.appendingPathComponent("Info.plist"),
+            withDestinationURL: outsidePlist
+        )
+        do {
+            _ = try verifier.inspectExtractedBundle(in: stagePlistSym, expectedVersion: SemVer(1, 4, 0))
+            expect(false, "symlinked Contents/Info.plist should throw")
+        } catch let err as AutoUpdaterError {
+            if case .invalidBundle = err {
+                expect(true, "rejects symlinked Contents/Info.plist")
+            } else {
+                expect(false, "expected invalidBundle for symlinked Info.plist, got \(err)")
+            }
+        }
+    } catch {
+        expect(false, "symlinked Contents/Info.plist setup failed: \(error)")
+    }
+
     // 7d. Wrong CFBundleIdentifier rejected
     do {
         let src = workspace.root.appendingPathComponent("wrong-id-src", isDirectory: true)
@@ -1347,9 +1696,13 @@ private func testLiveUpdateVerifierWithRealZips(workspace: TempWorkspace) async 
         expect(false, "wrong-ver test setup failed: \(error)")
     }
 
-    // 7f. Full LiveUpdateVerifier.verify() rejects unsigned synthetic app at codesign
+    // 7f. Full LiveUpdateVerifier.verify() rejects unsigned synthetic app at codesign (self-contained zip, no 7a order dependency)
     do {
-        let zip = workspace.root.appendingPathComponent("valid.zip")
+        let src = workspace.root.appendingPathComponent("unsigned-7f-src", isDirectory: true)
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        let app = try createSyntheticApp(in: src, bundleID: "ca.andrehugo.hermes-usage", shortVersion: "1.4.0")
+        let zip = workspace.root.appendingPathComponent("unsigned-7f.zip")
+        try createZipWithDitto(sourceDirectory: app, destinationZip: zip)
         let release = makeSampleRelease(version: SemVer(1, 4, 0))
         do {
             _ = try await verifier.verify(
@@ -1369,7 +1722,7 @@ private func testLiveUpdateVerifierWithRealZips(workspace: TempWorkspace) async 
         expect(false, "full verify test failed unexpectedly: \(error)")
     }
 
-    // 7g. TeamIdentifier parsing from codesign -dvv output
+    // 7g. TeamIdentifier & Authority parsing from codesign -dvv output, plus spctl output verification
     let signedCodesignOutput = """
     Executable=/Applications/HermesUsage.app/Contents/MacOS/HermesUsage
     Identifier=ca.andrehugo.hermes-usage
@@ -1384,6 +1737,10 @@ private func testLiveUpdateVerifierWithRealZips(workspace: TempWorkspace) async 
         LiveUpdateVerifier.parseTeamIdentifier(fromCodesignOutput: signedCodesignOutput) == "ABCDE12345",
         "parses TeamIdentifier from codesign -dvv output"
     )
+    expect(
+        LiveUpdateVerifier.hasDeveloperIDApplicationAuthority(inCodesignOutput: signedCodesignOutput),
+        "recognizes Developer ID Application authority"
+    )
 
     let adHocCodesignOutput = """
     Executable=/tmp/HermesUsage.app/Contents/MacOS/HermesUsage
@@ -1396,6 +1753,14 @@ private func testLiveUpdateVerifierWithRealZips(workspace: TempWorkspace) async 
         "returns nil for TeamIdentifier=not set (ad-hoc build)"
     )
     expect(
+        !LiveUpdateVerifier.hasDeveloperIDApplicationAuthority(inCodesignOutput: adHocCodesignOutput),
+        "rejects ad-hoc output lacking Developer ID Application authority"
+    )
+    expect(
+        !LiveUpdateVerifier.hasDeveloperIDApplicationAuthority(inCodesignOutput: "Authority=Apple Development: Dev (ABCDE12345)\n"),
+        "rejects non-Developer-ID authority (Apple Development)"
+    )
+    expect(
         LiveUpdateVerifier.parseTeamIdentifier(fromCodesignOutput: "TeamIdentifier=   \n") == nil,
         "returns nil for blank TeamIdentifier"
     )
@@ -1404,7 +1769,52 @@ private func testLiveUpdateVerifierWithRealZips(workspace: TempWorkspace) async 
         "returns nil when TeamIdentifier line absent"
     )
 
-    // 7h. Team ID pinning policy matrix
+    // spctl output parser: must explicitly show accepted and NOT assessments disabled
+    expect(
+        LiveUpdateVerifier.isGatekeeperOutputAccepted("/tmp/HermesUsage.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Andre Hugo (ABCDE12345)\n"),
+        "accepts genuine spctl accepted output"
+    )
+    expect(
+        !LiveUpdateVerifier.isGatekeeperOutputAccepted("/tmp/HermesUsage.app: accepted (assessments disabled)\n"),
+        "rejects spctl output with assessments disabled"
+    )
+    expect(
+        !LiveUpdateVerifier.isGatekeeperOutputAccepted("assessments disabled\n"),
+        "rejects bare assessments disabled spctl output"
+    )
+    expect(
+        !LiveUpdateVerifier.isGatekeeperOutputAccepted("/tmp/HermesUsage.app: rejected\nsource=no usable signature\n"),
+        "rejects spctl rejected output"
+    )
+    expect(
+        !LiveUpdateVerifier.isGatekeeperOutputAccepted(""),
+        "rejects empty spctl output"
+    )
+
+    // HermesUsageExpectedTeamID Info.plist reader
+    do {
+        let teamAppDir = workspace.root.appendingPathComponent("TeamPinned.app", isDirectory: true)
+        let contents = teamAppDir.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "ca.andrehugo.hermes-usage",
+            AutoUpdaterDefaults.expectedTeamIDInfoPlistKey: "RB4QV9W52C",
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: contents.appendingPathComponent("Info.plist"))
+        expect(
+            LiveUpdateVerifier.readExpectedTeamIdentifier(fromBundleAt: teamAppDir) == "RB4QV9W52C",
+            "reads HermesUsageExpectedTeamID from bundle Info.plist"
+        )
+        expect(
+            LiveUpdateVerifier.readExpectedTeamIdentifier(fromBundleAt: workspace.root) == nil,
+            "returns nil when Info.plist is absent"
+        )
+    } catch {
+        expect(false, "expected team ID plist test failed: \(error)")
+    }
+
+    // 7h. Fail-closed Team ID pinning policy matrix
     do {
         let pinned = try LiveUpdateVerifier.verifyTeamIdentifierPinning(
             extractedTeamID: "ABCDE12345",
@@ -1412,13 +1822,48 @@ private func testLiveUpdateVerifierWithRealZips(workspace: TempWorkspace) async 
         )
         expect(pinned == "ABCDE12345", "matching Team IDs pass pinning")
 
-        let devRun = try LiveUpdateVerifier.verifyTeamIdentifierPinning(
+        let pinnedViaPlist = try LiveUpdateVerifier.verifyTeamIdentifierPinning(
+            extractedTeamID: "ABCDE12345",
+            runningTeamID: nil,
+            expectedTeamID: "ABCDE12345"
+        )
+        expect(pinnedViaPlist == "ABCDE12345", "ad-hoc running app passes when expectedTeamID matches extracted Team ID")
+
+        let optInUnpinned = try LiveUpdateVerifier.verifyTeamIdentifierPinning(
+            extractedTeamID: "ABCDE12345",
+            runningTeamID: nil,
+            expectedTeamID: nil,
+            allowUnpinned: true
+        )
+        expect(optInUnpinned == "ABCDE12345", "explicit allowUnpinned opt-in permits unpinned test case")
+    } catch {
+        expect(false, "valid Team ID cases should not throw: \(error)")
+    }
+
+    do {
+        _ = try LiveUpdateVerifier.verifyTeamIdentifierPinning(
             extractedTeamID: "ABCDE12345",
             runningTeamID: nil
         )
-        expect(devRun == "ABCDE12345", "ad-hoc running app accepts signed extracted Team ID")
+        expect(false, "unpinned ad-hoc running app without expectedTeamID must fail closed")
+    } catch let err as AutoUpdaterError {
+        expect(err == .unpinnedTeamIdentifier, "fails closed with unpinnedTeamIdentifier when neither running nor expected Team ID is set")
     } catch {
-        expect(false, "valid Team ID cases should not throw: \(error)")
+        expect(false, "unexpected error: \(error)")
+    }
+
+    do {
+        _ = try LiveUpdateVerifier.verifyTeamIdentifierPinning(
+            extractedTeamID: "EVIL999999",
+            runningTeamID: nil,
+            expectedTeamID: "ABCDE12345"
+        )
+        expect(false, "mismatched expectedTeamID should throw")
+    } catch let err as AutoUpdaterError {
+        expect(err == .teamIdentifierMismatch(expected: "ABCDE12345", actual: "EVIL999999"),
+               "rejects extracted Team ID mismatching expectedTeamID")
+    } catch {
+        expect(false, "unexpected error: \(error)")
     }
 
     do {
@@ -1446,6 +1891,291 @@ private func testLiveUpdateVerifierWithRealZips(workspace: TempWorkspace) async 
         )
     } catch {
         expect(false, "unexpected error: \(error)")
+    }
+
+    // 7i. Pre-extraction zip bomb guard (uncompressed size cap & entry count cap)
+    expect(
+        LiveUpdateVerifier.parseUnzipSummary("5 files, 337 bytes uncompressed, 185 bytes compressed:  45.1%\n")
+            == ZipArchiveSummary(entryCount: 5, uncompressedBytes: 337),
+        "parseUnzipSummary parses plural files line"
+    )
+    expect(
+        LiveUpdateVerifier.parseUnzipSummary("1 file, 1 bytes uncompressed, 1 bytes compressed:  0.0%\n")
+            == ZipArchiveSummary(entryCount: 1, uncompressedBytes: 1),
+        "parseUnzipSummary parses singular file line"
+    )
+    expect(
+        LiveUpdateVerifier.parseUnzipSummary("invalid output") == nil,
+        "parseUnzipSummary returns nil on unparseable output"
+    )
+
+    do {
+        let bombSrc = workspace.root.appendingPathComponent("zip-bomb-src", isDirectory: true)
+        let app = try createSyntheticApp(in: bombSrc, shortVersion: "1.4.0")
+        // Write 8 KiB of compressible zeros
+        try Data(repeating: 0, count: 8192).write(to: app.appendingPathComponent("Contents/big.bin"))
+        let bombZip = workspace.root.appendingPathComponent("zip-bomb.zip")
+        try createZipWithDitto(sourceDirectory: app, destinationZip: bombZip)
+
+        let tightSizeVerifier = LiveUpdateVerifier(maxExtractedBytes: 1024, maxArchiveEntries: 100)
+        let stageSize = try UpdateSecurity.createPrivateTempDirectory(prefix: "test-stage-sizecap")
+        defer { try? FileManager.default.removeItem(at: stageSize) }
+        do {
+            _ = try await tightSizeVerifier.extractAndInspectBundle(
+                zipURL: bombZip,
+                expectedVersion: SemVer(1, 4, 0),
+                stagingRoot: stageSize
+            )
+            expect(false, "zip exceeding maxExtractedBytes should throw")
+        } catch let err as AutoUpdaterError {
+            if case .extractionFailed(let detail) = err {
+                expect(detail.contains("exceeds safety limit"), "rejects oversized uncompressed zip before extraction")
+            } else {
+                expect(false, "expected extractionFailed, got \(err)")
+            }
+        }
+        let extractedFilesAfterSizeReject = (try? FileManager.default.contentsOfDirectory(atPath: stageSize.path)) ?? []
+        expect(extractedFilesAfterSizeReject.isEmpty, "staging dir remains empty when pre-extraction byte cap triggers")
+
+        let tightEntryVerifier = LiveUpdateVerifier(maxExtractedBytes: 10 * 1024 * 1024, maxArchiveEntries: 1)
+        let stageEntries = try UpdateSecurity.createPrivateTempDirectory(prefix: "test-stage-entrycap")
+        defer { try? FileManager.default.removeItem(at: stageEntries) }
+        do {
+            _ = try await tightEntryVerifier.extractAndInspectBundle(
+                zipURL: bombZip,
+                expectedVersion: SemVer(1, 4, 0),
+                stagingRoot: stageEntries
+            )
+            expect(false, "zip exceeding maxArchiveEntries should throw")
+        } catch let err as AutoUpdaterError {
+            if case .extractionFailed(let detail) = err {
+                expect(detail.contains("too many entries"), "rejects excessive-entry zip before extraction")
+            } else {
+                expect(false, "expected extractionFailed, got \(err)")
+            }
+        }
+    } catch {
+        expect(false, "zip bomb guard test setup failed: \(error)")
+    }
+}
+
+@MainActor
+private func testHTTP403RateLimitAndURLProtocolTransport(workspace: TempWorkspace) async {
+    print("8. HTTP 403 vs rate-limit classification and URLProtocol transport tests")
+
+    let fixedNow = Date(timeIntervalSince1970: 1_760_000_000)
+
+    // 8a. Plain HTTP 403 (X-RateLimit-Remaining != 0, no Retry-After, no rate-limit body) -> httpError(403)
+    let plain403 = URLSessionUpdateTransport.classifyErrorResponse(
+        statusCode: 403,
+        headers: ["X-RateLimit-Remaining": "59"],
+        body: Data("{\"message\":\"Forbidden\"}".utf8),
+        now: fixedNow
+    )
+    if case .httpError(let code, _) = plain403 {
+        expect(code == 403, "plain HTTP 403 is classified as httpError(403), not rate limit")
+    } else {
+        expect(false, "expected httpError(403), got \(plain403)")
+    }
+
+    // 8b. HTTP 403 with X-RateLimit-Remaining: 0 and X-RateLimit-Reset -> rateLimited with exact delta
+    let resetEpoch = Int(fixedNow.timeIntervalSince1970) + 420
+    let primaryRateLimit403 = URLSessionUpdateTransport.classifyErrorResponse(
+        statusCode: 403,
+        headers: ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "\(resetEpoch)"],
+        body: Data(),
+        now: fixedNow
+    )
+    if case .rateLimited(let code, let retryAfter, _) = primaryRateLimit403 {
+        expect(code == 403 && retryAfter == 420, "403 with X-RateLimit-Remaining: 0 parses X-RateLimit-Reset delta (420s)")
+    } else {
+        expect(false, "expected rateLimited for 403 remaining=0, got \(primaryRateLimit403)")
+    }
+
+    // 8c. HTTP 403 with secondary rate-limit body + Retry-After seconds -> rateLimited
+    let secondary403 = URLSessionUpdateTransport.classifyErrorResponse(
+        statusCode: 403,
+        headers: ["Retry-After": "180"],
+        body: Data("{\"message\":\"You have exceeded a secondary rate limit\"}".utf8),
+        now: fixedNow
+    )
+    if case .rateLimited(let code, let retryAfter, _) = secondary403 {
+        expect(code == 403 && retryAfter == 180, "403 with Retry-After parses 180s delay")
+    } else {
+        expect(false, "expected rateLimited for secondary 403, got \(secondary403)")
+    }
+
+    // 8d. HTTP 429 with HTTP-date Retry-After -> rateLimited
+    let httpDateFormatter = DateFormatter()
+    httpDateFormatter.locale = Locale(identifier: "en_US_POSIX")
+    httpDateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+    httpDateFormatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+    let futureDateStr = httpDateFormatter.string(from: fixedNow.addingTimeInterval(240))
+    let limit429 = URLSessionUpdateTransport.classifyErrorResponse(
+        statusCode: 429,
+        headers: ["Retry-After": futureDateStr],
+        body: Data(),
+        now: fixedNow
+    )
+    if case .rateLimited(let code, let retryAfter, _) = limit429 {
+        expect(code == 429 && retryAfter == 240, "429 parses HTTP-date Retry-After (240s)")
+    } else {
+        expect(false, "expected rateLimited for 429 HTTP-date, got \(limit429)")
+    }
+
+    // 8e. Live URLSessionUpdateTransport wired with MockURLProtocol: 403 forbidden vs 403 rate-limited vs 404 vs streaming download
+    let mockTransport = URLSessionUpdateTransport(
+        maxDownloadBytes: 64,
+        configureSession: { config in
+            config.protocolClasses = [MockURLProtocol.self]
+        }
+    )
+    defer { MockURLProtocol.setHandler(nil) }
+
+    MockURLProtocol.setHandler { req in
+        let resp = HTTPURLResponse(
+            url: req.url!,
+            statusCode: 403,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["X-RateLimit-Remaining": "42"]
+        )!
+        return (resp, Data("{\"message\":\"Forbidden\"}".utf8))
+    }
+    do {
+        _ = try await mockTransport.fetchLatestRelease(userAgentVersion: "1.4.0")
+        expect(false, "mock 403 should throw")
+    } catch let err as AutoUpdaterError {
+        if case .httpError(let code, _) = err {
+            expect(code == 403, "URLSessionUpdateTransport surfaces plain 403 as httpError(403)")
+        } else {
+            expect(false, "expected httpError(403), got \(err)")
+        }
+    } catch {
+        expect(false, "unexpected error: \(error)")
+    }
+
+    MockURLProtocol.setHandler { req in
+        let resp = HTTPURLResponse(
+            url: req.url!,
+            statusCode: 403,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["X-RateLimit-Remaining": "0", "Retry-After": "90"]
+        )!
+        return (resp, Data())
+    }
+    do {
+        _ = try await mockTransport.fetchLatestRelease(userAgentVersion: "1.4.0")
+        expect(false, "mock rate-limited 403 should throw")
+    } catch let err as AutoUpdaterError {
+        if case .rateLimited(let code, let retryAfter, _) = err {
+            expect(code == 403 && retryAfter == 90, "URLSessionUpdateTransport surfaces rate-limited 403 with Retry-After")
+        } else {
+            expect(false, "expected rateLimited, got \(err)")
+        }
+    } catch {
+        expect(false, "unexpected error: \(error)")
+    }
+
+    // Streaming download: valid SHA-256 passes, oversize payload blocked by maxDownloadBytes
+    let payload = Data("small-valid-zip-bytes".utf8)
+    let expectedHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+    MockURLProtocol.setHandler { req in
+        let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        return (resp, payload)
+    }
+    do {
+        let dlDir = workspace.root.appendingPathComponent("MockDL", isDirectory: true)
+        try FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
+        let saved = try await mockTransport.downloadAsset(
+            from: URL(string: "https://github.com/cortexuvula/hermes-usage-menubar/releases/download/v1.4.0/HermesUsage-notarized-stapled.zip")!,
+            expectedSHA256: expectedHex,
+            userAgentVersion: "1.4.0",
+            destinationDirectory: dlDir
+        )
+        expect((try? Data(contentsOf: saved)) == payload, "StreamingDownloadSessionDelegate writes verified payload outside lock")
+    } catch {
+        expect(false, "valid streaming download failed: \(error)")
+    }
+
+    let hugePayload = Data(repeating: 0x41, count: 128) // > maxDownloadBytes (64)
+    MockURLProtocol.setHandler { req in
+        let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        return (resp, hugePayload)
+    }
+    do {
+        let dlDir2 = workspace.root.appendingPathComponent("MockDLHuge", isDirectory: true)
+        try FileManager.default.createDirectory(at: dlDir2, withIntermediateDirectories: true)
+        _ = try await mockTransport.downloadAsset(
+            from: URL(string: "https://github.com/cortexuvula/hermes-usage-menubar/releases/download/v1.4.0/HermesUsage-notarized-stapled.zip")!,
+            expectedSHA256: nil,
+            userAgentVersion: "1.4.0",
+            destinationDirectory: dlDir2
+        )
+        expect(false, "oversized download should fail")
+    } catch let err as AutoUpdaterError {
+        expect(err == .downloadTooLarge(maxBytes: 64), "StreamingDownloadSessionDelegate enforces maxDownloadBytes cap")
+    } catch {
+        expect(false, "unexpected error on oversized download: \(error)")
+    }
+}
+
+@MainActor
+private func testSubprocessRunnerHardening() async {
+    print("9. SubprocessRunner cancellation, timeout/grandchild FD guard, and UTF-8 truncation")
+
+    // 9a. Swift Task cancellation promptly terminates child process and throws CancellationError
+    do {
+        let start = Date()
+        let task = Task {
+            try await SubprocessRunner.run(
+                executablePath: "/bin/sleep",
+                arguments: ["30"],
+                timeout: 30
+            )
+        }
+        // Give spawn a tiny moment to start, then cancel
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        task.cancel()
+        do {
+            _ = try await task.value
+            expect(false, "cancelled SubprocessRunner task should throw CancellationError")
+        } catch is CancellationError {
+            let elapsed = Date().timeIntervalSince(start)
+            expect(elapsed < 3.0, "cancelled SubprocessRunner terminated promptly (\(String(format: "%.2fs", elapsed)))")
+        } catch {
+            expect(false, "expected CancellationError, got \(error)")
+        }
+    }
+
+    // 9b. Timed-out child spawning a grandchild holding stdout open does NOT hang group.wait()
+    do {
+        let start = Date()
+        let result = try await SubprocessRunner.run(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "(/bin/sleep 30) & /bin/sleep 30"],
+            timeout: 0.25
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        expect(result.timedOut, "SubprocessRunner marks timed-out process as timedOut")
+        expect(elapsed < 3.0, "SubprocessRunner does not hang on grandchild stdout FD (\(String(format: "%.2fs", elapsed)))")
+    } catch {
+        expect(false, "timeout/grandchild test threw unexpectedly: \(error)")
+    }
+
+    // 9c. Truncating multi-byte UTF-8 at cap boundary preserves prefix instead of wiping buffer to ""
+    do {
+        // Each '😀' is 4 UTF-8 bytes; cap=10 splits the 3rd emoji mid-sequence (bytes 8..9)
+        let result = try await SubprocessRunner.run(
+            executablePath: "/usr/bin/printf",
+            arguments: ["%s", "😀😀😀😀"],
+            timeout: 10,
+            maxCapturedBytes: 10
+        )
+        expect(result.terminationStatus == 0, "printf exited 0")
+        expect(result.stdout.hasPrefix("😀😀") && !result.stdout.isEmpty,
+               "UTF-8 boundary truncation preserves valid prefix via String(decoding:as:UTF8.self) (got \(result.stdout.debugDescription))")
+    } catch {
+        expect(false, "UTF-8 truncation test failed: \(error)")
     }
 }
 
@@ -1481,5 +2211,7 @@ struct AutoUpdaterTestsMain {
         await testInstallPipelineAndCleanup(workspace: workspace)
         testInstallerPreflightAndHelperArgs(workspace: workspace)
         await testLiveUpdateVerifierWithRealZips(workspace: workspace)
+        await testHTTP403RateLimitAndURLProtocolTransport(workspace: workspace)
+        await testSubprocessRunnerHardening()
     }
 }

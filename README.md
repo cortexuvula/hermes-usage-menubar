@@ -11,11 +11,33 @@ panel with a SwiftUI menu bar app.
 - Menu bar: today's total tokens next to a gauge icon
 - Popover: today's tokens/prompts/sessions, 7-day token bars, per-model breakdown,
   all-time tokens/calls/estimated cost, per-provider tokens + cost
-- Auto-refresh every 15 minutes + manual Refresh button
-- Everything is local: reads `~/.hermes/state.db` (and `~/.hermes/profiles/*/state.db`),
-  no network, no credentials
+- Auto-refresh every 15 minutes + manual Refresh button (local SQLite only)
 - Accounts/quota section: per-provider quota windows or USD credit, reset time,
   and freshness — or an honest empty state when no snapshot is available
+- Built-in updater for signed GitHub releases (daily check on release builds;
+  downloads and installs only on explicit user action)
+
+## Privacy & Updates
+
+- **Usage collection is strictly local:** The vendored Python collector reads only
+  local Hermes SQLite stores (`~/.hermes/state.db` and `~/.hermes/profiles/*/state.db`)
+  and any local `hermes-usage-export` quota snapshots. Usage collection and the
+  manual Refresh button make **no network calls** and require **no credentials**.
+- **Automatic update checks (release builds only):** Signed release builds
+  (`HermesUsageReleaseChannel=release` with a non-`0.0.0` SemVer) automatically
+  send an unauthenticated HTTPS `GET` to
+  `https://api.github.com/repos/cortexuvula/hermes-usage-menubar/releases/latest`
+  at most once every 24 hours (with exponential / `Retry-After` backoff on errors
+  or rate limits), sending only `User-Agent: HermesUsage/<version>`. No usage data,
+  identifiers, or telemetry are ever sent.
+- **Dev/local builds do not auto-check:** Untagged (`0.0.0`) and non-release-channel
+  builds skip automatic background checks; manual **Check for Updates…** still works
+  when invoked from the More menu or About window.
+- **Verified in-place installation:** Release archives are downloaded only when you
+  click **Install Update**, restricted to trusted GitHub HTTPS hosts, checked
+  against SHA-256 (when provided), guarded against oversized/excessive zip archives,
+  and verified with strict deep `codesign`, macOS Gatekeeper (`spctl`), Developer ID
+  Application authority, and fail-closed Team ID pinning before an atomic in-place swap.
 
 ## Panel appearance and contrast
 
@@ -58,34 +80,23 @@ leaving a single decorative, AX-hidden glyph as the only warning marker.
 
 ### Text size
 
-The app renders at fixed type sizes and does not follow the macOS preferred
-reading size. macOS exposes no public API for menu bar apps to read or
-observe the user's preferred reading size; Apple's own `dynamicTypeSize`
-documentation states that on macOS the value cannot be changed by users and
-does not affect text size.
+The menu-bar popover renders at fixed type sizes and does not follow the macOS
+preferred reading size (macOS exposes no public API for menu bar popovers to read
+or observe preferred reading size; Apple's `dynamicTypeSize` documentation notes
+that it does not affect text size on macOS). The standalone **About Hermes Usage**
+window is a standard resizable `Window` scene that auto-sizes with its content.
 
-## Verification (candidate ca9030f)
+## Contrast verification notes
 
-Fresh native screen-composited verification, bound to `candidateSha ca9030f…`
-and executable `dad40c1d…`; verdict record at
-`candidate-ca9030f-opaque-evidence/checks.json`.
+Screen-composited contrast checks across Light (`#F2F2F2`) and Dark (`#1E1E1E`)
+appearances confirmed a minimum text contrast ratio of **4.535:1** across tested
+popover states (overview, totals, models, providers, workloads, feedback, fallback,
+no-stores, stale, and populated quota states), with footer ink at 6.118:1 light /
+9.899:1 dark across bright, mid, and dark desktop backdrops.
 
-| Category | Samples | Failures |
-|---|---|---|
-| Required cells | 54 / 54 | 0 |
-| ICC→sRGB-converted text samples | 96 | 0 |
-| Supplementary glyph samples | 36 | 0 |
-
-Minimum ratio across all samples: **4.5350:1**. Footer region: 6.1180:1
-light / 9.8993:1 dark, identical across three backdrops.
-
-**What this does not cover:** no VoiceOver speech traversal was performed;
-this is not whole-app WCAG conformance; native tooltip visuals were not
-measured; the accounts/quota section's populated states were outside this
-candidate's matrix (nine empty/subset states were measured: overview, totals,
-models, providers, workloads, feedback, fallback, noStores, stale) — the later
-fix candidate `1a1f37b` does measure populated quota states, see
-"Fixed findings (previously known-open)" below.
+**Scope limitations:** no VoiceOver speech traversal was performed (AX hierarchy
+was enumerated programmatically); this is not whole-app WCAG conformance; native
+tooltip visuals were not measured.
 
 ## Accounts / quota section
 
@@ -98,52 +109,17 @@ status from the companion plugin.
 
 Observations carry a 600 s TTL while the collector runs every 900 s, so the
 UI expires them independently while the panel is open. The ordinary Refresh
-button rereads local files only and never silently opts into network or
+button rereads local files only and never initiates network requests or
 credential access.
 
-The companion export plugin (`hermes-usage-export`) is not installed on this
-machine, which is why the section currently shows its empty state.
+Notable quota-display behaviours:
 
-## Fixed findings (previously known-open)
-
-Both findings that previously shipped as code with their fix pending
-(tracked in `t_72bea24b`) are now fixed, and the fix was verified natively
-before it landed:
-
-1. **Nil `resetAt`** renders "Reset time unavailable" instead of the bare
-   em dash. The collector retains `reset is None` windows as valid data, so
-   nil stays distinct from "no reset scheduled" — the wording, not a dash,
-   carries that distinction.
-2. **Stale allowance during window crossing.** A quota window that crosses
-   its `resetAt` while the panel is open now renders "reset passed — awaiting
-   re-observation" and omits the percentage entirely, in the visible row
-   **and** in its accessibility announcement (4.535:1 light / 7.739:1 dark
-   rendered ink for the crossed message; 6.118:1 / 9.899:1 for the timing
-   text).
-
-Measured on the fix (`fix/b6-findings@1a1f37b`, landed as `622c71d…`; the
-machine verdict record is the `checks.json` attached to kanban task
-`t_9933b8dc`): 66/66 screen-composited cells, 126 ICC→sRGB-converted text
-samples plus 36 supplementary glyph samples, 0 failures, `captureMethod:
-screen-composited`. Both reset transitions were captured by periodic probing
-on a single process and window per appearance (same process and window
-throughout, no recollection), and neither announced nor displayed the stale
-percentage.
-
-**What this does not cover:** measured at the Default reading size only;
-native AX enumeration, not VoiceOver speech traversal; probe continuity
-sampled approximately every 4 s rather than continuous video; Light and Dark
-appearances on three owned backdrops (255/128/32) only. The 44 pt timing
-column no longer wraps: with a nil `resetAt`, "Reset time unavailable"
-renders complete on **one line** beneath its label and percentage, on a
-**312×79** pt row against the normal row's **312×64** pt, with the percentage
-right edge unchanged (0 pt measured ink delta). Measured rendered ink for that
-line: 6.118:1 light / 9.899:1 dark. That layout landed as `62f7e52` on `main`
-and was verified natively before landing (`t_024a0553`: 7/7 required cells,
-0 failures), so the former wrap is no longer a follow-up.
-This machine still has no snapshot export installed, so the section renders
-its empty state here and the three populated states above were exercised from
-synthetic producer-shaped snapshots.
+1. **Nil `resetAt`** renders "Reset time unavailable" on its own line instead of a
+   bare em dash. The collector retains `reset is None` windows as valid data, so
+   nil stays distinct from "no reset scheduled".
+2. **Window crossing:** When a quota window crosses its `resetAt` while the panel
+   is open, the UI renders "reset passed — awaiting re-observation" and omits the
+   stale percentage from both the visible row and its accessibility announcement.
 
 ## Build
 
@@ -165,21 +141,39 @@ generation). The repository includes its own vendored collector
 builds, CI, and releases package the exact same collector with no external
 checkout required. The current target is **arm64 (Apple Silicon) only**.
 
+Usage:
+
+```bash
+./build.sh [SHORT_VERSION [BUILD_VERSION]]
+```
+
+Positional arguments take precedence over `HERMES_USAGE_SHORT_VERSION` and
+`HERMES_USAGE_BUILD_VERSION`. `SHORT_VERSION` must be strict `MAJOR.MINOR.PATCH`
+with no leading zeros (e.g., `1.4.2`).
+
 Configuration (environment variables):
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `HERMES_USAGE_INSTALL_DIR` | `~/Applications` | Install destination (required when building outside the canonical checkout) |
+| `HERMES_USAGE_INSTALL_DIR` | `~/Applications` | Install destination (required when building outside the canonical checkout unless `HERMES_USAGE_ALLOW_LIVE_INSTALL=1`) |
 | `HERMES_USAGE_BUILD_DIR` | `<src>/build` | Build output directory (redirect for CI/testing) |
+| `HERMES_USAGE_SHORT_VERSION` | `0.0.0` | Stamped `CFBundleShortVersionString` (overridden by positional arg 1) |
+| `HERMES_USAGE_BUILD_VERSION` | `GITHUB_RUN_NUMBER` or git commit count | Stamped `CFBundleVersion` (overridden by positional arg 2) |
+| `HERMES_USAGE_RELEASE_CHANNEL` | *(empty)* | Set to `release` to stamp `HermesUsageReleaseChannel=release` (requires non-`0.0.0` version) |
+| `HERMES_USAGE_EXPECTED_TEAM_ID` | *(empty)* | Optional 10-char Apple Team ID stamped into `HermesUsageExpectedTeamID` for fail-closed updater pinning |
+| `HERMES_USAGE_ALLOW_LIVE_INSTALL` | `0` | Set to `1` to explicitly allow installing into `~/Applications/HermesUsage.app` from a non-canonical checkout |
 | `COLLECTOR_SRC` | `<src>` (repo-owned collector) | Optional compatibility override for an external `omarchy-hermes-usage` checkout |
 | `HERMES_USAGE_SRC` | script's directory | Source root (rarely needed) |
 | `PYTHON` | `python3` | Python interpreter with Pillow used for `make_icon.py` |
 
 **Live-app safety guard:** Installing or building directly into
 `~/Applications/HermesUsage.app` without redirecting `HERMES_USAGE_INSTALL_DIR`
-is only permitted from the canonical checkout (`~/Development/hermes-usage-menubar`).
-From any other clone location, `build.sh` refuses to overwrite the live app unless
-you set `HERMES_USAGE_INSTALL_DIR` (and `HERMES_USAGE_BUILD_DIR` if redirected there).
+is only permitted when both the script directory and `HERMES_USAGE_SRC` resolve to
+the canonical checkout (`~/Development/hermes-usage-menubar`), unless you explicitly
+opt in with `HERMES_USAGE_ALLOW_LIVE_INSTALL=1`. From any other clone location,
+`build.sh` refuses to overwrite the live app unless you redirect
+`HERMES_USAGE_INSTALL_DIR` (and `HERMES_USAGE_BUILD_DIR` if redirected there) or set
+`HERMES_USAGE_ALLOW_LIVE_INSTALL=1`.
 
 All inputs (including Pillow availability and destination path checks) are validated
 before building in a private staging directory; existing bundles are only replaced
