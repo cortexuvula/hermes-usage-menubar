@@ -46,7 +46,7 @@ import stat
 import sys
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional
 
 # Explicit absolute local import: works with system Python -I; no Hermes APIs.
 _quota_spec = importlib.util.spec_from_file_location(
@@ -328,15 +328,15 @@ _CHECKPOINT_DELTAS_IDX_DDL = (
 )
 
 CheckpointBaseline = tuple[
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
+    Optional[int],
+    Optional[int],
+    Optional[int],
+    Optional[int],
+    Optional[int],
     int,
-    int | None,
-    float | None,
-    float | None,
+    Optional[int],
+    Optional[float],
+    Optional[float],
 ]
 
 
