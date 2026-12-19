@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 # omarchy:summary=Print the Hermes Agent usage record as JSON
-# omarchy:args=[--force] [--limits-only] [--write]
+# omarchy:args=[--force] [--limits-only] [--write] [--checkpoint-db PATH]
 # omarchy:hidden=true
 """Collect Hermes Agent usage into one display-ready JSON record.
 
@@ -16,9 +16,10 @@ no network access is required.
 
 Usage:
 
-    hermes-usage.py                # print the record on stdout
-    hermes-usage.py --write        # write it into the agents usage directory
-    hermes-usage.py --limits-only  # skip SQLite scanning; emit quota snapshots only
+    hermes-usage.py                           # print the record on stdout
+    hermes-usage.py --write                   # write it into the agents usage directory
+    hermes-usage.py --limits-only             # skip SQLite scanning; emit quota snapshots only
+    hermes-usage.py --checkpoint-db <path>    # maintain local delta checkpoints for multi-day accuracy
 
 `--force` is accepted and ignored so this script can be dropped into
 `omarchy-agent-usage-<agent>` slots unchanged; `--limits-only` skips local SQLite
@@ -79,6 +80,7 @@ PROVIDER_LABELS = {
 # is capped, and the serialized record has a ceiling; see each use site.
 MAX_STORES = 32
 MAX_PROFILE_ENTRIES = 128
+MAX_PROFILE_SCAN_ENTRIES = 4096      # raw scandir DoS guard before sorting real profile dirs
 MAX_DAY_GROUPS = 20000
 MAX_USAGE_ROWS = 500_000             # streaming safety cap for usage rows per store
 MAX_SESSION_IDS = 20000              # session ids held for prompt/message attribution
@@ -95,6 +97,8 @@ MAX_ACTIVE_DATES = 365               # dates kept in activeDates
 MAX_RECORD_BYTES = 262144            # 256 KiB serialized payload ceiling
 SQLITE_OP_BUDGET = 5_000_000         # SQLite VM ops per connection before abort
 SQLITE_BUSY_TIMEOUT_MS = 2000        # don't wedge the shell on a locked live store
+CHECKPOINT_BUSY_TIMEOUT_MS = 2000    # lock wait ceiling for optional local delta checkpoint DB
+CHECKPOINT_RETENTION_DAYS = 35       # retain ~35 days of per-day deltas to bound checkpoint DB size
 MAX_STDERR_BYTES = 8192              # max UTF-8 bytes a single run may send to stderr
 
 TOKEN_COMPONENT_KEYS = (
@@ -186,12 +190,11 @@ def store_paths(acc: Accumulator | None = None) -> list[Path]:
     if profiles_is_dir:
         try:
             inspected: list[tuple[str, str]] = []
+            scan_capped = False
             with os.scandir(profiles) as entries:
-                for i, entry in enumerate(entries):
-                    if i >= MAX_PROFILE_ENTRIES:
-                        if acc is not None:
-                            acc.truncated = True
-                            acc.add_warning("store_unreadable")
+                for raw_count, entry in enumerate(entries):
+                    if raw_count >= MAX_PROFILE_SCAN_ENTRIES:
+                        scan_capped = True
                         break
                     try:
                         if entry.is_dir(follow_symlinks=False):
@@ -200,7 +203,13 @@ def store_paths(acc: Accumulator | None = None) -> list[Path]:
                         if acc is not None:
                             acc.truncated = True
                             acc.add_warning("store_unreadable")
-            for _, entry_path in sorted(inspected, key=lambda item: item[0]):
+            inspected.sort(key=lambda item: item[0])
+            if len(inspected) > MAX_PROFILE_ENTRIES or scan_capped:
+                if acc is not None:
+                    acc.truncated = True
+                    acc.add_warning("store_unreadable")
+                inspected = inspected[:MAX_PROFILE_ENTRIES]
+            for _, entry_path in inspected:
                 candidates.append(Path(entry_path) / "state.db")
         except OSError:
             if acc is not None:
@@ -271,6 +280,350 @@ def connect(path: Path) -> sqlite3.Connection:
         conn.close()
         raise
     return conn
+
+
+_CHECKPOINT_BASELINES_DDL = (
+    "CREATE TABLE IF NOT EXISTS row_baselines ("
+    "store_key TEXT NOT NULL, "
+    "session_id TEXT NOT NULL, "
+    "model TEXT NOT NULL, "
+    "task TEXT NOT NULL, "
+    "input_tokens INTEGER, "
+    "output_tokens INTEGER, "
+    "cache_read_tokens INTEGER, "
+    "cache_write_tokens INTEGER, "
+    "reasoning_tokens INTEGER, "
+    "total_tokens INTEGER NOT NULL, "
+    "calls INTEGER, "
+    "estimated_cost_usd REAL, "
+    "actual_cost_usd REAL, "
+    "updated_at REAL NOT NULL, "
+    "PRIMARY KEY (store_key, session_id, model, task)"
+    ")"
+)
+
+_CHECKPOINT_DELTAS_DDL = (
+    "CREATE TABLE IF NOT EXISTS daily_deltas ("
+    "store_key TEXT NOT NULL, "
+    "session_id TEXT NOT NULL, "
+    "model TEXT NOT NULL, "
+    "task TEXT NOT NULL, "
+    "day TEXT NOT NULL, "
+    "total_tokens INTEGER NOT NULL, "
+    "input_tokens INTEGER NOT NULL, "
+    "output_tokens INTEGER NOT NULL, "
+    "cache_read_tokens INTEGER NOT NULL, "
+    "cache_write_tokens INTEGER NOT NULL, "
+    "reasoning_tokens INTEGER NOT NULL, "
+    "calls INTEGER NOT NULL, "
+    "estimated_cost_usd REAL NOT NULL, "
+    "actual_cost_usd REAL NOT NULL, "
+    "last_observed_at REAL NOT NULL, "
+    "PRIMARY KEY (store_key, session_id, model, task, day)"
+    ")"
+)
+
+_CHECKPOINT_DELTAS_IDX_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_daily_deltas_day ON daily_deltas(day)"
+)
+
+CheckpointBaseline = tuple[
+    int | None,
+    int | None,
+    int | None,
+    int | None,
+    int | None,
+    int,
+    int | None,
+    float | None,
+    float | None,
+]
+
+
+class CheckpointStore:
+    """Private, fail-safe local SQLite store for cumulative counter baselines
+    and per-day observed deltas (--checkpoint-db). Never aborts collection."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn: sqlite3.Connection | None = conn
+        self._disabled = False
+        self._pruned = False
+
+    @property
+    def disabled(self) -> bool:
+        return self._disabled or self._conn is None
+
+    @classmethod
+    def open(cls, raw_path: Path | str) -> CheckpointStore | None:
+        try:
+            fs_path = os.fspath(raw_path)
+            if isinstance(fs_path, bytes):
+                if b"\x00" in fs_path:
+                    raise OSError("unsafe checkpoint path")
+                fs_path = os.fsdecode(fs_path)
+            if not isinstance(fs_path, str) or not fs_path or "\x00" in fs_path:
+                raise OSError("unsafe checkpoint path")
+            target = expand(fs_path)
+            parent = target.parent
+            name = target.name
+            if not name or "\x00" in name or "/" in name or name in (".", ".."):
+                raise OSError("unsafe checkpoint filename")
+
+            euid = os.geteuid()
+            with quota_io.directory(parent, create=True) as (dfd, verify):
+                for sidecar in (name + "-wal", name + "-shm", name + "-journal"):
+                    try:
+                        st_side = os.stat(sidecar, dir_fd=dfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if (
+                        not stat.S_ISREG(st_side.st_mode)
+                        or st_side.st_uid != euid
+                        or (st_side.st_mode & 0o022)
+                    ):
+                        raise OSError(f"unsafe checkpoint sidecar: {sidecar}")
+
+                fd = os.open(
+                    name,
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dfd,
+                )
+                try:
+                    st = os.fstat(fd)
+                    if (
+                        not stat.S_ISREG(st.st_mode)
+                        or st.st_uid != euid
+                        or (st.st_mode & 0o022)
+                    ):
+                        raise OSError("unsafe checkpoint db file")
+                    if (st.st_mode & 0o777) != 0o600:
+                        os.fchmod(fd, 0o600)
+                    file_id = (st.st_dev, st.st_ino)
+                finally:
+                    os.close(fd)
+                verify()
+
+                conn = sqlite3.connect(
+                    str(parent / name),
+                    timeout=CHECKPOINT_BUSY_TIMEOUT_MS / 1000.0,
+                    isolation_level=None,
+                )
+                try:
+                    verify()
+                    st_after = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    if (st_after.st_dev, st_after.st_ino) != file_id:
+                        raise OSError("checkpoint db changed during open")
+
+                    conn.execute(f"PRAGMA busy_timeout = {CHECKPOINT_BUSY_TIMEOUT_MS}")
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    conn.execute("PRAGMA synchronous = NORMAL")
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        conn.execute(_CHECKPOINT_BASELINES_DDL)
+                        conn.execute(_CHECKPOINT_DELTAS_DDL)
+                        conn.execute(_CHECKPOINT_DELTAS_IDX_DDL)
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                        raise
+
+                    for sidecar in (name + "-wal", name + "-shm"):
+                        try:
+                            sfd = os.open(
+                                sidecar,
+                                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=dfd,
+                            )
+                        except OSError:
+                            continue
+                        try:
+                            sst = os.fstat(sfd)
+                            if (
+                                stat.S_ISREG(sst.st_mode)
+                                and sst.st_uid == euid
+                                and (sst.st_mode & 0o777) != 0o600
+                            ):
+                                os.fchmod(sfd, 0o600)
+                        except OSError:
+                            pass
+                        finally:
+                            os.close(sfd)
+                except BaseException:
+                    conn.close()
+                    raise
+            return cls(conn)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(
+                f"hermes-usage: checkpoint db unavailable ({error}); continuing read-only",
+                file=sys.stderr,
+            )
+            return None
+
+    def disable(self, reason: str) -> None:
+        if not self._disabled:
+            print(
+                f"hermes-usage: checkpoint db disabled ({reason}); continuing read-only",
+                file=sys.stderr,
+            )
+            self._disabled = True
+        self.close()
+
+    def load_store(
+        self, store_key: str, max_valid_day: dt.date
+    ) -> tuple[
+        dict[tuple[str, str, str], CheckpointBaseline],
+        dict[tuple[str, str, str], dict[dt.date, int]],
+    ] | None:
+        if self.disabled or self._conn is None:
+            return None
+        baselines: dict[tuple[str, str, str], CheckpointBaseline] = {}
+        deltas: dict[tuple[str, str, str], dict[dt.date, int]] = {}
+        try:
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT session_id, model, task, input_tokens, output_tokens,"
+                " cache_read_tokens, cache_write_tokens, reasoning_tokens,"
+                " total_tokens, calls, estimated_cost_usd, actual_cost_usd"
+                " FROM row_baselines WHERE store_key = ?",
+                (store_key,),
+            )
+            for row in cur:
+                baselines[(str(row[0]), str(row[1]), str(row[2]))] = (
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                    row[7],
+                    int(row[8] or 0),
+                    row[9],
+                    row[10],
+                    row[11],
+                )
+            cur.execute(
+                "SELECT session_id, model, task, day, total_tokens"
+                " FROM daily_deltas WHERE store_key = ?",
+                (store_key,),
+            )
+            for row in cur:
+                day_obj = parse_iso_day(row[3])
+                if day_obj is None or not is_valid_calendar_day(day_obj, max_valid_day):
+                    continue
+                tok = row[4]
+                if isinstance(tok, int) and not isinstance(tok, bool) and tok > 0:
+                    key = (str(row[0]), str(row[1]), str(row[2]))
+                    day_map = deltas.get(key)
+                    if day_map is None:
+                        day_map = {}
+                        deltas[key] = day_map
+                    day_map[day_obj] = tok
+            cur.close()
+            return baselines, deltas
+        except sqlite3.Error as error:
+            self.disable(f"read failed: {error}")
+            return None
+
+    def commit_updates(
+        self,
+        baseline_upserts: list[tuple[Any, ...]],
+        delta_upserts: list[tuple[Any, ...]],
+        delta_deletes: list[tuple[str, str, str, str]],
+        prune_before_day: str,
+    ) -> bool:
+        if self.disabled or self._conn is None:
+            return False
+        if not baseline_upserts and not delta_upserts and not delta_deletes:
+            if self._pruned:
+                return True
+            try:
+                has_expired = self._conn.execute(
+                    "SELECT 1 FROM daily_deltas WHERE day < ? LIMIT 1",
+                    (prune_before_day,),
+                ).fetchone()
+            except sqlite3.Error as error:
+                self.disable(f"prune check failed: {error}")
+                return False
+            if has_expired is None:
+                self._pruned = True
+                return True
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if delta_deletes:
+                    self._conn.executemany(
+                        "DELETE FROM daily_deltas"
+                        " WHERE store_key = ? AND session_id = ? AND model = ? AND task = ?",
+                        delta_deletes,
+                    )
+                if baseline_upserts:
+                    self._conn.executemany(
+                        "INSERT INTO row_baselines ("
+                        "store_key, session_id, model, task,"
+                        " input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,"
+                        " reasoning_tokens, total_tokens, calls,"
+                        " estimated_cost_usd, actual_cost_usd, updated_at"
+                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                        " ON CONFLICT(store_key, session_id, model, task) DO UPDATE SET"
+                        " input_tokens = excluded.input_tokens,"
+                        " output_tokens = excluded.output_tokens,"
+                        " cache_read_tokens = excluded.cache_read_tokens,"
+                        " cache_write_tokens = excluded.cache_write_tokens,"
+                        " reasoning_tokens = excluded.reasoning_tokens,"
+                        " total_tokens = excluded.total_tokens,"
+                        " calls = excluded.calls,"
+                        " estimated_cost_usd = excluded.estimated_cost_usd,"
+                        " actual_cost_usd = excluded.actual_cost_usd,"
+                        " updated_at = excluded.updated_at",
+                        baseline_upserts,
+                    )
+                if delta_upserts:
+                    self._conn.executemany(
+                        "INSERT INTO daily_deltas ("
+                        "store_key, session_id, model, task, day,"
+                        " total_tokens, input_tokens, output_tokens, cache_read_tokens,"
+                        " cache_write_tokens, reasoning_tokens, calls,"
+                        " estimated_cost_usd, actual_cost_usd, last_observed_at"
+                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                        " ON CONFLICT(store_key, session_id, model, task, day) DO UPDATE SET"
+                        " total_tokens = daily_deltas.total_tokens + excluded.total_tokens,"
+                        " input_tokens = daily_deltas.input_tokens + excluded.input_tokens,"
+                        " output_tokens = daily_deltas.output_tokens + excluded.output_tokens,"
+                        " cache_read_tokens = daily_deltas.cache_read_tokens + excluded.cache_read_tokens,"
+                        " cache_write_tokens = daily_deltas.cache_write_tokens + excluded.cache_write_tokens,"
+                        " reasoning_tokens = daily_deltas.reasoning_tokens + excluded.reasoning_tokens,"
+                        " calls = daily_deltas.calls + excluded.calls,"
+                        " estimated_cost_usd = daily_deltas.estimated_cost_usd + excluded.estimated_cost_usd,"
+                        " actual_cost_usd = daily_deltas.actual_cost_usd + excluded.actual_cost_usd,"
+                        " last_observed_at = CASE"
+                        " WHEN excluded.last_observed_at > daily_deltas.last_observed_at"
+                        " THEN excluded.last_observed_at"
+                        " ELSE daily_deltas.last_observed_at END",
+                        delta_upserts,
+                    )
+                if not self._pruned:
+                    self._conn.execute(
+                        "DELETE FROM daily_deltas WHERE day < ?",
+                        (prune_before_day,),
+                    )
+                    self._pruned = True
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            return True
+        except sqlite3.Error as error:
+            self.disable(f"commit failed: {error}")
+            return False
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+            self._conn = None
 
 
 def columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -872,6 +1225,8 @@ class Accumulator:
         self.has_usage_section = False
         self.has_observed_tokens = False
         self.has_today_sessions = False
+        self.checkpoint_multiday_used = 0
+        self.checkpoint_multiday_fallback = 0
 
     def add_warning(self, code: str) -> None:
         if len(self.warnings) < MAX_WARNINGS or code in self.warnings:
@@ -1085,6 +1440,8 @@ class Accumulator:
         self.has_usage_section = self.has_usage_section or other.has_usage_section
         self.has_observed_tokens = self.has_observed_tokens or other.has_observed_tokens
         self.has_today_sessions = self.has_today_sessions or other.has_today_sessions
+        self.checkpoint_multiday_used += other.checkpoint_multiday_used
+        self.checkpoint_multiday_fallback += other.checkpoint_multiday_fallback
 
 
 def fold_scaled_today_models(
@@ -1724,6 +2081,8 @@ def message_day_weights(
     session_ids: Iterable[str],
     acc: Accumulator | None = None,
     now_epoch: float | None = None,
+    *,
+    model_weights_out: dict[tuple[str, str], dict[dt.date, int]] | None = None,
 ) -> dict[str, dict[dt.date, int]]:
     """Assistant messages per session per local day — the activity shape used
     to place a session's token counters on the calendar.
@@ -1732,6 +2091,10 @@ def message_day_weights(
     hu_valid_day/clean_epoch against [0, now_epoch + FUTURE_SKEW_TOLERANCE_SECONDS]
     BEFORE counting weights (R4 #4, R5 #3), excludes _compressed_summary rows when
     present, and charges excluded groups to MAX_DAY_GROUPS (R2 #7).
+
+    When `model_weights_out` is provided and `messages` has a `model` column,
+    also populates per-(session_id, clean_model) day weights in the same query
+    so multi-model sessions don't bleed tokens across models' active days.
     """
     ids = list(dict.fromkeys(s for value in session_ids if value is not None and (s := str(value))))
     if not ids:
@@ -1751,12 +2114,14 @@ def message_day_weights(
         if "_compressed_summary" in msg_cols
         else ""
     )
+    use_model_col = model_weights_out is not None and "model" in msg_cols
 
     _register_sql_helpers(conn)
     reference_now = now_epoch if now_epoch is not None else dt.datetime.now().timestamp()
     max_valid_day = dt.date.fromtimestamp(reference_now)
 
     weights: dict[str, dict[dt.date, int]] = {}
+    session_models: dict[str, set[str]] = {}
     groups = 0
     for start in range(0, len(ids), 400):
         remaining = MAX_DAY_GROUPS - groups
@@ -1769,15 +2134,27 @@ def message_day_weights(
         placeholders = ",".join("?" for _ in chunk)
         last_session: str | None = None
         try:
-            rows = conn.execute(
-                "SELECT session_id AS session_id,"
-                " hu_valid_day(timestamp, ?) AS day,"
-                " COUNT(*) AS messages"
-                f" FROM messages WHERE role = 'assistant'{compressed} AND session_id IN ({placeholders})"
-                " GROUP BY session_id, day"
-                f" ORDER BY session_id, day LIMIT {remaining + 1}",
-                [reference_now, *chunk],
-            )
+            if use_model_col:
+                rows = conn.execute(
+                    "SELECT session_id AS session_id,"
+                    " model AS model,"
+                    " hu_valid_day(timestamp, ?) AS day,"
+                    " COUNT(*) AS messages"
+                    f" FROM messages WHERE role = 'assistant'{compressed} AND session_id IN ({placeholders})"
+                    " GROUP BY session_id, model, day"
+                    f" ORDER BY session_id, day, model LIMIT {remaining + 1}",
+                    [reference_now, *chunk],
+                )
+            else:
+                rows = conn.execute(
+                    "SELECT session_id AS session_id,"
+                    " hu_valid_day(timestamp, ?) AS day,"
+                    " COUNT(*) AS messages"
+                    f" FROM messages WHERE role = 'assistant'{compressed} AND session_id IN ({placeholders})"
+                    " GROUP BY session_id, day"
+                    f" ORDER BY session_id, day LIMIT {remaining + 1}",
+                    [reference_now, *chunk],
+                )
             for row in rows:
                 session = str(row["session_id"])
                 last_session = session
@@ -1787,6 +2164,9 @@ def message_day_weights(
                         acc.add_warning("usage_rows_capped")
                     # Discard partial weight set for the session cut short by the cap.
                     weights.pop(session, None)
+                    if use_model_col and model_weights_out is not None:
+                        for cm in session_models.pop(session, ()):
+                            model_weights_out.pop((session, cm), None)
                     return weights
                 groups += 1
                 day = parse_iso_day(row["day"])
@@ -1795,11 +2175,24 @@ def message_day_weights(
                         acc.truncated = True
                         acc.add_warning("invalid_timestamp")
                     continue
+                cnt = int(row["messages"] or 0)
                 bucket = weights.setdefault(session, {})
-                bucket[day] = bucket.get(day, 0) + int(row["messages"] or 0)
+                bucket[day] = bucket.get(day, 0) + cnt
+                if use_model_col and model_weights_out is not None:
+                    raw_m = row["model"]
+                    if raw_m is not None:
+                        raw_s = raw_m if type(raw_m) is str else str(raw_m)
+                        if raw_s.strip():
+                            cm = clean_model_name(raw_s)
+                            session_models.setdefault(session, set()).add(cm)
+                            m_bucket = model_weights_out.setdefault((session, cm), {})
+                            m_bucket[day] = m_bucket.get(day, 0) + cnt
         except sqlite3.Error as error:
             if last_session is not None:
                 weights.pop(last_session, None)
+                if use_model_col and model_weights_out is not None:
+                    for cm in session_models.pop(last_session, ()):
+                        model_weights_out.pop((last_session, cm), None)
             _record_sqlite_error(acc, error, "messages day weights")
             return weights
     return weights
@@ -2027,12 +2420,15 @@ def _scan_usage_source(
     source_cols: set[str],
     legacy_sessions: bool,
     can_use_message_weights: bool,
+    has_message_model_col: bool = False,
     anchor_today: dt.date,
     anchor_now: float,
     recent_start: dt.date,
     recent_bounds_info: tuple[
         tuple[tuple[dt.date, float, float, int, int, int, int], ...], int
     ],
+    checkpoint_store: CheckpointStore | None = None,
+    store_key: str = "",
 ) -> bool:
     """Stream usage rows sequentially without SQL ORDER BY (#6.2), aggregating
     all-time totals in-flight and buffering only multi-day rows overlapping
@@ -2110,12 +2506,34 @@ def _scan_usage_source(
     # Lightweight buffer ONLY for multi-day token rows overlapping [recent_start, anchor_today]
     # when `messages` is available to supply message_day_weights().
     buffered_multiday: list[
-        tuple[str, str, int, bool, float, float, dt.date, dt.date]
+        tuple[str, str, str, int, bool, float, float, dt.date, dt.date]
     ] = []
     # Compact in-flight aggregation for undated rows (O(sessions * models), never buffers raw rows).
-    pending_undated_tokens: dict[str, dict[str, int]] = {}
+    pending_undated_tokens: dict[str, dict[tuple[str, str], int]] = {}
     pending_undated_observed_sessions: set[str] = set()
     pending_undated_missing_sessions: set[str] = set()
+
+    # Optional local delta-checkpointing state (only active for session_model_usage with --checkpoint-db).
+    cp_active = (
+        not legacy_sessions
+        and checkpoint_store is not None
+        and not checkpoint_store.disabled
+        and bool(store_key)
+    )
+    cp_baselines: dict[tuple[str, str, str], CheckpointBaseline] = {}
+    cp_deltas: dict[tuple[str, str, str], dict[dt.date, int]] = {}
+    cp_baseline_upserts: list[tuple[Any, ...]] = []
+    cp_delta_upserts: list[tuple[Any, ...]] = []
+    cp_delta_deletes: list[tuple[str, str, str, str]] = []
+    seen_cp_keys: set[tuple[str, str, str]] = set()
+    dup_cp_keys: set[tuple[str, str, str]] = set()
+    today_str = day_string(anchor_today)
+    if cp_active and checkpoint_store is not None:
+        loaded = checkpoint_store.load_store(store_key, dt.date.fromtimestamp(anchor_now))
+        if loaded is None:
+            cp_active = False
+        else:
+            cp_baselines, cp_deltas = loaded
 
     seen = 0
     usage_capped = False
@@ -2201,10 +2619,10 @@ def _scan_usage_source(
     stage_add_active = stage.add_active_interval
 
     # Bounded raw-string caches (str keys only so 1/1.0/True never collide; None kept separately).
-    model_cache: dict[str, tuple[str, dict[str, int | None], set[str]]] = {}
-    none_model_entry: tuple[str, dict[str, int | None], set[str]] | None = None
-    task_cache: dict[str, dict[str, Any]] = {}
-    none_task_bucket: dict[str, Any] | None = None
+    model_cache: dict[str, tuple[str, str, dict[str, int | None], set[str]]] = {}
+    none_model_entry: tuple[str, str, dict[str, int | None], set[str]] | None = None
+    task_cache: dict[str, tuple[str, dict[str, Any]]] = {}
+    none_task_entry: tuple[str, dict[str, Any]] | None = None
     provider_cache: dict[str, tuple[str, dict[str, Any]]] = {}
     none_provider_entry: tuple[str, dict[str, Any]] | None = None
 
@@ -2277,13 +2695,14 @@ def _scan_usage_source(
                         task_raw,
                     ) = row
 
-                # Resolve model name + (target_bucket, missing_set) with bounded cache.
+                # Resolve model name + (clean_m, target_bucket, missing_set) with bounded cache.
                 if type(model_raw) is str:
                     m_entry = model_cache.get(model_raw)
                     if m_entry is not None:
-                        b_model, target_bucket, missing_set = m_entry
+                        b_model, clean_m, target_bucket, missing_set = m_entry
                     else:
-                        b_model = _clean_model_name(model_raw)
+                        clean_m = _clean_model_name(model_raw)
+                        b_model = clean_m
                         if b_model not in tokens_by_model and len(tokens_by_model) >= _max_tracked:
                             b_model = "other"
                             stage.truncated = True
@@ -2297,12 +2716,13 @@ def _scan_usage_source(
                             missing_set = set()
                             model_missing[b_model] = missing_set
                         if len(model_cache) < _max_tracked:
-                            model_cache[model_raw] = (b_model, target_bucket, missing_set)
+                            model_cache[model_raw] = (b_model, clean_m, target_bucket, missing_set)
                 elif model_raw is None:
                     if none_model_entry is not None:
-                        b_model, target_bucket, missing_set = none_model_entry
+                        b_model, clean_m, target_bucket, missing_set = none_model_entry
                     else:
-                        b_model = "unknown"
+                        clean_m = "unknown"
+                        b_model = clean_m
                         if b_model not in tokens_by_model and len(tokens_by_model) >= _max_tracked:
                             b_model = "other"
                             stage.truncated = True
@@ -2315,9 +2735,10 @@ def _scan_usage_source(
                         if missing_set is None:
                             missing_set = set()
                             model_missing[b_model] = missing_set
-                        none_model_entry = (b_model, target_bucket, missing_set)
+                        none_model_entry = (b_model, clean_m, target_bucket, missing_set)
                 else:
-                    b_model = _clean_model_name(model_raw)
+                    clean_m = _clean_model_name(model_raw)
+                    b_model = clean_m
                     if b_model not in tokens_by_model and len(tokens_by_model) >= _max_tracked:
                         b_model = "other"
                         stage.truncated = True
@@ -2457,10 +2878,11 @@ def _scan_usage_source(
 
                 # Resolve task detail bucket with bounded cache.
                 if task_raw is None:
-                    if none_task_bucket is not None:
-                        task_bucket = none_task_bucket
+                    if none_task_entry is not None:
+                        cp_task, task_bucket = none_task_entry
                     else:
-                        t_key = "unknown"
+                        cp_task = "unknown"
+                        t_key = cp_task
                         if t_key not in task_details and len(task_details) >= _max_tracked:
                             t_key = "other"
                             stage.truncated = True
@@ -2469,11 +2891,14 @@ def _scan_usage_source(
                         if task_bucket is None:
                             task_bucket = _new_detail()
                             task_details[t_key] = task_bucket
-                        none_task_bucket = task_bucket
+                        none_task_entry = (cp_task, task_bucket)
                 elif type(task_raw) is str:
-                    task_bucket = task_cache.get(task_raw)
-                    if task_bucket is None:
-                        t_key = _clean_model_name(task_raw or "ordinary")[:64].strip() or "unknown"
+                    t_entry = task_cache.get(task_raw)
+                    if t_entry is not None:
+                        cp_task, task_bucket = t_entry
+                    else:
+                        cp_task = _clean_model_name(task_raw or "ordinary")[:64].strip() or "unknown"
+                        t_key = cp_task
                         if t_key not in task_details and len(task_details) >= _max_tracked:
                             t_key = "other"
                             stage.truncated = True
@@ -2483,9 +2908,10 @@ def _scan_usage_source(
                             task_bucket = _new_detail()
                             task_details[t_key] = task_bucket
                         if len(task_cache) < _max_tracked:
-                            task_cache[task_raw] = task_bucket
+                            task_cache[task_raw] = (cp_task, task_bucket)
                 else:
-                    t_key = _clean_model_name(task_raw or "ordinary")[:64].strip() or "unknown"
+                    cp_task = _clean_model_name(task_raw or "ordinary")[:64].strip() or "unknown"
+                    t_key = cp_task
                     if t_key not in task_details and len(task_details) >= _max_tracked:
                         t_key = "other"
                         stage.truncated = True
@@ -2760,6 +3186,178 @@ def _scan_usage_source(
                     elif row_first_day is None and row_last_day is None:
                         span_start = span_end = None
 
+                cp_key: tuple[str, str, str] | None = None
+                if cp_active:
+                    cp_sid = sid_raw if type(sid_raw) is str else str(sid_raw or "")
+                    if cp_sid:
+                        cp_key = (cp_sid, clean_m, cp_task)
+                        if cp_key in seen_cp_keys:
+                            dup_cp_keys.add(cp_key)
+                        else:
+                            seen_cp_keys.add(cp_key)
+                            cur_total = total_int if row_has_tokens else 0
+                            prev = cp_baselines.get(cp_key)
+                            if prev is None:
+                                cp_baseline_upserts.append(
+                                    (
+                                        store_key,
+                                        cp_sid,
+                                        clean_m,
+                                        cp_task,
+                                        input_tokens,
+                                        output_tokens,
+                                        cache_read,
+                                        cache_write,
+                                        reasoning_tokens,
+                                        cur_total,
+                                        parsed_calls,
+                                        parsed_est_cost,
+                                        parsed_act_cost,
+                                        anchor_now,
+                                    )
+                                )
+                                # Only seed today's daily_deltas for strictly brand-new same-day-today
+                                # rows (first_seen == last_seen == anchor_today). Pre-existing historical
+                                # rows (earlier or multi-day) record baseline ONLY and never dump into today.
+                                if (
+                                    row_has_tokens
+                                    and cur_total > 0
+                                    and row_first_day == anchor_today
+                                    and row_last_day == anchor_today
+                                ):
+                                    cp_delta_upserts.append(
+                                        (
+                                            store_key,
+                                            cp_sid,
+                                            clean_m,
+                                            cp_task,
+                                            today_str,
+                                            cur_total,
+                                            input_tokens or 0,
+                                            output_tokens or 0,
+                                            cache_read or 0,
+                                            cache_write or 0,
+                                            reasoning_tokens or 0,
+                                            parsed_calls or 0,
+                                            parsed_est_cost or 0.0,
+                                            parsed_act_cost or 0.0,
+                                            anchor_now,
+                                        )
+                                    )
+                                    day_map = cp_deltas.get(cp_key)
+                                    if day_map is None:
+                                        day_map = {}
+                                        cp_deltas[cp_key] = day_map
+                                    day_map[anchor_today] = day_map.get(anchor_today, 0) + cur_total
+                            else:
+                                (
+                                    p_in,
+                                    p_out,
+                                    p_cr,
+                                    p_cw,
+                                    p_reas,
+                                    p_total,
+                                    p_calls,
+                                    p_est,
+                                    p_act,
+                                ) = prev
+                                decreased = (
+                                    cur_total < p_total
+                                    or (input_tokens is not None and p_in is not None and input_tokens < p_in)
+                                    or (output_tokens is not None and p_out is not None and output_tokens < p_out)
+                                    or (cache_read is not None and p_cr is not None and cache_read < p_cr)
+                                    or (cache_write is not None and p_cw is not None and cache_write < p_cw)
+                                    or (reasoning_tokens is not None and p_reas is not None and reasoning_tokens < p_reas)
+                                    or (parsed_calls is not None and p_calls is not None and parsed_calls < p_calls)
+                                    or (parsed_est_cost is not None and p_est is not None and parsed_est_cost + 1e-9 < p_est)
+                                    or (parsed_act_cost is not None and p_act is not None and parsed_act_cost + 1e-9 < p_act)
+                                )
+                                if decreased:
+                                    cp_baseline_upserts.append(
+                                        (
+                                            store_key,
+                                            cp_sid,
+                                            clean_m,
+                                            cp_task,
+                                            input_tokens,
+                                            output_tokens,
+                                            cache_read,
+                                            cache_write,
+                                            reasoning_tokens,
+                                            cur_total,
+                                            parsed_calls,
+                                            parsed_est_cost,
+                                            parsed_act_cost,
+                                            anchor_now,
+                                        )
+                                    )
+                                    cp_delta_deletes.append((store_key, cp_sid, clean_m, cp_task))
+                                    cp_deltas.pop(cp_key, None)
+                                else:
+                                    d_total = cur_total - p_total if cur_total > p_total else 0
+                                    d_in = (input_tokens - (p_in or 0)) if (input_tokens is not None and input_tokens > (p_in or 0)) else 0
+                                    d_out = (output_tokens - (p_out or 0)) if (output_tokens is not None and output_tokens > (p_out or 0)) else 0
+                                    d_cr = (cache_read - (p_cr or 0)) if (cache_read is not None and cache_read > (p_cr or 0)) else 0
+                                    d_cw = (cache_write - (p_cw or 0)) if (cache_write is not None and cache_write > (p_cw or 0)) else 0
+                                    d_reas = (reasoning_tokens - (p_reas or 0)) if (reasoning_tokens is not None and reasoning_tokens > (p_reas or 0)) else 0
+                                    d_calls = (parsed_calls - (p_calls or 0)) if (parsed_calls is not None and parsed_calls > (p_calls or 0)) else 0
+                                    d_est = (parsed_est_cost - (p_est or 0.0)) if (parsed_est_cost is not None and parsed_est_cost > (p_est or 0.0) + 1e-12) else 0.0
+                                    d_act = (parsed_act_cost - (p_act or 0.0)) if (parsed_act_cost is not None and parsed_act_cost > (p_act or 0.0) + 1e-12) else 0.0
+                                    if (
+                                        d_total > 0
+                                        or d_in > 0
+                                        or d_out > 0
+                                        or d_cr > 0
+                                        or d_cw > 0
+                                        or d_reas > 0
+                                        or d_calls > 0
+                                        or d_est > 0.0
+                                        or d_act > 0.0
+                                    ):
+                                        cp_baseline_upserts.append(
+                                            (
+                                                store_key,
+                                                cp_sid,
+                                                clean_m,
+                                                cp_task,
+                                                input_tokens,
+                                                output_tokens,
+                                                cache_read,
+                                                cache_write,
+                                                reasoning_tokens,
+                                                cur_total,
+                                                parsed_calls,
+                                                parsed_est_cost,
+                                                parsed_act_cost,
+                                                anchor_now,
+                                            )
+                                        )
+                                        cp_delta_upserts.append(
+                                            (
+                                                store_key,
+                                                cp_sid,
+                                                clean_m,
+                                                cp_task,
+                                                today_str,
+                                                d_total,
+                                                d_in,
+                                                d_out,
+                                                d_cr,
+                                                d_cw,
+                                                d_reas,
+                                                d_calls,
+                                                d_est,
+                                                d_act,
+                                                anchor_now,
+                                            )
+                                        )
+                                        if d_total > 0:
+                                            day_map = cp_deltas.get(cp_key)
+                                            if day_map is None:
+                                                day_map = {}
+                                                cp_deltas[cp_key] = day_map
+                                            day_map[anchor_today] = day_map.get(anchor_today, 0) + d_total
+
                 if not row_has_tokens:
                     # Cost-only / missing-token row (including reasoning-only with NULL core/cache):
                     # track per-day missing token coverage without fabricating zero tokens or
@@ -2825,71 +3423,83 @@ def _scan_usage_source(
                                 if len(seen_active_days) < 16384:
                                     seen_active_days.add(row_last_day)
                                 stage_add_active(row_last_day, row_last_day)
-                    elif (
-                        can_use_message_weights
-                        and (session := (sid_raw if type(sid_raw) is str else str(sid_raw or "")))
-                        and _need_session_weights(session)
-                    ):
-                        # Multi-day row overlapping [recent_start, anchor_today]: defer to message_day_weights().
-                        buffered_multiday.append(
-                            (
-                                session,
-                                b_model,
-                                total_int,
-                                row_has_missing_component,
-                                span_start,
-                                span_end,
-                                row_first_day,
-                                row_last_day,
-                            )
-                        )
                     else:
-                        # Inlined span fallback directly into fixed recent-day arrays (exact IEEE-754 binary ratio).
-                        if total_int > 0:
-                            if row_first_day not in seen_active_days:
-                                if len(seen_active_days) < 16384:
-                                    seen_active_days.add(row_first_day)
-                                stage_add_active(row_first_day, row_first_day)
-                            if row_last_day not in seen_active_days:
-                                if len(seen_active_days) < 16384:
-                                    seen_active_days.add(row_last_day)
-                                stage_add_active(row_last_day, row_last_day)
+                        # Multi-day row overlapping [recent_start, anchor_today].
+                        # Apply exact recorded local delta checkpoints FIRST when available and consistent,
+                        # and fall back to message weights / span ONLY for any unobserved remainder.
+                        attr_total = total_int
+                        if cp_active and cp_key is not None and cp_key not in dup_cp_keys and total_int > 0:
+                            recorded_map = cp_deltas.get(cp_key)
+                            if recorded_map:
+                                recorded_sum = sum(recorded_map.values())
+                                if 0 < recorded_sum <= total_int:
+                                    stage.checkpoint_multiday_used += 1
+                                    for d_day, d_tok in recorded_map.items():
+                                        if d_day not in seen_active_days:
+                                            if len(seen_active_days) < 16384:
+                                                seen_active_days.add(d_day)
+                                            stage_add_active(d_day, d_day)
+                                        if recent_start <= d_day <= anchor_today:
+                                            d_idx = d_day.toordinal() - recent_start_ord
+                                            recent_obs[d_idx] = True
+                                            if row_has_missing_component:
+                                                recent_miss[d_idx] = True
+                                            exact = d_tok * _share_scale
+                                            recent_totals[d_idx] += exact
+                                            recent_floors[d_idx] += exact
+                                            if d_idx == today_idx:
+                                                today_by_model[b_model] = today_by_model.get(b_model, 0) + exact
+                                                today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + exact
+                                                today_total_scaled += exact
+                                                today_total_floor += exact
+                                    attr_total = total_int - recorded_sum
+                                    if attr_total == 0:
+                                        continue
+                                    stage.checkpoint_multiday_fallback += 1
+                                else:
+                                    stage.checkpoint_multiday_fallback += 1
+                            else:
+                                stage.checkpoint_multiday_fallback += 1
 
-                        if span_end <= span_start:
-                            if recent_start <= row_first_day <= anchor_today:
-                                idx = row_first_day.toordinal() - recent_start_ord
-                                recent_obs[idx] = True
-                                if row_has_missing_component:
-                                    recent_miss[idx] = True
-                                if total_int > 0:
-                                    exact = total_int * _share_scale
-                                    recent_totals[idx] += exact
-                                    recent_floors[idx] += exact
-                                    if idx == today_idx:
-                                        today_by_model[b_model] = today_by_model.get(b_model, 0) + exact
-                                        today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + exact
-                                        today_total_scaled += exact
-                                        today_total_floor += exact
+                        if (
+                            can_use_message_weights
+                            and (session := (sid_raw if type(sid_raw) is str else str(sid_raw or "")))
+                            and _need_session_weights(session)
+                        ):
+                            # Defer unobserved remainder to message_day_weights().
+                            buffered_multiday.append(
+                                (
+                                    session,
+                                    b_model,
+                                    clean_m,
+                                    attr_total,
+                                    row_has_missing_component,
+                                    span_start,
+                                    span_end,
+                                    row_first_day,
+                                    row_last_day,
+                                )
+                            )
                         else:
-                            sn, sd = span_start.as_integer_ratio()
-                            en, ed = span_end.as_integer_ratio()
-                            sk = sd.bit_length() - 1
-                            ek = ed.bit_length() - 1
-                            common_k = sk if sk >= ek else ek
-                            if max_bound_k > common_k:
-                                common_k = max_bound_k
+                            # Inlined span fallback directly into fixed recent-day arrays (exact IEEE-754 binary ratio).
+                            if attr_total > 0:
+                                if row_first_day not in seen_active_days:
+                                    if len(seen_active_days) < 16384:
+                                        seen_active_days.add(row_first_day)
+                                    stage_add_active(row_first_day, row_first_day)
+                                if row_last_day not in seen_active_days:
+                                    if len(seen_active_days) < 16384:
+                                        seen_active_days.add(row_last_day)
+                                    stage_add_active(row_last_day, row_last_day)
 
-                            start_i = sn << (common_k - sk)
-                            end_i = en << (common_k - ek)
-                            span_i = end_i - start_i
-                            if span_i <= 0:
+                            if span_end <= span_start:
                                 if recent_start <= row_first_day <= anchor_today:
                                     idx = row_first_day.toordinal() - recent_start_ord
                                     recent_obs[idx] = True
                                     if row_has_missing_component:
                                         recent_miss[idx] = True
-                                    if total_int > 0:
-                                        exact = total_int * _share_scale
+                                    if attr_total > 0:
+                                        exact = attr_total * _share_scale
                                         recent_totals[idx] += exact
                                         recent_floors[idx] += exact
                                         if idx == today_idx:
@@ -2898,110 +3508,157 @@ def _scan_usage_source(
                                             today_total_scaled += exact
                                             today_total_floor += exact
                             else:
-                                i_lo = first_recent_idx if first_recent_idx >= 0 else (row_first_day.toordinal() - recent_start_ord)
-                                if i_lo < 0:
-                                    i_lo = 0
-                                i_hi = last_recent_idx if last_recent_idx >= 0 else (row_last_day.toordinal() - recent_start_ord)
-                                if i_hi >= n_recent:
-                                    i_hi = n_recent - 1
+                                sn, sd = span_start.as_integer_ratio()
+                                en, ed = span_end.as_integer_ratio()
+                                sk = sd.bit_length() - 1
+                                ek = ed.bit_length() - 1
+                                common_k = sk if sk >= ek else ek
+                                if max_bound_k > common_k:
+                                    common_k = max_bound_k
 
-                                total_scaled = total_int * _share_scale
-                                if (
-                                    recent_uniform
-                                    and total_scaled > 0
-                                    and i_lo < i_hi
-                                    and span_start < rb_high_f[i_lo]
-                                    and span_end > rb_low_f[i_hi]
-                                ):
-                                    # Fast O(1) path for uniform 86400s recent days:
-                                    # boundary day i_lo + O(1) difference-array range (i_lo+1..i_hi-1) + boundary day i_hi.
-                                    low_i = rb_ln[i_lo] << common_k
-                                    high_i = rb_hn[i_lo] << common_k
-                                    o_lo = start_i if start_i > low_i else low_i
-                                    q, r = divmod((high_i - o_lo) * total_scaled, span_i)
-                                    two_r = r << 1
-                                    scaled_nearest = (
-                                        q + 1 if two_r > span_i else (q if two_r < span_i else q + (q & 1))
-                                    )
-                                    recent_obs[i_lo] = True
-                                    if row_has_missing_component:
-                                        recent_miss[i_lo] = True
-                                    if scaled_nearest > 0:
-                                        recent_totals[i_lo] += scaled_nearest
-                                    if q > 0:
-                                        recent_floors[i_lo] += q
+                                start_i = sn << (common_k - sk)
+                                end_i = en << (common_k - ek)
+                                span_i = end_i - start_i
+                                if span_i <= 0:
+                                    if recent_start <= row_first_day <= anchor_today:
+                                        idx = row_first_day.toordinal() - recent_start_ord
+                                        recent_obs[idx] = True
+                                        if row_has_missing_component:
+                                            recent_miss[idx] = True
+                                        if attr_total > 0:
+                                            exact = attr_total * _share_scale
+                                            recent_totals[idx] += exact
+                                            recent_floors[idx] += exact
+                                            if idx == today_idx:
+                                                today_by_model[b_model] = today_by_model.get(b_model, 0) + exact
+                                                today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + exact
+                                                today_total_scaled += exact
+                                                today_total_floor += exact
+                                else:
+                                    i_lo = first_recent_idx if first_recent_idx >= 0 else (row_first_day.toordinal() - recent_start_ord)
+                                    if i_lo < 0:
+                                        i_lo = 0
+                                    i_hi = last_recent_idx if last_recent_idx >= 0 else (row_last_day.toordinal() - recent_start_ord)
+                                    if i_hi >= n_recent:
+                                        i_hi = n_recent - 1
 
-                                    mid_lo = i_lo + 1
-                                    if mid_lo < i_hi:
-                                        q, r = divmod((86400 << common_k) * total_scaled, span_i)
+                                    total_scaled = attr_total * _share_scale
+                                    if (
+                                        recent_uniform
+                                        and total_scaled > 0
+                                        and i_lo < i_hi
+                                        and span_start < rb_high_f[i_lo]
+                                        and span_end > rb_low_f[i_hi]
+                                    ):
+                                        # Fast O(1) path for uniform 86400s recent days:
+                                        # boundary day i_lo + O(1) difference-array range (i_lo+1..i_hi-1) + boundary day i_hi.
+                                        low_i = rb_ln[i_lo] << common_k
+                                        high_i = rb_hn[i_lo] << common_k
+                                        o_lo = start_i if start_i > low_i else low_i
+                                        q, r = divmod((high_i - o_lo) * total_scaled, span_i)
                                         two_r = r << 1
                                         scaled_nearest = (
                                             q + 1 if two_r > span_i else (q if two_r < span_i else q + (q & 1))
                                         )
-                                        recent_obs_diff[mid_lo] += 1
-                                        recent_obs_diff[i_hi] -= 1
+                                        recent_obs[i_lo] = True
                                         if row_has_missing_component:
-                                            recent_miss_diff[mid_lo] += 1
-                                            recent_miss_diff[i_hi] -= 1
+                                            recent_miss[i_lo] = True
                                         if scaled_nearest > 0:
-                                            recent_diff_tot[mid_lo] += scaled_nearest
-                                            recent_diff_tot[i_hi] -= scaled_nearest
+                                            recent_totals[i_lo] += scaled_nearest
                                         if q > 0:
-                                            recent_diff_flr[mid_lo] += q
-                                            recent_diff_flr[i_hi] -= q
+                                            recent_floors[i_lo] += q
 
-                                    low_i = rb_ln[i_hi] << common_k
-                                    high_i = rb_hn[i_hi] << common_k
-                                    o_hi = end_i if end_i < high_i else high_i
-                                    q, r = divmod((o_hi - low_i) * total_scaled, span_i)
-                                    two_r = r << 1
-                                    scaled_nearest = (
-                                        q + 1 if two_r > span_i else (q if two_r < span_i else q + (q & 1))
-                                    )
-                                    recent_obs[i_hi] = True
-                                    if row_has_missing_component:
-                                        recent_miss[i_hi] = True
-                                    if scaled_nearest > 0:
-                                        recent_totals[i_hi] += scaled_nearest
-                                    if q > 0:
-                                        recent_floors[i_hi] += q
-                                    if i_hi == today_idx:
-                                        if scaled_nearest > 0:
-                                            today_by_model[b_model] = today_by_model.get(b_model, 0) + scaled_nearest
-                                            today_total_scaled += scaled_nearest
-                                        if q > 0:
-                                            today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + q
-                                            today_total_floor += q
-                                else:
-                                    prev_dur_s = -1
-                                    prev_nearest = 0
-                                    prev_q = 0
-                                    for idx in range(i_lo, i_hi + 1):
-                                        low_f = rb_low_f[idx]
-                                        high_f = rb_high_f[idx]
-                                        if high_f <= span_start:
-                                            continue
-                                        if low_f >= span_end:
-                                            break
-                                        if total_scaled <= 0:
-                                            recent_obs[idx] = True
+                                        mid_lo = i_lo + 1
+                                        if mid_lo < i_hi:
+                                            q, r = divmod((86400 << common_k) * total_scaled, span_i)
+                                            two_r = r << 1
+                                            scaled_nearest = (
+                                                q + 1 if two_r > span_i else (q if two_r < span_i else q + (q & 1))
+                                            )
+                                            recent_obs_diff[mid_lo] += 1
+                                            recent_obs_diff[i_hi] -= 1
                                             if row_has_missing_component:
-                                                recent_miss[idx] = True
-                                            continue
+                                                recent_miss_diff[mid_lo] += 1
+                                                recent_miss_diff[i_hi] -= 1
+                                            if scaled_nearest > 0:
+                                                recent_diff_tot[mid_lo] += scaled_nearest
+                                                recent_diff_tot[i_hi] -= scaled_nearest
+                                            if q > 0:
+                                                recent_diff_flr[mid_lo] += q
+                                                recent_diff_flr[i_hi] -= q
 
-                                        if span_start <= low_f and high_f <= span_end:
-                                            dur_s = rb_dur_int[idx]
-                                            if dur_s == prev_dur_s:
-                                                scaled_nearest = prev_nearest
-                                                q = prev_q
-                                            else:
-                                                if dur_s > 0:
-                                                    overlap_i = dur_s << common_k
+                                        low_i = rb_ln[i_hi] << common_k
+                                        high_i = rb_hn[i_hi] << common_k
+                                        o_hi = end_i if end_i < high_i else high_i
+                                        q, r = divmod((o_hi - low_i) * total_scaled, span_i)
+                                        two_r = r << 1
+                                        scaled_nearest = (
+                                            q + 1 if two_r > span_i else (q if two_r < span_i else q + (q & 1))
+                                        )
+                                        recent_obs[i_hi] = True
+                                        if row_has_missing_component:
+                                            recent_miss[i_hi] = True
+                                        if scaled_nearest > 0:
+                                            recent_totals[i_hi] += scaled_nearest
+                                        if q > 0:
+                                            recent_floors[i_hi] += q
+                                        if i_hi == today_idx:
+                                            if scaled_nearest > 0:
+                                                today_by_model[b_model] = today_by_model.get(b_model, 0) + scaled_nearest
+                                                today_total_scaled += scaled_nearest
+                                            if q > 0:
+                                                today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + q
+                                                today_total_floor += q
+                                    else:
+                                        prev_dur_s = -1
+                                        prev_nearest = 0
+                                        prev_q = 0
+                                        for idx in range(i_lo, i_hi + 1):
+                                            low_f = rb_low_f[idx]
+                                            high_f = rb_high_f[idx]
+                                            if high_f <= span_start:
+                                                continue
+                                            if low_f >= span_end:
+                                                break
+                                            if total_scaled <= 0:
+                                                recent_obs[idx] = True
+                                                if row_has_missing_component:
+                                                    recent_miss[idx] = True
+                                                continue
+
+                                            if span_start <= low_f and high_f <= span_end:
+                                                dur_s = rb_dur_int[idx]
+                                                if dur_s == prev_dur_s:
+                                                    scaled_nearest = prev_nearest
+                                                    q = prev_q
                                                 else:
-                                                    overlap_i = (
-                                                        (rb_hn[idx] << (common_k - rb_hk[idx]))
-                                                        - (rb_ln[idx] << (common_k - rb_lk[idx]))
-                                                    )
+                                                    if dur_s > 0:
+                                                        overlap_i = dur_s << common_k
+                                                    else:
+                                                        overlap_i = (
+                                                            (rb_hn[idx] << (common_k - rb_hk[idx]))
+                                                            - (rb_ln[idx] << (common_k - rb_lk[idx]))
+                                                        )
+                                                    if overlap_i <= 0:
+                                                        continue
+                                                    q, r = divmod(overlap_i * total_scaled, span_i)
+                                                    two_r = r << 1
+                                                    if two_r > span_i:
+                                                        scaled_nearest = q + 1
+                                                    elif two_r < span_i:
+                                                        scaled_nearest = q
+                                                    else:
+                                                        scaled_nearest = q + (q & 1)
+                                                    if dur_s > 0:
+                                                        prev_dur_s = dur_s
+                                                        prev_nearest = scaled_nearest
+                                                        prev_q = q
+                                            else:
+                                                low_i = rb_ln[idx] << (common_k - rb_lk[idx])
+                                                high_i = rb_hn[idx] << (common_k - rb_hk[idx])
+                                                o_lo = start_i if start_i > low_i else low_i
+                                                o_hi = end_i if end_i < high_i else high_i
+                                                overlap_i = o_hi - o_lo
                                                 if overlap_i <= 0:
                                                     continue
                                                 q, r = divmod(overlap_i * total_scaled, span_i)
@@ -3012,41 +3669,21 @@ def _scan_usage_source(
                                                     scaled_nearest = q
                                                 else:
                                                     scaled_nearest = q + (q & 1)
-                                                if dur_s > 0:
-                                                    prev_dur_s = dur_s
-                                                    prev_nearest = scaled_nearest
-                                                    prev_q = q
-                                        else:
-                                            low_i = rb_ln[idx] << (common_k - rb_lk[idx])
-                                            high_i = rb_hn[idx] << (common_k - rb_hk[idx])
-                                            o_lo = start_i if start_i > low_i else low_i
-                                            o_hi = end_i if end_i < high_i else high_i
-                                            overlap_i = o_hi - o_lo
-                                            if overlap_i <= 0:
-                                                continue
-                                            q, r = divmod(overlap_i * total_scaled, span_i)
-                                            two_r = r << 1
-                                            if two_r > span_i:
-                                                scaled_nearest = q + 1
-                                            elif two_r < span_i:
-                                                scaled_nearest = q
-                                            else:
-                                                scaled_nearest = q + (q & 1)
 
-                                        recent_obs[idx] = True
-                                        if row_has_missing_component:
-                                            recent_miss[idx] = True
-                                        if scaled_nearest > 0:
-                                            recent_totals[idx] += scaled_nearest
-                                        if q > 0:
-                                            recent_floors[idx] += q
-                                        if idx == today_idx:
+                                            recent_obs[idx] = True
+                                            if row_has_missing_component:
+                                                recent_miss[idx] = True
                                             if scaled_nearest > 0:
-                                                today_by_model[b_model] = today_by_model.get(b_model, 0) + scaled_nearest
-                                                today_total_scaled += scaled_nearest
+                                                recent_totals[idx] += scaled_nearest
                                             if q > 0:
-                                                today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + q
-                                                today_total_floor += q
+                                                recent_floors[idx] += q
+                                            if idx == today_idx:
+                                                if scaled_nearest > 0:
+                                                    today_by_model[b_model] = today_by_model.get(b_model, 0) + scaled_nearest
+                                                    today_total_scaled += scaled_nearest
+                                                if q > 0:
+                                                    today_by_model_floor[b_model] = today_by_model_floor.get(b_model, 0) + q
+                                                    today_total_floor += q
                 elif (
                     can_use_message_weights
                     and (session := (sid_raw if type(sid_raw) is str else str(sid_raw or "")))
@@ -3061,7 +3698,8 @@ def _scan_usage_source(
                         if model_map is None:
                             model_map = {}
                             pending_undated_tokens[session] = model_map
-                        model_map[b_model] = model_map.get(b_model, 0) + total_int
+                        m_pair = (b_model, clean_m)
+                        model_map[m_pair] = model_map.get(m_pair, 0) + total_int
                 else:
                     # Undated usage row with no message-day evidence (or session cap reached):
                     # retain in historical totals only and mark daily coverage incomplete.
@@ -3127,31 +3765,62 @@ def _scan_usage_source(
             stage.details["tokens"] = 0
 
     # Resolve deferred multi-day overlapping rows and undated rows via message_day_weights().
-    weights_by_session = (
-        message_day_weights(conn, list(sessions_needing_weights), stage, now_epoch=anchor_now)
-        if (can_use_message_weights and sessions_needing_weights)
-        else {}
-    )
+    model_weights_by_session: dict[tuple[str, str], dict[dt.date, int]] = {}
+    if can_use_message_weights and sessions_needing_weights:
+        if has_message_model_col:
+            weights_by_session = message_day_weights(
+                conn,
+                list(sessions_needing_weights),
+                stage,
+                now_epoch=anchor_now,
+                model_weights_out=model_weights_by_session,
+            )
+        else:
+            weights_by_session = message_day_weights(
+                conn,
+                list(sessions_needing_weights),
+                stage,
+                now_epoch=anchor_now,
+            )
+    else:
+        weights_by_session = {}
 
-    session_weight_index: dict[
-        str, tuple[list[dt.date], list[int], list[tuple[dt.date, int]]]
-    ] = {}
-    for sid, day_map in weights_by_session.items():
+    def _build_weight_index(
+        day_map: dict[dt.date, int],
+    ) -> tuple[list[dt.date], list[int], list[tuple[dt.date, int]]] | None:
         items = sorted((d, c) for d, c in day_map.items() if c > 0)
         if not items:
-            continue
+            return None
         s_days = [d for d, _ in items]
         prefix = [0]
         for _, c in items:
             prefix.append(prefix[-1] + c)
         recent_items = [(d, c) for d, c in items if recent_start <= d <= anchor_today]
-        session_weight_index[sid] = (s_days, prefix, recent_items)
+        return (s_days, prefix, recent_items)
+
+    session_weight_index: dict[
+        str, tuple[list[dt.date], list[int], list[tuple[dt.date, int]]]
+    ] = {}
+    for sid, day_map in weights_by_session.items():
+        built = _build_weight_index(day_map)
+        if built is not None:
+            session_weight_index[sid] = built
+
+    model_weight_index: dict[
+        tuple[str, str], tuple[list[dt.date], list[int], list[tuple[dt.date, int]]]
+    ] = {}
+    for key, day_map in model_weights_by_session.items():
+        built = _build_weight_index(day_map)
+        if built is not None:
+            model_weight_index[key] = built
 
     session_active_spans: dict[str, list[tuple[int, int]]] = {}
+    model_active_spans: dict[tuple[str, str], list[tuple[int, int]]] = {}
 
     for (
         session,
         model,
+        clean_m_row,
         total_int,
         row_has_missing_component,
         span_start,
@@ -3159,47 +3828,67 @@ def _scan_usage_source(
         row_first_day,
         row_last_day,
     ) in buffered_multiday:
-        idx = session_weight_index.get(session)
-        if idx is not None:
-            s_days, prefix, recent_items = idx
-            lo = bisect.bisect_left(s_days, row_first_day)
-            hi = bisect.bisect_right(s_days, row_last_day)
-            weight_total = prefix[hi] - prefix[lo]
-            # For multi-day rows (row_first_day < row_last_day), require
-            # assistant-message evidence on BOTH boundary days; otherwise
-            # fall back to span attribution so Day 2 (last_seen) is never
-            # zeroed out when messages only exist on Day 1.
-            boundary_covered = (
-                lo < hi
-                and s_days[lo] == row_first_day
-                and s_days[hi - 1] == row_last_day
-            )
-            if weight_total > 0 and boundary_covered:
-                if total_int > 0:
+        # Prefer per-(session_id, model) assistant-message weights when non-empty in range;
+        # otherwise fall back to session-wide assistant-message weights. Any usable assistant
+        # messages inside [row_first_day, row_last_day] are used (even if one boundary day
+        # lacks an assistant reply, e.g. 23:59 -> 00:01) rather than smearing uniformly.
+        chosen_idx: tuple[list[dt.date], list[int], list[tuple[dt.date, int]]] | None = None
+        chosen_model_key: tuple[str, str] | None = None
+        lo = hi = weight_total = 0
+
+        m_key = (session, clean_m_row)
+        m_idx = model_weight_index.get(m_key)
+        if m_idx is not None:
+            m_days, m_prefix, _ = m_idx
+            m_lo = bisect.bisect_left(m_days, row_first_day)
+            m_hi = bisect.bisect_right(m_days, row_last_day)
+            m_wt = m_prefix[m_hi] - m_prefix[m_lo]
+            if m_lo < m_hi and m_wt > 0:
+                chosen_idx = m_idx
+                chosen_model_key = m_key
+                lo, hi, weight_total = m_lo, m_hi, m_wt
+
+        if chosen_idx is None:
+            s_idx = session_weight_index.get(session)
+            if s_idx is not None:
+                s_days, s_prefix, _ = s_idx
+                s_lo = bisect.bisect_left(s_days, row_first_day)
+                s_hi = bisect.bisect_right(s_days, row_last_day)
+                s_wt = s_prefix[s_hi] - s_prefix[s_lo]
+                if s_lo < s_hi and s_wt > 0:
+                    chosen_idx = s_idx
+                    lo, hi, weight_total = s_lo, s_hi, s_wt
+
+        if chosen_idx is not None:
+            _, _, recent_items = chosen_idx
+            if total_int > 0:
+                if chosen_model_key is not None:
+                    model_active_spans.setdefault(chosen_model_key, []).append((lo, hi))
+                else:
                     session_active_spans.setdefault(session, []).append((lo, hi))
-                single_day = (hi - lo == 1)
-                for d, count in recent_items:
-                    if row_first_day <= d <= row_last_day:
-                        stage.days_with_observed_tokens.add(d)
-                        if row_has_missing_component:
-                            stage.days_with_missing_tokens.add(d)
-                        if total_int > 0:
-                            if single_day:
-                                scaled_share = total_int * SHARE_SCALE
-                                floor_share = scaled_share
-                            else:
-                                num = total_int * count * SHARE_SCALE
-                                scaled_share = (num + weight_total // 2) // weight_total
-                                floor_share = num // weight_total
-                            stage.add_day(
-                                d,
-                                scaled_share,
-                                keep_daily_total=True,
-                                floor_scaled_tokens=floor_share,
-                            )
-                            if d == anchor_today:
-                                stage.add_today_model(model, scaled_share, floor_scaled_tokens=floor_share)
-                continue
+            single_day = (hi - lo == 1)
+            for d, count in recent_items:
+                if row_first_day <= d <= row_last_day:
+                    stage.days_with_observed_tokens.add(d)
+                    if row_has_missing_component:
+                        stage.days_with_missing_tokens.add(d)
+                    if total_int > 0:
+                        if single_day:
+                            scaled_share = total_int * SHARE_SCALE
+                            floor_share = scaled_share
+                        else:
+                            num = total_int * count * SHARE_SCALE
+                            scaled_share = (num + weight_total // 2) // weight_total
+                            floor_share = num // weight_total
+                        stage.add_day(
+                            d,
+                            scaled_share,
+                            keep_daily_total=True,
+                            floor_scaled_tokens=floor_share,
+                        )
+                        if d == anchor_today:
+                            stage.add_today_model(model, scaled_share, floor_scaled_tokens=floor_share)
+            continue
         _apply_span_fallback(
             stage,
             model,
@@ -3222,17 +3911,24 @@ def _scan_usage_source(
             stage.add_warning("invalid_timestamp")
             continue
         s_days, prefix, recent_items = idx
-        weight_total = prefix[-1]
-        single_day = (len(s_days) == 1)
         for d, _ in recent_items:
             stage.days_with_observed_tokens.add(d)
         model_totals = pending_undated_tokens.get(session)
         if model_totals:
-            session_active_spans.setdefault(session, []).append((0, len(s_days)))
-            for model_name, summed_total in sorted(model_totals.items()):
+            for (model_name, clean_m_row), summed_total in sorted(model_totals.items()):
                 if summed_total <= 0:
                     continue
-                for d, count in recent_items:
+                m_key = (session, clean_m_row)
+                m_idx = model_weight_index.get(m_key)
+                if m_idx is not None:
+                    u_days, u_prefix, u_recent = m_idx
+                    model_active_spans.setdefault(m_key, []).append((0, len(u_days)))
+                else:
+                    u_days, u_prefix, u_recent = s_days, prefix, recent_items
+                    session_active_spans.setdefault(session, []).append((0, len(u_days)))
+                weight_total = u_prefix[-1]
+                single_day = (len(u_days) == 1)
+                for d, count in u_recent:
                     if single_day:
                         scaled_share = summed_total * SHARE_SCALE
                         floor_share = scaled_share
@@ -3259,12 +3955,27 @@ def _scan_usage_source(
         for d, _ in recent_items:
             stage.days_with_missing_tokens.add(d)
 
-    # Emit deduplicated active dates per session in O(G) total time via batched compaction (R7 #1).
+    # Emit deduplicated active dates per session / (session, model) in O(G) total time (R7 #1).
     for session, spans in session_active_spans.items():
         s_days = session_weight_index[session][0]
         for lo, hi in _merge_index_ranges(spans):
             for i in range(lo, hi):
                 stage.add_active_interval(s_days[i], s_days[i])
+    for m_key, spans in model_active_spans.items():
+        m_days = model_weight_index[m_key][0]
+        for lo, hi in _merge_index_ranges(spans):
+            for i in range(lo, hi):
+                stage.add_active_interval(m_days[i], m_days[i])
+
+    # Commit local delta checkpoints cleanly (fail-safe: never aborts usage collection).
+    if cp_active and checkpoint_store is not None:
+        prune_before = day_string(anchor_today - dt.timedelta(days=CHECKPOINT_RETENTION_DAYS))
+        checkpoint_store.commit_updates(
+            cp_baseline_upserts,
+            cp_delta_upserts,
+            cp_delta_deletes,
+            prune_before_day=prune_before,
+        )
 
     return True
 
@@ -3274,6 +3985,9 @@ def scan_store(
     acc: Accumulator,
     today: dt.date | None = None,
     now_epoch: float | None = None,
+    *,
+    checkpoint_store: CheckpointStore | None = None,
+    store_key: str = "",
 ) -> bool:
     """Scan one SQLite store inside a single read-only transaction snapshot.
 
@@ -3359,10 +4073,13 @@ def scan_store(
                 source_cols=usage_columns,
                 legacy_sessions=False,
                 can_use_message_weights=can_use_message_weights,
+                has_message_model_col=("model" in message_columns),
                 anchor_today=anchor_today,
                 anchor_now=anchor_now,
                 recent_start=recent_start,
                 recent_bounds_info=recent_bounds_info,
+                checkpoint_store=checkpoint_store,
+                store_key=store_key,
             ):
                 return False
             recognized_any = True
@@ -3375,6 +4092,7 @@ def scan_store(
                 source_cols=session_columns,
                 legacy_sessions=True,
                 can_use_message_weights=can_use_message_weights,
+                has_message_model_col=("model" in message_columns),
                 anchor_today=anchor_today,
                 anchor_now=anchor_now,
                 recent_start=recent_start,
@@ -3633,6 +4351,7 @@ def build_record(
     now: dt.datetime | None = None,
     *,
     limits_only: bool = False,
+    checkpoint_db: Path | str | None = None,
 ) -> dict[str, Any] | None:
     run_now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     run_now_epoch = run_now.timestamp()
@@ -3678,31 +4397,47 @@ def build_record(
     found = len(stores)
     scanned = 0
     failed = 0
-    for path in stores:
-        try:
-            conn = connect(path)
-        except (sqlite3.Error, OSError, ValueError) as error:
-            failed += 1
-            acc.truncated = True
-            acc.add_warning("store_unreadable")
-            print(f"hermes-usage: cannot read {path}: {error}", file=sys.stderr)
-            continue
-        try:
-            if scan_store(conn, acc, today=accounting_day, now_epoch=run_now_epoch):
-                scanned += 1
-            else:
+    checkpoint_store: CheckpointStore | None = (
+        CheckpointStore.open(checkpoint_db)
+        if (checkpoint_db is not None and stores)
+        else None
+    )
+    try:
+        for path in stores:
+            try:
+                conn = connect(path)
+            except (sqlite3.Error, OSError, ValueError) as error:
                 failed += 1
                 acc.truncated = True
-        except sqlite3.Error as error:
-            failed += 1
-            _record_sqlite_error(acc, error, f"skipping {path}")
-        except (OSError, ValueError) as error:
-            failed += 1
-            acc.truncated = True
-            acc.add_warning("store_unreadable")
-            print(f"hermes-usage: skipping {path}: {error}", file=sys.stderr)
-        finally:
-            conn.close()
+                acc.add_warning("store_unreadable")
+                print(f"hermes-usage: cannot read {path}: {error}", file=sys.stderr)
+                continue
+            try:
+                if scan_store(
+                    conn,
+                    acc,
+                    today=accounting_day,
+                    now_epoch=run_now_epoch,
+                    checkpoint_store=checkpoint_store,
+                    store_key=str(path),
+                ):
+                    scanned += 1
+                else:
+                    failed += 1
+                    acc.truncated = True
+            except sqlite3.Error as error:
+                failed += 1
+                _record_sqlite_error(acc, error, f"skipping {path}")
+            except (OSError, ValueError) as error:
+                failed += 1
+                acc.truncated = True
+                acc.add_warning("store_unreadable")
+                print(f"hermes-usage: skipping {path}: {error}", file=sys.stderr)
+            finally:
+                conn.close()
+    finally:
+        if checkpoint_store is not None:
+            checkpoint_store.close()
 
     days = recent_dates(WEEK_DAYS, today=accounting_day)
     recent: list[dict[str, Any]] = []
@@ -3731,11 +4466,9 @@ def build_record(
             else:
                 recent.append({"date": day_str, "messageCount": None})
 
-    # Exact union of session_days, tokens_by_day, and active_intervals.
+    # Exact union of session_days and observed active_intervals (excludes span-smeared idle days).
     all_intervals: list[tuple[dt.date, dt.date]] = list(acc.active_intervals)
     for d in acc.session_days:
-        all_intervals.append((d, d))
-    for d in acc.tokens_by_day:
         all_intervals.append((d, d))
     merged_intervals = merge_date_intervals(all_intervals)
     active_days_total = sum(end.toordinal() - start.toordinal() + 1 for start, end in merged_intervals)
@@ -3821,6 +4554,15 @@ def build_record(
             p_entry["tokensPartial"] = True
         provider_usage[provider] = p_entry
 
+    if acc.checkpoint_multiday_used > 0:
+        daily_attribution = (
+            "local_delta_checkpoints"
+            if acc.checkpoint_multiday_fallback == 0
+            else "local_delta_checkpoints_with_fallback"
+        )
+    else:
+        daily_attribution = "estimated from assistant-message activity or row times"
+
     record: dict[str, Any] = {
         "schemaVersion": 1,
         "id": AGENT_ID,
@@ -3839,7 +4581,7 @@ def build_record(
         "details": {
             "scope": "device",
             "coverage": "bounded local history",
-            "dailyAttribution": "estimated from assistant-message activity or row times",
+            "dailyAttribution": daily_attribution,
             "providerKeySpace": "canonical",
             "truncated": acc.truncated,
             "saturated": acc.saturated,
@@ -4045,10 +4787,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--write", action="store_true", help="Write the record into the agents usage directory")
     parser.add_argument("--force", action="store_true", help="Accepted for omarchy-agent-usage-* compatibility")
     parser.add_argument("--limits-only", action="store_true", help="Skip SQLite store scanning and emit fresh account quota snapshots only")
+    parser.add_argument(
+        "--checkpoint-db",
+        default=None,
+        help="Optional private SQLite path for local multi-day delta checkpointing (skipped with --limits-only)",
+    )
     args = parser.parse_args(argv)
 
     # Cross-instance lifecycle lock is owned by the supervisor, not this worker.
-    record = build_record(limits_only=args.limits_only)
+    record = build_record(
+        limits_only=args.limits_only,
+        checkpoint_db=None if args.limits_only else args.checkpoint_db,
+    )
     if record is None:
         print(
             "hermes-usage: no Hermes Agent session store found "

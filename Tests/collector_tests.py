@@ -2078,14 +2078,16 @@ def run_all() -> int:
                 f"Tier 2 #3e: cost sum > 1e12 flags saturated + truncated + counter_saturated ({rec_csat['details']})",
             )
 
-        print("Tier 2 #4a: multi-day Day-2 zero-attribution fix and _compressed_summary filtering in message_day_weights")
+        print("Tier 2 #4a: multi-day boundary_covered fix (use observed message weights; fallback only on 0 messages) and _compressed_summary filtering")
         with tempfile.TemporaryDirectory() as td:
             c = sqlite3.connect(Path(td) / "state.db")
             c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL, _compressed_summary INTEGER)")
             d1_noon = hu.day_start_epoch(ref_day - dt.timedelta(days=1)) + 43200.0
             d2_noon = hu.day_start_epoch(ref_day) + 43200.0
             d2_end_utc = dt.datetime.fromtimestamp(d2_noon + 3600.0, tz=dt.timezone.utc)
-            # s1: Day 1 has assistant messages, Day 2 has NONE despite last_seen on Day 2!
+            # s1: Day 1 has 2 usable assistant messages inside [row_first_day, row_last_day], Day 2 has 0.
+            # Previously, strict boundary_covered discarded all message timestamps and smeared 500/500;
+            # now observed assistant messages in range are respected (1000 on Day 1, 0 on Day 2).
             c.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?, 0)", (d1_noon,))
             c.execute("INSERT INTO messages VALUES ('s1', 'assistant', ?, 0)", (d1_noon + 60.0,))
             c.execute(full_usage_ddl)
@@ -2100,8 +2102,32 @@ def run_all() -> int:
             yest_str = hu.day_string(ref_day - dt.timedelta(days=1))
             yest_bar = [d for d in rec_d2["recentDays"] if d["date"] == yest_str][0]
             expect(
-                rec_d2.get("todayTotalTokens") == 500 and yest_bar["messageCount"] == 500,
-                f"Tier 2 #4a1: Day-2 missing assistant message falls back to span (today={rec_d2.get('todayTotalTokens')}, yest={yest_bar['messageCount']})",
+                rec_d2.get("todayTotalTokens") == 0 and yest_bar["messageCount"] == 1000,
+                f"Tier 2 #4a1: observed assistant messages in range used without boundary cliff-fall (today={rec_d2.get('todayTotalTokens')}, yest={yest_bar['messageCount']})",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL, _compressed_summary INTEGER)")
+            d1_noon = hu.day_start_epoch(ref_day - dt.timedelta(days=1)) + 43200.0
+            d2_noon = hu.day_start_epoch(ref_day) + 43200.0
+            d2_end_utc = dt.datetime.fromtimestamp(d2_noon + 3600.0, tz=dt.timezone.utc)
+            # s_nomsg: zero usable assistant messages in [row_first_day, row_last_day] -> still falls back to uniform span (500/500).
+            c.execute("INSERT INTO messages VALUES ('s_nomsg', 'user', ?, 0)", (d1_noon,))
+            c.execute(full_usage_ddl)
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_nomsg','m1','nous','',1000,0,0,0,0,0.01,NULL,'estimated',?,?,2,'ordinary')",
+                (d1_noon, d2_noon),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_nomsg = hu.build_record(now=d2_end_utc)
+            yest_str = hu.day_string(ref_day - dt.timedelta(days=1))
+            yest_bar = [d for d in rec_nomsg["recentDays"] if d["date"] == yest_str][0]
+            expect(
+                rec_nomsg.get("todayTotalTokens") == 500 and yest_bar["messageCount"] == 500,
+                f"Tier 2 #4a1b: zero assistant messages in range still falls back to span (today={rec_nomsg.get('todayTotalTokens')}, yest={yest_bar['messageCount']})",
             )
 
         with tempfile.TemporaryDirectory() as td:
@@ -3850,6 +3876,428 @@ def run_all() -> int:
             expect(
                 proc_w_err.returncode == 1 and "hermes-usage:" in proc_w_err.stderr,
                 f"Audit #6c: CLI --write rejected symlinked XDG_STATE_HOME with exit 1 + stderr (rc={proc_w_err.returncode}, stderr={proc_w_err.stderr.strip()!r})",
+            )
+
+        # ------------------------------------------------------------------
+        # Local Monitoring Accuracy Upgrades & --checkpoint-db Regression Suite
+        # ------------------------------------------------------------------
+        print("Accuracy #1: 23:59 -> 00:01 midnight-crossing session uses observed assistant message day (no boundary cliff-fall)")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+            c.execute(full_usage_ddl)
+            mid_ts = hu.day_start_epoch(ref_day)
+            t_2359 = mid_ts - 60.0   # yesterday 23:59:00
+            t_0001 = mid_ts + 60.0   # today 00:01:00
+            now_0005 = dt.datetime.fromtimestamp(mid_ts + 300.0, tz=dt.timezone.utc)
+            # User started session at 23:59, assistant replied at 00:01
+            c.execute("INSERT INTO messages VALUES ('s_mid', 'user', ?)", (t_2359,))
+            c.execute("INSERT INTO messages VALUES ('s_mid', 'assistant', ?)", (t_0001,))
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_mid','m1','nous','',1000,0,0,0,0,0.01,NULL,'estimated',?,?,1,'ordinary')",
+                (t_2359, t_0001),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_mid = hu.build_record(now=now_0005)
+            yest_str = hu.day_string(ref_day - dt.timedelta(days=1))
+            yest_bar = [d for d in rec_mid["recentDays"] if d["date"] == yest_str][0]
+            expect(
+                rec_mid is not None
+                and rec_mid.get("todayTotalTokens") == 1000
+                and yest_bar["messageCount"] == 0
+                and rec_mid["details"]["dailyAttribution"] == "estimated from assistant-message activity or row times",
+                f"Accuracy #1: 23:59->00:01 session attributed 100% to reply day (today={rec_mid.get('todayTotalTokens') if rec_mid else None}, yest={yest_bar['messageCount']})",
+            )
+
+        print("Accuracy #2: span fallback within 7d window does NOT inflate activeDays / activeDates across idle gaps")
+        for label_2, with_empty_messages in (("inlined span (no messages table)", False), ("_apply_span_fallback (0 msgs in range)", True)):
+            with tempfile.TemporaryDirectory() as td:
+                c = sqlite3.connect(Path(td) / "state.db")
+                if with_empty_messages:
+                    c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL)")
+                c.execute(full_usage_ddl)
+                d_start = ref_day - dt.timedelta(days=4)
+                t_start = hu.day_start_epoch(d_start) + 43200.0
+                t_end = hu.day_start_epoch(ref_day) + 43200.0
+                now_d = dt.datetime.fromtimestamp(t_end + 3600.0, tz=dt.timezone.utc)
+                c.execute(
+                    "INSERT INTO session_model_usage VALUES ('s_idle','m1','nous','',4000,0,0,0,0,0.04,NULL,'estimated',?,?,2,'ordinary')",
+                    (t_start, t_end),
+                )
+                c.commit()
+                c.close()
+                os.environ["HERMES_HOME"] = td
+                rec_idle = hu.build_record(now=now_d)
+                recent_nonzero = [d["date"] for d in rec_idle["recentDays"] if (d.get("messageCount") or 0) > 0]
+                expect(
+                    rec_idle is not None
+                    and len(recent_nonzero) == 5
+                    and rec_idle.get("activeDays") == 2
+                    and rec_idle.get("activeDates") == [hu.day_string(d_start), hu.day_string(ref_day)],
+                    f"Accuracy #2 ({label_2}): 5-day 7d span yields activeDays=2 endpoints only, not 5 "
+                    f"(activeDays={rec_idle.get('activeDays') if rec_idle else None}, activeDates={rec_idle.get('activeDates') if rec_idle else None}, recent_nonzero={len(recent_nonzero)})",
+                )
+
+        print("Accuracy #3: model-aware message_day_weights isolates per-model days and falls back to session-wide when messages.model is absent/empty")
+        with tempfile.TemporaryDirectory() as td:
+            c = sqlite3.connect(Path(td) / "state.db")
+            c.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL, model TEXT)")
+            c.execute(full_usage_ddl)
+            d1_ts = hu.day_start_epoch(ref_day - dt.timedelta(days=1)) + 43200.0
+            d2_ts = hu.day_start_epoch(ref_day) + 43200.0
+            now_m = dt.datetime.fromtimestamp(d2_ts + 3600.0, tz=dt.timezone.utc)
+            # Day 1: 3 msgs for model-a + 1 NULL-model msg (total 4 session msgs on Day 1)
+            for i in range(3):
+                c.execute("INSERT INTO messages VALUES ('s_mm', 'assistant', ?, 'model-a')", (d1_ts + i,))
+            c.execute("INSERT INTO messages VALUES ('s_mm', 'assistant', ?, NULL)", (d1_ts + 10,))
+            # Day 2: 2 msgs for model-b + 1 empty-string-model msg (total 3 session msgs on Day 2)
+            for i in range(2):
+                c.execute("INSERT INTO messages VALUES ('s_mm', 'assistant', ?, 'model-b')", (d2_ts + i,))
+            c.execute("INSERT INTO messages VALUES ('s_mm', 'assistant', ?, '')", (d2_ts + 10,))
+            # All 3 models span [Day 1, Day 2]
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_mm','model-a','nous','',1000,0,0,0,0,0.01,NULL,'estimated',?,?,3,'ordinary')",
+                (d1_ts, d2_ts),
+            )
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_mm','model-b','nous','',2000,0,0,0,0,0.02,NULL,'estimated',?,?,2,'ordinary')",
+                (d1_ts, d2_ts),
+            )
+            c.execute(
+                "INSERT INTO session_model_usage VALUES ('s_mm','model-c','nous','',1400,0,0,0,0,0.01,NULL,'estimated',?,?,2,'ordinary')",
+                (d1_ts, d2_ts),
+            )
+            c.commit()
+            c.close()
+            os.environ["HERMES_HOME"] = td
+            rec_mm = hu.build_record(now=now_m)
+            yest_str = hu.day_string(ref_day - dt.timedelta(days=1))
+            yest_bar = [d for d in rec_mm["recentDays"] if d["date"] == yest_str][0]
+            # model-a: 100% Day 1 (1000, 0)
+            # model-b: 100% Day 2 (0, 2000)
+            # model-c: session-wide 4/7 Day 1 (800), 3/7 Day 2 (600)
+            expect(
+                rec_mm is not None
+                and rec_mm.get("todayTotalTokens") == 2600
+                and yest_bar["messageCount"] == 1800
+                and rec_mm.get("todayTokensByModel") == {"model-b": 2000, "model-c": 600},
+                f"Accuracy #3: model-aware message weights prevented cross-model bleed and fell back for unlabelled model-c "
+                f"(today={rec_mm.get('todayTotalTokens') if rec_mm else None}, yest={yest_bar['messageCount']}, tbm={rec_mm.get('todayTokensByModel') if rec_mm else None})",
+            )
+
+        print("Accuracy #4: MAX_PROFILE_ENTRIES ignores non-directory files and caps real profile dirs deterministically after sorting")
+        orig_max_prof = hu.MAX_PROFILE_ENTRIES
+        try:
+            hu.MAX_PROFILE_ENTRIES = 3
+            with tempfile.TemporaryDirectory() as td:
+                pdir = Path(td) / "profiles"
+                pdir.mkdir()
+                # Create 20 non-directory files that would previously evict real profiles!
+                for i in range(20):
+                    (pdir / f"00_stray_file_{i:02d}.txt").write_text("not a dir")
+                for pname in ("z_p1", "z_p2", "z_p3"):
+                    d = pdir / pname
+                    d.mkdir()
+                    c = sqlite3.connect(d / "state.db")
+                    c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+                    c.commit()
+                    c.close()
+                os.environ["HERMES_HOME"] = td
+                acc_p1 = hu.Accumulator()
+                found_p1 = hu.store_paths(acc_p1)
+                expect(
+                    len(found_p1) == 3 and acc_p1.truncated is False,
+                    f"Accuracy #4a: 20 non-dir files did not evict 3 real profile dirs (found={len(found_p1)}, trunc={acc_p1.truncated})",
+                )
+                # Add a 4th real profile dir lexicographically first -> deterministic sort keeps a_p0, z_p1, z_p2 and caps z_p3
+                d0 = pdir / "a_p0"
+                d0.mkdir()
+                c = sqlite3.connect(d0 / "state.db")
+                c.execute("CREATE TABLE sessions (id TEXT, started_at REAL)")
+                c.commit()
+                c.close()
+                acc_p2 = hu.Accumulator()
+                found_p2 = hu.store_paths(acc_p2)
+                found_names = [p.parent.name for p in found_p2]
+                expect(
+                    found_names == ["a_p0", "z_p1", "z_p2"]
+                    and acc_p2.truncated is True
+                    and "store_unreadable" in acc_p2.warnings,
+                    f"Accuracy #4b: >MAX_PROFILE_ENTRIES real dirs sorted deterministically before cap (names={found_names}, trunc={acc_p2.truncated})",
+                )
+        finally:
+            hu.MAX_PROFILE_ENTRIES = orig_max_prof
+
+        print("Accuracy #5: --checkpoint-db baseline safety, 0o600 perms, multi-day exact deltas, mixed remainder, reset, pruning, --limits-only skip, & fail-safe fallback")
+        with tempfile.TemporaryDirectory(dir=quota_parent) as td_cp:
+            with _scoped_nofollow_directory(td_cp):
+                home_cp = Path(td_cp) / "hermes"
+                home_cp.mkdir()
+                cp_path = Path(td_cp) / "app-support" / "delta-checkpoints.sqlite3"
+
+                day0 = ref_day - dt.timedelta(days=3)
+                day1 = ref_day - dt.timedelta(days=2)
+                day4 = ref_day
+                t_past_start = hu.day_start_epoch(day0 - dt.timedelta(days=3)) + 3600.0
+                t_past_end = hu.day_start_epoch(day0 - dt.timedelta(days=2)) + 3600.0
+                t_hist_d_prev = hu.day_start_epoch(day0 - dt.timedelta(days=1)) + 43200.0
+                t_day0_noon = hu.day_start_epoch(day0) + 43200.0
+                now_day0 = dt.datetime.fromtimestamp(t_day0_noon + 3600.0, tz=dt.timezone.utc)
+
+                c = sqlite3.connect(home_cp / "state.db")
+                c.execute(full_usage_ddl)
+                # Pre-existing historical rows before checkpointing starts
+                c.execute(
+                    "INSERT INTO session_model_usage VALUES ('s_past','m_old','nous','',5000,0,0,0,0,0.05,NULL,'estimated',?,?,5,'ordinary')",
+                    (t_past_start, t_past_end),
+                )
+                c.execute(
+                    "INSERT INTO session_model_usage VALUES ('s_hist_multi','m_hist','nous','',1000,0,0,0,0,0.01,NULL,'estimated',?,?,2,'ordinary')",
+                    (t_hist_d_prev, t_day0_noon),
+                )
+                c.commit()
+                c.close()
+
+                os.environ["HERMES_HOME"] = str(home_cp)
+
+                # 5a: First-seen baseline ONLY (no historical dump into today's deltas) + 0o600 permissions + WAL
+                rec_cp0 = hu.build_record(now=now_day0, checkpoint_db=cp_path)
+                cp_mode = os.stat(cp_path).st_mode & 0o777
+                cp_conn = sqlite3.connect(cp_path)
+                n_baselines_0 = cp_conn.execute("SELECT COUNT(*) FROM row_baselines").fetchone()[0]
+                n_deltas_0 = cp_conn.execute("SELECT COUNT(*) FROM daily_deltas").fetchone()[0]
+                journal_mode = str(cp_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                cp_conn.close()
+                expect(
+                    rec_cp0 is not None
+                    and cp_mode == 0o600
+                    and journal_mode == "wal"
+                    and n_baselines_0 == 2
+                    and n_deltas_0 == 0
+                    and rec_cp0.get("todayTotalTokens") == 500
+                    and rec_cp0["details"]["dailyAttribution"] == "estimated from assistant-message activity or row times",
+                    f"Accuracy #5a: first-seen baseline recorded without historical dump into today "
+                    f"(mode={oct(cp_mode)}, wal={journal_mode}, baselines={n_baselines_0}, deltas={n_deltas_0}, today={rec_cp0.get('todayTotalTokens') if rec_cp0 else None})",
+                )
+
+                # 5b: Mixed checkpoint + offline-remainder attribution on s_hist_multi (+400 live delta on day0)
+                c = sqlite3.connect(home_cp / "state.db")
+                c.execute(
+                    "UPDATE session_model_usage SET input_tokens = 1400, api_call_count = 3 WHERE session_id = 's_hist_multi'"
+                )
+                c.commit()
+                c.close()
+                rec_cp_mix = hu.build_record(now=now_day0, checkpoint_db=cp_path)
+                prev_day_str = hu.day_string(day0 - dt.timedelta(days=1))
+                prev_bar = [d for d in rec_cp_mix["recentDays"] if d["date"] == prev_day_str][0]
+                # Exact +400 delta on day0 + 50/50 span fallback on 1000 offline remainder -> day0=900, prev_day=500
+                expect(
+                    rec_cp_mix is not None
+                    and rec_cp_mix.get("todayTotalTokens") == 900
+                    and prev_bar["messageCount"] == 500
+                    and rec_cp_mix["details"]["dailyAttribution"] == "local_delta_checkpoints_with_fallback",
+                    f"Accuracy #5b: mixed checkpoint (+400 exact) + offline remainder (1000 -> 500/500) attributed accurately "
+                    f"(today={rec_cp_mix.get('todayTotalTokens') if rec_cp_mix else None}, prev={prev_bar['messageCount']}, attr={rec_cp_mix['details']['dailyAttribution'] if rec_cp_mix else None})",
+                )
+
+                # 5c: Multi-day exact delta attribution across simulated days with idle gap (Day 1 -> Day 4)
+                # Use a fresh store + checkpoint DB so all overlapping multi-day rows are 100% covered by checkpoints.
+                home_exact = Path(td_cp) / "hermes_exact"
+                home_exact.mkdir()
+                cp_exact = Path(td_cp) / "app-support" / "exact-checkpoints.sqlite3"
+                t_d1 = hu.day_start_epoch(day1) + 36000.0
+                now_d1 = dt.datetime.fromtimestamp(t_d1 + 60.0, tz=dt.timezone.utc)
+                t_d4 = hu.day_start_epoch(day4) + 36000.0
+                now_d4 = dt.datetime.fromtimestamp(t_d4 + 60.0, tz=dt.timezone.utc)
+
+                c = sqlite3.connect(home_exact / "state.db")
+                c.execute(full_usage_ddl)
+                c.execute(
+                    "INSERT INTO session_model_usage VALUES ('s_live','claude-sonnet','anthropic','',700,300,0,0,0,0.01,NULL,'estimated',?,?,1,'coding')",
+                    (t_d1, t_d1),
+                )
+                c.commit()
+                c.close()
+                os.environ["HERMES_HOME"] = str(home_exact)
+                hu.build_record(now=now_d1, checkpoint_db=cp_exact)
+                # Second burst on Day 1 (+500 -> total 1500)
+                c = sqlite3.connect(home_exact / "state.db")
+                c.execute(
+                    "UPDATE session_model_usage SET input_tokens = 1100, output_tokens = 400, api_call_count = 2, last_seen = ? WHERE session_id = 's_live'",
+                    (t_d1 + 30.0,),
+                )
+                c.commit()
+                c.close()
+                hu.build_record(now=now_d1, checkpoint_db=cp_exact)
+                # Idle on Day 2 & Day 3, then resumed on Day 4 (+300 -> total 1800)
+                c = sqlite3.connect(home_exact / "state.db")
+                c.execute(
+                    "UPDATE session_model_usage SET input_tokens = 1300, output_tokens = 500, api_call_count = 3, last_seen = ? WHERE session_id = 's_live'",
+                    (t_d4,),
+                )
+                c.commit()
+                c.close()
+                rec_exact = hu.build_record(now=now_d4, checkpoint_db=cp_exact)
+                # Run a second time with unchanged counters to verify idempotency (no double-counting)
+                rec_exact_2 = hu.build_record(now=now_d4, checkpoint_db=cp_exact)
+                day_bars = {d["date"]: d["messageCount"] for d in rec_exact["recentDays"]}
+                expect(
+                    rec_exact is not None
+                    and rec_exact.get("todayTotalTokens") == 300
+                    and rec_exact.get("todayTokensByModel") == {"claude-sonnet": 300}
+                    and day_bars.get(hu.day_string(day1)) == 1500
+                    and day_bars.get(hu.day_string(day1 + dt.timedelta(days=1))) == 0
+                    and day_bars.get(hu.day_string(day4)) == 300
+                    and rec_exact.get("activeDays") == 2
+                    and rec_exact.get("activeDates") == [hu.day_string(day1), hu.day_string(day4)]
+                    and rec_exact["details"]["dailyAttribution"] == "local_delta_checkpoints"
+                    and rec_exact_2.get("todayTotalTokens") == 300
+                    and {d["date"]: d["messageCount"] for d in rec_exact_2["recentDays"]} == day_bars,
+                    f"Accuracy #5c: multi-day exact checkpoint attribution across idle gap + idempotency "
+                    f"(today={rec_exact.get('todayTotalTokens') if rec_exact else None}, bars={day_bars}, active={rec_exact.get('activeDates') if rec_exact else None}, attr={rec_exact['details']['dailyAttribution'] if rec_exact else None})",
+                )
+
+                # 5d: Counter-reset safety (compacted/rebuilt counter < baseline purges stale deltas cleanly)
+                c = sqlite3.connect(home_exact / "state.db")
+                c.execute(
+                    "UPDATE session_model_usage SET input_tokens = 200, output_tokens = 0, api_call_count = 1 WHERE session_id = 's_live'"
+                )
+                c.commit()
+                c.close()
+                rec_reset = hu.build_record(now=now_d4, checkpoint_db=cp_exact)
+                cp_conn = sqlite3.connect(cp_exact)
+                reset_deltas = cp_conn.execute(
+                    "SELECT COUNT(*) FROM daily_deltas WHERE session_id = 's_live'"
+                ).fetchone()[0]
+                reset_base_total = cp_conn.execute(
+                    "SELECT total_tokens FROM row_baselines WHERE session_id = 's_live'"
+                ).fetchone()[0]
+                cp_conn.close()
+                expect(
+                    rec_reset is not None
+                    and reset_deltas == 0
+                    and reset_base_total == 200
+                    and rec_reset["details"]["dailyAttribution"] == "estimated from assistant-message activity or row times",
+                    f"Accuracy #5d: counter decrease reset baseline to 200 and purged stale daily_deltas (deltas={reset_deltas}, base={reset_base_total})",
+                )
+
+                # 5e: Pruning of daily_deltas older than CHECKPOINT_RETENTION_DAYS (~35 days)
+                old_prune_day = hu.day_string(day4 - dt.timedelta(days=40))
+                cp_conn = sqlite3.connect(cp_exact)
+                cp_conn.execute(
+                    "INSERT INTO daily_deltas VALUES ('old_store','s_old','m','ordinary',?,100,100,0,0,0,0,1,0.0,0.0,?)",
+                    (old_prune_day, t_d4 - 86400 * 40),
+                )
+                cp_conn.commit()
+                cp_conn.close()
+                c = sqlite3.connect(home_exact / "state.db")
+                c.execute(
+                    "UPDATE session_model_usage SET input_tokens = 300, api_call_count = 2 WHERE session_id = 's_live'"
+                )
+                c.commit()
+                c.close()
+                hu.build_record(now=now_d4, checkpoint_db=cp_exact)
+                cp_conn = sqlite3.connect(cp_exact)
+                stale_left = cp_conn.execute(
+                    "SELECT COUNT(*) FROM daily_deltas WHERE day = ?", (old_prune_day,)
+                ).fetchone()[0]
+                fresh_delta = cp_conn.execute(
+                    "SELECT total_tokens FROM daily_deltas WHERE session_id = 's_live' AND day = ?",
+                    (hu.day_string(day4),),
+                ).fetchone()
+                cp_conn.close()
+                expect(
+                    stale_left == 0 and fresh_delta is not None and fresh_delta[0] == 100,
+                    f"Accuracy #5e: >35d daily_deltas pruned while fresh +100 delta kept (stale_left={stale_left}, fresh={fresh_delta})",
+                )
+
+            # 5f: CLI --limits-only skips checkpoint DB completely (does not create parent dir or DB file)
+            limits_cp = Path(td_cp) / "should_not_exist" / "cp.sqlite3"
+            proc_lim_cp = subprocess.run(
+                [sys.executable, "-I", "-B", str(COLLECTOR_PATH), "--limits-only", "--checkpoint-db", str(limits_cp)],
+                env={**os.environ, "HERMES_HOME": str(home_exact)},
+                capture_output=True,
+                text=True,
+            )
+            lim_rec = json.loads(proc_lim_cp.stdout) if proc_lim_cp.returncode == 0 and proc_lim_cp.stdout else None
+            expect(
+                proc_lim_cp.returncode == 0
+                and lim_rec is not None
+                and lim_rec.get("hasLocalStats") is False
+                and lim_rec["details"]["dailyAttribution"] == "skipped (--limits-only)"
+                and not limits_cp.exists()
+                and not limits_cp.parent.exists(),
+                f"Accuracy #5f: --limits-only skipped --checkpoint-db completely (rc={proc_lim_cp.returncode}, exists={limits_cp.exists()})",
+            )
+
+            # 5g: Fail-safe fallback on symlinked file, symlinked parent dir, corrupt DB, and unwritable (0400) DB
+            real_target = Path(td_cp) / "real_target.sqlite3"
+            real_target.write_bytes(b"")
+            sym_file = Path(td_cp) / "sym_cp.sqlite3"
+            os.symlink(real_target, sym_file)
+
+            sym_parent = Path(td_cp) / "sym_dir"
+            os.symlink(Path(td_cp) / "app-support", sym_parent)
+
+            corrupt_cp = Path(td_cp) / "corrupt.sqlite3"
+            corrupt_cp.write_bytes(b"NOT A SQLITE DATABASE" * 16)
+            os.chmod(corrupt_cp, 0o600)
+
+            ro_cp = Path(td_cp) / "readonly.sqlite3"
+            ro_cp.write_bytes(b"")
+            os.chmod(ro_cp, 0o400)
+
+            fail_cases = [
+                ("symlinked file", sym_file),
+                ("symlinked parent", sym_parent / "cp.sqlite3"),
+                ("corrupt file", corrupt_cp),
+            ]
+            if os.geteuid() != 0:
+                fail_cases.append(("unwritable 0400 file", ro_cp))
+
+            try:
+                for fc_label, fc_path in fail_cases:
+                    proc_fc = subprocess.run(
+                        [sys.executable, "-I", "-B", str(COLLECTOR_PATH), "--checkpoint-db", str(fc_path)],
+                        env={**os.environ, "HERMES_HOME": str(home_exact)},
+                        capture_output=True,
+                        text=True,
+                    )
+                    fc_rec = json.loads(proc_fc.stdout) if proc_fc.returncode == 0 and proc_fc.stdout else None
+                    expect(
+                        proc_fc.returncode == 0
+                        and fc_rec is not None
+                        and fc_rec.get("hasLocalStats") is True
+                        and fc_rec["details"]["totals"]["tokens"] == 300
+                        and "checkpoint db" in proc_fc.stderr,
+                        f"Accuracy #5g ({fc_label}): failed safe to read-only collection with exit 0 + stderr note "
+                        f"(rc={proc_fc.returncode}, stderr={proc_fc.stderr.strip()!r})",
+                    )
+            finally:
+                try:
+                    os.chmod(ro_cp, 0o600)
+                except OSError:
+                    pass
+
+            # 5h: CLI end-to-end --checkpoint-db succeeds cleanly and keeps 0o600 permissions
+            cli_cp = Path(td_cp) / "cli-support" / "cli.sqlite3"
+            proc_cli_cp = subprocess.run(
+                [sys.executable, "-I", "-B", str(COLLECTOR_PATH), "--checkpoint-db", str(cli_cp)],
+                env={**os.environ, "HERMES_HOME": str(home_exact)},
+                capture_output=True,
+                text=True,
+            )
+            cli_rec = json.loads(proc_cli_cp.stdout) if proc_cli_cp.returncode == 0 and proc_cli_cp.stdout else None
+            expect(
+                proc_cli_cp.returncode == 0
+                and proc_cli_cp.stderr == ""
+                and cli_rec is not None
+                and cli_rec.get("hasLocalStats") is True
+                and cli_cp.is_file()
+                and (os.stat(cli_cp).st_mode & 0o777) == 0o600,
+                f"Accuracy #5h: CLI --checkpoint-db created 0o600 DB cleanly with empty stderr (rc={proc_cli_cp.returncode}, stderr={proc_cli_cp.stderr!r})",
             )
 
     finally:
