@@ -4738,8 +4738,8 @@ struct I2Tests {
                     executor: modeExec,
                     collectorTimeout: 5,
                     fileWatcher: mockWatcher,
-                    limitsDebounceInterval: 0.05,
-                    fullDebounceInterval: 0.12
+                    limitsDebounceInterval: 0.10,
+                    fullDebounceInterval: 0.35
                 )
             }
             _ = await drainModel(mWatch)
@@ -4751,7 +4751,12 @@ struct I2Tests {
             mockWatcher.emit(.usageExportOnly)
             mockWatcher.emit(.usageExportOnly)
             mockWatcher.emit(.usageExportOnly)
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            let limitsDeadline = Date().addingTimeInterval(3)
+            while Date() < limitsDeadline {
+                let loading = await MainActor.run { mWatch.isLoading }
+                if modeExec.modes.count >= 2 && !loading { break }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
             _ = await drainModel(mWatch)
             expect(modeExec.modes == [.full, .limitsOnly],
                    "usage-export burst debounced into single .limitsOnly run, got \(modeExec.modes)")
@@ -4762,9 +4767,13 @@ struct I2Tests {
 
             // .localStore followed rapidly by .usageExportOnly promotes to ONE .full refresh
             mockWatcher.emit(.localStore)
-            try? await Task.sleep(nanoseconds: 20_000_000)
             mockWatcher.emit(.usageExportOnly)
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            let fullDeadline = Date().addingTimeInterval(3)
+            while Date() < fullDeadline {
+                let loading = await MainActor.run { mWatch.isLoading }
+                if modeExec.modes.count >= 3 && !loading { break }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
             _ = await drainModel(mWatch)
             expect(modeExec.modes == [.full, .limitsOnly, .full],
                    ".localStore dominates .usageExportOnly during debounce window, got \(modeExec.modes)")

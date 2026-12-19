@@ -3392,6 +3392,7 @@ final class UsageModel: ObservableObject {
     /// Pending mode accumulated during the trailing file-watcher debounce window
     /// (`.full` dominates `.limitsOnly`).
     private var pendingDebouncedMode: CollectorRunMode?
+    private var debounceGeneration: UInt64 = 0
     /// Diagnostic count of fallback refresh-timer resets (incremented after each full refresh).
     private(set) var fallbackTimerResetCount: Int = 0
     /// Dedicated non-cooperative GCD queue for blocking subprocess execution (#8.3).
@@ -3541,11 +3542,13 @@ final class UsageModel: ObservableObject {
         let incomingMode: CollectorRunMode = (kind == .usageExportOnly) ? .limitsOnly : .full
         let effectiveMode = mergeRefreshMode(pendingDebouncedMode, incomingMode)
         pendingDebouncedMode = effectiveMode
+        debounceGeneration &+= 1
+        let generation = debounceGeneration
 
         let delay = (effectiveMode == .full) ? fullDebounceInterval : limitsDebounceInterval
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.debounceGeneration == generation else { return }
                 let modeToRun = self.pendingDebouncedMode ?? effectiveMode
                 self.pendingDebouncedMode = nil
                 self.lifecycleHandles.setDebounceWorkItem(nil)
