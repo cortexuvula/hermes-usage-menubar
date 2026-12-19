@@ -88,6 +88,99 @@ final class GatedExecutor: CollectorExecuting, @unchecked Sendable {
     }
 }
 
+/// Mode-recording executor: records every invoked CollectorRunMode and supports
+/// optional gating on a specific 1-based invocation for coalescing tests.
+final class ModeRecordingExecutor: CollectorExecuting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var outcomes: [CollectorOutcome]
+    private var _modes: [CollectorRunMode] = []
+    private let blockOnCall: Int?
+    let enteredBlockedCall = DispatchSemaphore(value: 0)
+    let releaseBlockedCall = DispatchSemaphore(value: 0)
+
+    init(_ outcomes: [CollectorOutcome], blockOnCall: Int? = nil) {
+        self.outcomes = outcomes
+        self.blockOnCall = blockOnCall
+    }
+
+    var modes: [CollectorRunMode] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _modes
+    }
+
+    func waitForBlockedCall(timeoutSeconds: TimeInterval = 2) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { [enteredBlockedCall] in
+                let ok = enteredBlockedCall.wait(timeout: .now() + timeoutSeconds) == .success
+                continuation.resume(returning: ok)
+            }
+        }
+    }
+
+    func run(timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome {
+        run(mode: .full, timeout: timeout, maxOutputBytes: maxOutputBytes, maxErrorBytes: maxErrorBytes)
+    }
+
+    func run(mode: CollectorRunMode, timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome {
+        lock.lock()
+        _modes.append(mode)
+        let idx = _modes.count
+        let shouldBlock = (blockOnCall == idx)
+        lock.unlock()
+        if shouldBlock {
+            enteredBlockedCall.signal()
+            _ = releaseBlockedCall.wait(timeout: .now() + 5)
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if outcomes.isEmpty { return CollectorOutcome(kind: .failure("script exhausted"), elapsed: 0) }
+        return outcomes.removeFirst()
+    }
+}
+
+/// Synthetic `HermesFileWatcher` for deterministic unit tests of watcher routing,
+/// debouncing, coalescing, and clean teardown.
+final class MockHermesFileWatcher: HermesFileWatcher, @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (HermesFileEventKind) -> Void)?
+    private var _startCount = 0
+    private var _stopCount = 0
+
+    var startCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _startCount
+    }
+
+    var stopCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _stopCount
+    }
+
+    func start(handler: @escaping @Sendable (HermesFileEventKind) -> Void) {
+        lock.lock()
+        self.handler = handler
+        _startCount += 1
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        handler = nil
+        _stopCount += 1
+        lock.unlock()
+    }
+
+    func emit(_ kind: HermesFileEventKind) {
+        lock.lock()
+        let h = handler
+        lock.unlock()
+        h?(kind)
+    }
+}
+
 func jsonData(_ s: String) -> Data { Data(s.utf8) }
 
 @MainActor
@@ -2871,6 +2964,8 @@ struct I2Tests {
             let baseNow = Date()
             let nowEpoch = Int(baseNow.timeIntervalSince1970)
             let isoNow = ISO8601DateFormatter().string(from: baseNow)
+            let afterCooldownDate = baseNow.addingTimeInterval(accountStaleRefreshCooldown + 5)
+            let isoAfterCooldown = ISO8601DateFormatter().string(from: afterCooldownDate)
             let todayStr = calendarDayString(from: baseNow)
             let expiredAcctJSON =
                 "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
@@ -2880,30 +2975,47 @@ struct I2Tests {
                 "\"windows\":[],\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\",\"remainingUsd\":5.0,\"currency\":\"USD\"}]}"
             let refreshedAcctJSON =
                 "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
-                "\"updatedAt\":\"\(isoNow)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":55," +
+                "\"updatedAt\":\"\(isoAfterCooldown)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":55," +
+                "\"accounts\":[{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\",\"accountSelection\":\"auto\"," +
+                "\"fetchedAt\":\(nowEpoch),\"expiresAt\":\(nowEpoch + 600),\"source\":\"test\",\"plan\":\"Pro\"," +
+                "\"windows\":[],\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\",\"remainingUsd\":4.5,\"currency\":\"USD\"}]}"
+            let freshAgainJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"\(ISO8601DateFormatter().string(from: afterCooldownDate.addingTimeInterval(35)))\"," +
+                "\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":60," +
                 "\"accounts\":[{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\",\"accountSelection\":\"auto\"," +
                 "\"fetchedAt\":\(nowEpoch),\"expiresAt\":\(nowEpoch + 600),\"source\":\"test\",\"plan\":\"Pro\"," +
                 "\"windows\":[],\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\",\"remainingUsd\":4.5,\"currency\":\"USD\"}]}"
             let ex = ScriptedExecutor([
                 CollectorOutcome(kind: .success(jsonData(expiredAcctJSON)), elapsed: 0.01),
                 CollectorOutcome(kind: .success(jsonData(refreshedAcctJSON)), elapsed: 0.01),
+                CollectorOutcome(kind: .success(jsonData(freshAgainJSON)), elapsed: 0.01),
             ])
             let mAcct = await MainActor.run { UsageModel(executor: ex, collectorTimeout: 5) }
             _ = await drainModel(mAcct)
             expect(ex.runCount == 1 && mAcct.record?.todayTotalTokens == 50, "initial fresh local load with expired account")
-            // Immediate reopen within cooldown must NOT spawn Python again (#8.2)
+            // Immediate reopen (5s) AND reopen at 35s (>30s popover threshold but <60s cooldown)
+            // must NOT storm-spawn Python for a persistently expired account (#8.2)
             await MainActor.run { mAcct.refreshIfStale(now: baseNow.addingTimeInterval(5)) }
             _ = await drainModel(mAcct)
-            expect(ex.runCount == 1, "#8.2: refreshIfStale suppresses expired-account storm within cooldown")
+            expect(ex.runCount == 1, "#8.2: refreshIfStale suppresses expired-account storm at 5s")
+            await MainActor.run { mAcct.refreshIfStale(now: baseNow.addingTimeInterval(35)) }
+            _ = await drainModel(mAcct)
+            expect(ex.runCount == 1, "#8.2: refreshIfStale preserves 60s expired-account cooldown at 35s")
             // Once cooldown elapses, refreshIfStale re-reads disk for fresher exports
-            await MainActor.run { mAcct.refreshIfStale(now: baseNow.addingTimeInterval(accountStaleRefreshCooldown + 5)) }
+            await MainActor.run { mAcct.refreshIfStale(now: afterCooldownDate) }
             _ = await drainModel(mAcct)
             expect(ex.runCount == 2 && mAcct.record?.todayTotalTokens == 55,
                    "refreshIfStale triggered local re-read after cooldown elapsed for expired account snapshot")
-            // Now both local record and account are fresh — refreshIfStale should NOT re-run
-            await MainActor.run { mAcct.refreshIfStale(now: baseNow.addingTimeInterval(accountStaleRefreshCooldown + 10)) }
+            // Now both local record (5s old) and account are fresh — refreshIfStale should NOT re-run
+            await MainActor.run { mAcct.refreshIfStale(now: afterCooldownDate.addingTimeInterval(5)) }
             _ = await drainModel(mAcct)
-            expect(ex.runCount == 2, "refreshIfStale skips re-read when both local record and accounts are fresh")
+            expect(ex.runCount == 2, "refreshIfStale skips re-read when both local record (<30s) and accounts are fresh")
+            // After 30s popover freshness threshold elapses with fresh accounts, refreshIfStale DOES refresh
+            await MainActor.run { mAcct.refreshIfStale(now: afterCooldownDate.addingTimeInterval(35)) }
+            _ = await drainModel(mAcct)
+            expect(ex.runCount == 3 && mAcct.record?.todayTotalTokens == 60,
+                   "refreshIfStale triggers popover-open refresh once data exceeds 30s freshness threshold")
         }
 
         // ---- Tier 2 Swift UI & Contract Tests (#5.3, #5.4, #6.15, Blind Spot #3, #6.12/#5.8, Blind Spot #1, #5.2) ----
@@ -3422,8 +3534,8 @@ struct I2Tests {
                 accountingDate: fixedNow, updatedAt: fixedNow, launchScope: .appDefaultRoot,
                 skippedAccountCount: 1, now: fixedNow
             )
-            expect(skipPres.symbolName == "chart.bar.fill",
-                   "skipped account diagnostic is non-blocking (keeps chart icon when local stats are healthy)")
+            expect(skipPres.symbolName == "exclamationmark.triangle.fill",
+                   "skipped account diagnostic surfaces warning icon in menu bar")
             expect(skipPres.help.contains("Skipped 1 unreadable quota snapshot") && skipPres.accessibilityLabel.contains("skipped 1 unreadable quota snapshot"),
                    "menubar help and AX surface non-blocking skipped-snapshot note, got '\(skipPres.help)'")
         }
@@ -4547,6 +4659,416 @@ struct I2Tests {
             expect(formatWorkloadAccessibilitySummary(oneCallTask).contains("1 call,")
                    && !formatWorkloadAccessibilitySummary(oneCallTask).contains("1 calls"),
                    "#8.14: formatWorkloadAccessibilitySummary singular '1 call'")
+        }
+
+        // ---- Real-Time Watcher, Coalescing, Quota Boundary & UI Accuracy Regression Tests ----
+
+        print("Realtime: classifyHermesFileEventPaths routing (usage-export vs state.db/WAL/profiles vs unrelated)")
+        do {
+            let home = URL(fileURLWithPath: "/tmp/hermes-classify-test", isDirectory: true)
+            expect(classifyHermesFileEventPaths(["/tmp/hermes-classify-test/usage-export/anthropic.json"], hermesHome: home) == .usageExportOnly,
+                   "usage-export/*.json classifies as .usageExportOnly")
+            expect(classifyHermesFileEventPaths(["/tmp/hermes-classify-test/usage-export"], hermesHome: home) == .usageExportOnly,
+                   "usage-export directory classifies as .usageExportOnly")
+            expect(classifyHermesFileEventPaths(["/tmp/hermes-classify-test/state.db-wal"], hermesHome: home) == .localStore,
+                   "state.db-wal classifies as .localStore")
+            expect(classifyHermesFileEventPaths(["/tmp/hermes-classify-test/state.db-shm"], hermesHome: home) == .localStore,
+                   "state.db-shm classifies as .localStore")
+            expect(classifyHermesFileEventPaths(["/tmp/hermes-classify-test/profiles/work/state.db-wal"], hermesHome: home) == .localStore,
+                   "profiles/<name>/state.db-wal classifies as .localStore")
+            expect(classifyHermesFileEventPaths(["/tmp/hermes-classify-test/profiles/newprof"], hermesHome: home) == .localStore,
+                   "new profile directory classifies as .localStore")
+            expect(classifyHermesFileEventPaths(["/tmp/hermes-classify-test"], hermesHome: home) == .localStore,
+                   "root hermesHome event classifies as .localStore")
+            expect(classifyHermesFileEventPaths([
+                "/tmp/hermes-classify-test/usage-export/anthropic.json",
+                "/tmp/hermes-classify-test/state.db-wal",
+            ], hermesHome: home) == .localStore,
+                   "mixed batch promotes to .localStore")
+            expect(classifyHermesFileEventPaths([
+                "/tmp/hermes-classify-test/config.yaml",
+                "/tmp/hermes-classify-test/.DS_Store",
+                "/tmp/hermes-classify-test/profiles/work/debug.log",
+            ], hermesHome: home) == nil,
+                   "unrelated files under hermesHome are ignored (nil)")
+
+            // Symlink-resolved /private/tmp matches /tmp root
+            expect(classifyHermesFileEventPaths(["/private/tmp/hermes-classify-test/usage-export/nous.json"], hermesHome: home) == .usageExportOnly,
+                   "real /private/tmp event matches /tmp hermesHome root")
+
+            // effectiveHermesHome respects HERMES_HOME override and default ~/.hermes
+            expect(effectiveHermesHome(environment: ["HERMES_HOME": "/custom/hermes"]).path == "/custom/hermes",
+                   "effectiveHermesHome honors HERMES_HOME")
+            expect(effectiveHermesHome(environment: [:]).path.hasSuffix("/.hermes"),
+                   "effectiveHermesHome defaults to ~/.hermes")
+        }
+
+        print("Realtime: watcher debouncing, --limits-only merge, pendingRefresh coalescing, fallback timer reset, and teardown")
+        do {
+            let now = Date()
+            let nowEpoch = Int(now.timeIntervalSince1970)
+            let isoNow = ISO8601DateFormatter().string(from: now)
+            let todayStr = calendarDayString(from: now)
+
+            let initialFullJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"\(isoNow)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":1234," +
+                "\"accounts\":[]}"
+            let limitsOnlyJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":false," +
+                "\"updatedAt\":\"\(isoNow)\",\"accounts\":[{\"schemaVersion\":1,\"provider\":\"anthropic\",\"scope\":\"account\"," +
+                "\"accountSelection\":\"auto\",\"fetchedAt\":\(nowEpoch),\"expiresAt\":\(nowEpoch + 600),\"source\":\"test\"," +
+                "\"plan\":\"Pro\",\"windows\":[],\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\"}]," +
+                "\"details\":{\"coverage\":\"quota snapshots only\",\"dailyAttribution\":\"skipped (--limits-only)\"}}"
+            let secondFullJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"\(isoNow)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":5678," +
+                "\"accounts\":[{\"schemaVersion\":1,\"provider\":\"anthropic\",\"scope\":\"account\"," +
+                "\"accountSelection\":\"auto\",\"fetchedAt\":\(nowEpoch),\"expiresAt\":\(nowEpoch + 600),\"source\":\"test\"," +
+                "\"plan\":\"Pro\",\"windows\":[],\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\"}]}"
+
+            let mockWatcher = MockHermesFileWatcher()
+            let modeExec = ModeRecordingExecutor([
+                CollectorOutcome(kind: .success(jsonData(initialFullJSON)), elapsed: 0.01),
+                CollectorOutcome(kind: .success(jsonData(limitsOnlyJSON)), elapsed: 0.01),
+                CollectorOutcome(kind: .success(jsonData(secondFullJSON)), elapsed: 0.01),
+            ])
+            let mWatch = await MainActor.run {
+                UsageModel(
+                    executor: modeExec,
+                    collectorTimeout: 5,
+                    fileWatcher: mockWatcher,
+                    limitsDebounceInterval: 0.05,
+                    fullDebounceInterval: 0.12
+                )
+            }
+            _ = await drainModel(mWatch)
+            expect(mockWatcher.startCount == 1, "UsageModel starts injected HermesFileWatcher")
+            expect(modeExec.modes == [.full] && mWatch.fallbackTimerResetCount == 1,
+                   "initial full load resets fallback timer once, got modes=\(modeExec.modes) resets=\(mWatch.fallbackTimerResetCount)")
+
+            // Burst of 3 usage-export events debounces into ONE .limitsOnly run that preserves local stats
+            mockWatcher.emit(.usageExportOnly)
+            mockWatcher.emit(.usageExportOnly)
+            mockWatcher.emit(.usageExportOnly)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            _ = await drainModel(mWatch)
+            expect(modeExec.modes == [.full, .limitsOnly],
+                   "usage-export burst debounced into single .limitsOnly run, got \(modeExec.modes)")
+            expect(mWatch.record?.todayTotalTokens == 1234 && mWatch.effectiveAccounts.count == 1 && mWatch.effectiveAccounts.first?.provider == "anthropic",
+                   ".limitsOnly updated accounts without clobbering local todayTotalTokens (got \(mWatch.record?.todayTotalTokens ?? -1), accts=\(mWatch.effectiveAccounts.count))")
+            expect(mWatch.fallbackTimerResetCount == 1,
+                   ".limitsOnly did NOT reset fallback refresh timer (resets=\(mWatch.fallbackTimerResetCount))")
+
+            // .localStore followed rapidly by .usageExportOnly promotes to ONE .full refresh
+            mockWatcher.emit(.localStore)
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            mockWatcher.emit(.usageExportOnly)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            _ = await drainModel(mWatch)
+            expect(modeExec.modes == [.full, .limitsOnly, .full],
+                   ".localStore dominates .usageExportOnly during debounce window, got \(modeExec.modes)")
+            expect(mWatch.record?.todayTotalTokens == 5678 && mWatch.fallbackTimerResetCount == 2,
+                   "event-driven full refresh updated local stats and reset fallback timer (resets=\(mWatch.fallbackTimerResetCount))")
+
+            // Coalesced pendingRefresh dirty flag while isLoading == true (.full dominates .limitsOnly)
+            let coalExec = ModeRecordingExecutor([
+                CollectorOutcome(kind: .success(jsonData(initialFullJSON)), elapsed: 0.01),
+                CollectorOutcome(kind: .success(jsonData(secondFullJSON)), elapsed: 0.01),
+                CollectorOutcome(kind: .success(jsonData(limitsOnlyJSON)), elapsed: 0.01),
+            ], blockOnCall: 1)
+            let mCoal = await MainActor.run { UsageModel(executor: coalExec, collectorTimeout: 5) }
+            let entered1 = await coalExec.waitForBlockedCall(timeoutSeconds: 2)
+            expect(entered1, "coalescing test blocked in call 1")
+            await MainActor.run {
+                mCoal.refreshLimitsOnly()
+                mCoal.refresh()
+                mCoal.refreshLimitsOnly()
+            }
+            let pendingMid = await MainActor.run { mCoal.pendingRefresh }
+            expect(pendingMid == .full, "pendingRefresh coalesces .limitsOnly + .full -> .full (got \(String(describing: pendingMid)))")
+            coalExec.releaseBlockedCall.signal()
+            // Wait until both call 1 and trailing call 2 complete
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline {
+                let loading = await MainActor.run { mCoal.isLoading }
+                if coalExec.modes.count >= 2 && !loading { break }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            expect(coalExec.modes == [.full, .full] && mCoal.record?.todayTotalTokens == 5678,
+                   "releasing active refresh immediately drained ONE coalesced trailing .full pass, got \(coalExec.modes)")
+
+            // Clean teardown stops watcher and cancels pending debounce on deinit
+            let tdWatcher = MockHermesFileWatcher()
+            weak var weakTDModel: UsageModel?
+            let tdExec = ModeRecordingExecutor([
+                CollectorOutcome(kind: .success(jsonData(initialFullJSON)), elapsed: 0.01),
+                CollectorOutcome(kind: .success(jsonData(secondFullJSON)), elapsed: 0.01),
+            ])
+            do {
+                let mTD = await MainActor.run {
+                    UsageModel(
+                        executor: tdExec,
+                        collectorTimeout: 5,
+                        fileWatcher: tdWatcher,
+                        limitsDebounceInterval: 0.25,
+                        fullDebounceInterval: 0.25
+                    )
+                }
+                weakTDModel = mTD
+                _ = await drainModel(mTD)
+                tdWatcher.emit(.localStore)
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            expect(weakTDModel == nil && tdWatcher.stopCount >= 1,
+                   "UsageModel deinit stopped watcher cleanly (stopCount=\(tdWatcher.stopCount), deallocated=\(weakTDModel == nil))")
+            expect(tdExec.modes == [.full],
+                   "UsageModel deinit cancelled pending debounced refresh (modes=\(tdExec.modes))")
+        }
+
+        print("Realtime: quota boundary timer triggers lightweight --limits-only re-read automatically")
+        do {
+            let now = Date()
+            let nowEpoch = now.timeIntervalSince1970
+            let isoNow = ISO8601DateFormatter().string(from: now)
+            let todayStr = calendarDayString(from: now)
+
+            let soonExpiringJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"\(isoNow)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":777," +
+                "\"accounts\":[{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\",\"accountSelection\":\"auto\"," +
+                "\"fetchedAt\":\(nowEpoch - 599),\"expiresAt\":\(nowEpoch + 0.15),\"source\":\"test\",\"plan\":\"Pro\"," +
+                "\"windows\":[],\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\",\"remainingUsd\":5.0,\"currency\":\"USD\"}]}"
+            let renewedLimitsJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":false," +
+                "\"updatedAt\":\"\(isoNow)\",\"accounts\":[{\"schemaVersion\":1,\"provider\":\"nous\",\"scope\":\"account\"," +
+                "\"accountSelection\":\"auto\",\"fetchedAt\":\(nowEpoch + 1),\"expiresAt\":\(nowEpoch + 601),\"source\":\"test\"," +
+                "\"plan\":\"Pro\",\"windows\":[],\"available\":true,\"status\":\"observed\",\"accessStatus\":\"allowed\",\"remainingUsd\":9.75,\"currency\":\"USD\"}]}"
+
+            let qbExec = ModeRecordingExecutor([
+                CollectorOutcome(kind: .success(jsonData(soonExpiringJSON)), elapsed: 0.01),
+                CollectorOutcome(kind: .success(jsonData(renewedLimitsJSON)), elapsed: 0.01),
+            ])
+            let mQB = await MainActor.run { UsageModel(executor: qbExec, collectorTimeout: 5) }
+            _ = await drainModel(mQB)
+            let tickBefore = await MainActor.run { mQB.displayTick }
+
+            // Wait for the 0.15s expiresAt boundary timer to fire automatically
+            let waitDeadline = Date().addingTimeInterval(2.5)
+            while Date() < waitDeadline {
+                let loading = await MainActor.run { mQB.isLoading }
+                if qbExec.modes.count >= 2 && !loading { break }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            let tickAfter = await MainActor.run { mQB.displayTick }
+            expect(qbExec.modes == [.full, .limitsOnly],
+                   "quota boundary timer triggered --limits-only refresh automatically, got \(qbExec.modes)")
+            expect(tickAfter > tickBefore, "quota boundary timer also bumped displayTick (\(tickBefore) -> \(tickAfter))")
+            expect(mQB.effectiveAccounts.first?.remainingUsd == 9.75 && mQB.record?.todayTotalTokens == 777,
+                   "boundary --limits-only refreshed credit to $9.75 while preserving local todayTotalTokens=777")
+        }
+
+        print("UI accuracy: ModelUsage.isPartiallyObserved & totalsTokensDisplay avoid false-positive ≥ from optional cache/reasoning")
+        do {
+            // Provider without cache reporting: input + output present, cacheRead/cacheWrite nil
+            let noCacheModel = ModelUsage(inputTokens: 1200, outputTokens: 300, cacheReadInputTokens: nil, cacheCreationInputTokens: nil)
+            expect(!noCacheModel.isPartiallyObserved, "missing optional cacheRead/cacheWrite alone does NOT mark model partially observed")
+            expect(modelRowTotalText(recordedTotal: 1500, mu: noCacheModel) == "1.5k",
+                   "no-cache model renders exact '1.5k' without false ≥, got '\(modelRowTotalText(recordedTotal: 1500, mu: noCacheModel))'")
+
+            // Partial optional components only (cache/reasoning) do NOT taint total, while component cell keeps ≥
+            let optPartialModel = ModelUsage(
+                inputTokens: 1200, outputTokens: 300,
+                cacheReadInputTokens: 200, cacheCreationInputTokens: nil,
+                reasoningTokens: 50,
+                partialComponents: ["cacheReadInputTokens", "reasoningTokens"]
+            )
+            expect(!optPartialModel.isPartiallyObserved && optPartialModel.hasPartialComponent && !optPartialModel.hasPartialCoreComponent,
+                   "optional-only partialComponents do not taint ModelUsage.isPartiallyObserved")
+            expect(modelRowTotalText(recordedTotal: 1700, mu: optPartialModel) == "1.7k",
+                   "optional-only partialComponents model renders '1.7k', got '\(modelRowTotalText(recordedTotal: 1700, mu: optPartialModel))'")
+            expect(modelComponentDisplay(optPartialModel.cacheReadInputTokens, partial: optPartialModel.isComponentPartial("cacheReadInputTokens")) == "≥ 200",
+                   "individual partial cache component still displays '≥ 200'")
+
+            // details.totals.partialTokens == false is NOT tainted by optional cache/reasoning partialComponents
+            let cleanTotalsOptPartialRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"modelUsage\":{\"m1\":{\"inputTokens\":1200,\"outputTokens\":300,\"cacheReadInputTokens\":200," +
+                "\"cacheCreationInputTokens\":null,\"reasoningTokens\":50,\"partialComponents\":[\"cacheReadInputTokens\",\"reasoningTokens\"]}}," +
+                "\"details\":{\"totals\":{\"tokens\":1700,\"partialTokens\":false,\"calls\":5}}}"
+            ))
+            let totDisp = totalsTokensDisplay(cleanTotalsOptPartialRec)
+            expect(totDisp.value == "1.7k" && !totDisp.isPartial,
+                   "totalsTokensDisplay does NOT taint chip when details.totals.partialTokens == false, got '\(totDisp.value)' partial=\(totDisp.isPartial)")
+            let receipt = formatUsageReceipt(cleanTotalsOptPartialRec, loadState: .success, launchScope: .appDefaultRoot)
+            expect(receipt.contains("Recorded history: 1,700 tokens") && !receipt.contains("Recorded history: at least"),
+                   "formatUsageReceipt does NOT taint Recorded history when partialTokens == false")
+        }
+
+        print("UI accuracy: cross-surface cost fidelity (actualUsd headline, provider/workload ≥ unknown-cost qualifiers)")
+        do {
+            // Actual-cost-only record: totalsSection headline surfaces actualUsd as "Actual USD" (never "—" + false "Cost unavailable")
+            let actualOnlyRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"providerUsage\":{\"openrouter\":{\"tokens\":50000,\"estimatedCostUsd\":null,\"actualCostUsd\":4.25}}," +
+                "\"details\":{\"providerKeySpace\":\"canonical\"," +
+                "\"totals\":{\"tokens\":50000,\"calls\":12,\"estimatedUsd\":null,\"actualUsd\":4.25,\"latestStatusRows\":{\"actual\":4,\"unknown\":0}}," +
+                "\"providers\":{\"openrouter\":{\"tokens\":50000,\"estimatedUsd\":null,\"actualUsd\":4.25,\"latestStatusRows\":{\"actual\":4,\"unknown\":0}}}," +
+                "\"tasks\":{\"coding\":{\"tokens\":50000,\"calls\":12,\"estimatedUsd\":null,\"actualUsd\":4.25,\"latestStatusRows\":{\"actual\":4,\"unknown\":0}}}}}"
+            ))
+            expect(totalsCostChipLabel(actualOnlyRec) == "Actual USD", "actual-only headline chip label is 'Actual USD'")
+            expect(totalsCostChipText(actualOnlyRec) == "$4.25", "actual-only headline chip text is '$4.25', got '\(totalsCostChipText(actualOnlyRec))'")
+            expect(totalsCostChipHelp(actualOnlyRec).contains("Recorded actual: $4.25"), "actual-only headline help names actual cost")
+            expect(!shouldShowCostUnavailableLegend(actualOnlyRec), "actual-only record suppresses false '— Cost unavailable; not zero' legend")
+            expect(!hasNilWorkloadCost(actualOnlyRec), "actual-only workload does not trigger hasNilWorkloadCost")
+
+            // Actual-cost-only WITH unknown rows qualifies with ≥
+            let actualPartialRec = try! JSONDecoder().decode(UsageRecord.self, from: jsonData(
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"providerUsage\":{\"openrouter\":{\"tokens\":50000,\"estimatedCostUsd\":null,\"actualCostUsd\":4.259}}," +
+                "\"details\":{\"providerKeySpace\":\"canonical\"," +
+                "\"totals\":{\"tokens\":50000,\"calls\":12,\"estimatedUsd\":null,\"actualUsd\":4.259,\"latestStatusRows\":{\"actual\":3,\"unknown\":2}}," +
+                "\"providers\":{\"openrouter\":{\"tokens\":50000,\"estimatedUsd\":null,\"actualUsd\":4.259,\"latestStatusRows\":{\"actual\":3,\"unknown\":2}}}," +
+                "\"tasks\":{\"coding\":{\"tokens\":50000,\"calls\":12,\"estimatedUsd\":null,\"actualUsd\":4.259,\"latestStatusRows\":{\"actual\":3,\"unknown\":2}}}}}"
+            ))
+            expect(totalsCostChipText(actualPartialRec) == "≥ $4.25",
+                   "actual-only with unknown rows floors to '≥ $4.25', got '\(totalsCostChipText(actualPartialRec))'")
+            expect(totalsCostChipHelp(actualPartialRec).contains("2 usage rows with unknown cost"),
+                   "actual-only partial help names unknown row count")
+
+            // Provider cost qualification when latestStatusRows["unknown"] > 0
+            let orBreak = resolveProviderCostBreakdown(rec: actualPartialRec, providerName: "openrouter", usage: actualPartialRec.providerUsage!["openrouter"]!)
+            expect(orBreak.unknownCostRows == 2, "resolveProviderCostBreakdown captures unknownCostRows == 2")
+            let orDisp = providerCostDisplay(estimatedUsd: orBreak.estimatedUsd, actualUsd: orBreak.actualUsd, unknownCostRows: orBreak.unknownCostRows)
+            expect(orDisp.value == "≥ $4.25" && orDisp.sublabel == "actual" && orDisp.help.contains("2 usage rows with unknown cost"),
+                   "provider with unknown rows qualifies actual cost as '≥ $4.25' (actual), got '\(orDisp)'")
+            let orAx = formatProviderAccessibilitySummary(
+                providerName: "openrouter", usage: actualPartialRec.providerUsage!["openrouter"]!,
+                costUsd: orBreak.estimatedUsd, actualUsd: orBreak.actualUsd, unknownCostRows: orBreak.unknownCostRows
+            )
+            expect(orAx.contains("Actual cost at least $4.25 (2 usage rows with unknown cost)"),
+                   "provider AX qualifies partial actual cost, got '\(orAx)'")
+
+            // Estimated-only provider with unknown rows qualifies as "≥ $5.00"
+            let estPartialDisp = providerCostDisplay(estimatedUsd: 5.009, actualUsd: nil, unknownCostRows: 1)
+            expect(estPartialDisp.value == "≥ $5.00" && estPartialDisp.sublabel == nil && estPartialDisp.help.contains("1 usage row with unknown cost"),
+                   "estimated provider with unknown rows qualifies as '≥ $5.00', got '\(estPartialDisp)'")
+
+            // WorkloadEntry preserves actualUsd + latestStatusRows and renders consistently
+            let tasks = sortedTaskEntries(actualPartialRec)
+            expect(tasks.count == 1 && tasks[0].actualUsd == 4.259 && tasks[0].unknownCostRows == 2,
+                   "sortedTaskEntries preserves actualUsd and latestStatusRows")
+            let wCost = workloadCostDisplay(tasks[0])
+            expect(wCost.value == "≥ $4.25" && wCost.sublabel == "actual" && wCost.help.contains("2 usage rows with unknown cost"),
+                   "workloadCostDisplay surfaces actualUsd with ≥ partial qualifier, got '\(wCost)'")
+            let wAx = formatWorkloadAccessibilitySummary(tasks[0])
+            expect(wAx.contains("Actual cost at least $4.25 (2 usage rows with unknown cost)"),
+                   "workload AX announces actual cost + unknown rows qualifier, got '\(wAx)'")
+        }
+
+        print("UI accuracy: menuBarWarning on isPartialCollection & skippedAccountCount, isDayStale(now:), stale-day cue")
+        do {
+            let today = Date()
+            let todayStr = calendarDayString(from: today)
+            let isoToday = ISO8601DateFormatter().string(from: today)
+            let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: today)!
+            let threeDaysLater = Calendar.current.date(byAdding: .day, value: 3, to: today)!
+
+            // Partial collection triggers warning icon on both UsageModel.menuBarWarning and menuBarPresentation
+            let partialJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"\(isoToday)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":145500," +
+                "\"details\":{\"truncated\":true,\"warnings\":[\"usage_rows_capped\"],\"stores\":{\"found\":1,\"scanned\":1,\"failed\":0}}}"
+            let mPart = await MainActor.run {
+                UsageModel(executor: ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(partialJSON)), elapsed: 0.01)]), collectorTimeout: 5)
+            }
+            _ = await drainModel(mPart)
+            expect(mPart.menuBarWarning, "UsageModel.menuBarWarning is true when isPartialCollection is true")
+            let partPres = await MainActor.run { menuBarPresentation(model: mPart, now: today) }
+            expect(partPres.symbolName == "exclamationmark.triangle.fill",
+                   "menuBarPresentation shows warning triangle on isPartialCollection")
+
+            // Optional-only missing_optional_tokens still stays calm
+            let optOnlyJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"\(isoToday)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":145500," +
+                "\"details\":{\"truncated\":true,\"warnings\":[\"missing_optional_tokens\"],\"stores\":{\"found\":1,\"scanned\":1,\"failed\":0}}}"
+            let mOpt = await MainActor.run {
+                UsageModel(executor: ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(optOnlyJSON)), elapsed: 0.01)]), collectorTimeout: 5)
+            }
+            _ = await drainModel(mOpt)
+            expect(!mOpt.menuBarWarning, "UsageModel.menuBarWarning stays false on missing_optional_tokens-only")
+
+            // menuBarPresentation(model:now:) uses model.isDayStale(now: now) instead of live Date() and adds concise stale-day cue
+            let todayPres = await MainActor.run { menuBarPresentation(model: mOpt, now: today) }
+            expect(todayPres.symbolName == "chart.bar.fill" && todayPres.statusText == "146k",
+                   "same-day presentation is calm '146k', got '\(todayPres.statusText)'")
+            let tomorrowPres = await MainActor.run { menuBarPresentation(model: mOpt, now: tomorrow) }
+            expect(tomorrowPres.symbolName == "exclamationmark.triangle.fill" && tomorrowPres.statusText == "146k (yest)",
+                   "menuBarPresentation(model:now: tomorrow) detects day-stale via injected now and shows '146k (yest)', got '\(tomorrowPres.statusText)'")
+            let threeDayPres = await MainActor.run { menuBarPresentation(model: mOpt, now: threeDaysLater) }
+            expect(threeDayPres.statusText == "146k (3d ago)",
+                   "3-day stale menu bar statusText shows '146k (3d ago)', got '\(threeDayPres.statusText)'")
+
+            // skippedAccountCount > 0 triggers UsageModel.menuBarWarning
+            let skippedJSON =
+                "{\"id\":\"hermes\",\"name\":\"Hermes Agent\",\"schemaVersion\":1,\"hasLocalStats\":true," +
+                "\"updatedAt\":\"\(isoToday)\",\"accountingDate\":\"\(todayStr)\",\"todayTotalTokens\":100," +
+                "\"accounts\":[{\"bad\":true}]}"
+            let mSkip = await MainActor.run {
+                UsageModel(executor: ScriptedExecutor([CollectorOutcome(kind: .success(jsonData(skippedJSON)), elapsed: 0.01)]), collectorTimeout: 5)
+            }
+            _ = await drainModel(mSkip)
+            expect(mSkip.skippedAccountCount == 1 && mSkip.menuBarWarning,
+                   "UsageModel.menuBarWarning is true when skippedAccountCount > 0")
+        }
+
+        print("UI accuracy: formatResetTime compound precision & dailyAttributionPresentation")
+        do {
+            let now = Date(timeIntervalSince1970: 1_750_000_000)
+            let base = now.timeIntervalSince1970
+            expect(formatResetTime(base + 59, now: now) == "<1m", "59s → '<1m'")
+            expect(formatResetTime(base + 60, now: now) == "in 1m", "60s → 'in 1m'")
+            expect(formatResetTime(base + 3599, now: now) == "in 59m", "3599s → 'in 59m'")
+            expect(formatResetTime(base + 3600, now: now) == "in 1h", "3600s → 'in 1h'")
+            expect(formatResetTime(base + 3660, now: now) == "in 1h 1m", "3660s → 'in 1h 1m'")
+            expect(formatResetTime(base + 7199, now: now) == "in 1h 59m",
+                   "7199s → 'in 1h 59m', got '\(formatResetTime(base + 7199, now: now))'")
+            expect(formatResetTime(base + 7200, now: now) == "in 2h", "7200s → 'in 2h'")
+            expect(formatResetTime(base + 86399, now: now) == "in 23h 59m",
+                   "86399s → 'in 23h 59m', got '\(formatResetTime(base + 86399, now: now))'")
+            expect(formatResetTime(base + 86400, now: now) == "in 1d", "86400s → 'in 1d'")
+            expect(formatResetTime(base + 90000, now: now) == "in 1d 1h", "90000s → 'in 1d 1h'")
+            expect(formatResetTime(base + 172799, now: now) == "in 1d 23h",
+                   "172799s → 'in 1d 23h', got '\(formatResetTime(base + 172799, now: now))'")
+            expect(formatResetTime(base + 172800, now: now) == "in 2d", "172800s → 'in 2d'")
+
+            // dailyAttributionPresentation
+            let exactAttr = dailyAttributionPresentation("local_delta_checkpoints")
+            expect(exactAttr?.isExactCheckpoints == true && exactAttr?.subtitle == "Daily split: exact local delta checkpoints",
+                   "exact local delta checkpoints presentation: \(String(describing: exactAttr))")
+            expect(todaySectionHeader(dayLabel: "today", attribution: exactAttr) == "Today — local tokens",
+                   "exact checkpoints updates Today header to 'Today — local tokens'")
+
+            let mixedAttr = dailyAttributionPresentation("local_delta_checkpoints_with_fallback")
+            expect(mixedAttr?.isExactCheckpoints == false && mixedAttr?.subtitle == "Daily split: local checkpoints + estimates",
+                   "mixed checkpoints + fallback presentation: \(String(describing: mixedAttr))")
+            expect(todaySectionHeader(dayLabel: "today", attribution: mixedAttr) == "Today — estimated tokens",
+                   "mixed attribution keeps 'Today — estimated tokens' header")
+
+            let msgAttr = dailyAttributionPresentation("estimated from assistant-message activity or row times")
+            expect(msgAttr?.subtitle == "Daily split: estimated from message activity",
+                   "assistant-message attribution presentation: \(String(describing: msgAttr))")
+
+            let spanAttr = dailyAttributionPresentation("uniform_span")
+            expect(spanAttr?.subtitle == "Daily split: estimated across session span",
+                   "uniform span attribution presentation: \(String(describing: spanAttr))")
+
+            expect(dailyAttributionPresentation("skipped (--limits-only)") == nil
+                   && dailyAttributionPresentation(nil) == nil
+                   && dailyAttributionPresentation("   ") == nil,
+                   "skipped/nil/empty dailyAttribution returns nil")
         }
 
         let summary = counters.snapshot()

@@ -11,7 +11,12 @@ panel with a SwiftUI menu bar app.
 - Menu bar: today's total tokens next to a gauge icon
 - Popover: today's tokens/prompts/sessions, 7-day token bars, per-model breakdown,
   all-time tokens/calls/estimated cost, per-provider tokens + cost
-- Auto-refresh every 15 minutes + manual Refresh button (local SQLite only)
+- Real-time local `FSEvents` file watching on `~/.hermes` (1–2 s debounced updates
+  on `state.db` / WAL / `profiles/` changes; ~0.5 s `--limits-only` quota sync on
+  `usage-export/` updates), 30 s popover-open freshness check, 15-minute fallback
+  poll, and manual Refresh button — 100% local SQLite & JSON only
+- Local delta-checkpointing (`~/Library/Application Support/ca.andrehugo.hermes-usage/delta-checkpoints.sqlite3`)
+  for accurate per-day attribution of multi-day sessions without modifying Hermes Agent
 - Accounts/quota section: per-provider quota windows or USD credit, reset time,
   and freshness — or an honest empty state when no snapshot is available
 - Built-in updater for signed GitHub releases (daily check on release builds;
@@ -19,10 +24,17 @@ panel with a SwiftUI menu bar app.
 
 ## Privacy & Updates
 
-- **Usage collection is strictly local:** The vendored Python collector reads only
-  local Hermes SQLite stores (`~/.hermes/state.db` and `~/.hermes/profiles/*/state.db`)
-  and any local `hermes-usage-export` quota snapshots. Usage collection and the
-  manual Refresh button make **no network calls** and require **no credentials**.
+- **Usage monitoring is 100% local (zero network, zero credentials):** The vendored
+  Python collector reads only local Hermes SQLite stores (`~/.hermes/state.db` and
+  `~/.hermes/profiles/*/state.db`) and any local `hermes-usage-export` quota snapshots,
+  and the app watches those local files via macOS `FSEvents`. For accurate daily
+  attribution across multi-day sessions, full local runs also maintain a strictly
+  local, private delta-checkpoint SQLite database at
+  `~/Library/Application Support/ca.andrehugo.hermes-usage/delta-checkpoints.sqlite3`
+  storing only aggregate token/call/cost counters and timestamps (no prompts,
+  messages, or credentials). Usage collection, live file watching, `--limits-only`
+  quota sync, and the manual Refresh button make **no network calls** and require
+  **no credentials**.
 - **Automatic update checks (release builds only):** Signed release builds
   (`HermesUsageReleaseChannel=release` with a non-`0.0.0` SemVer) automatically
   send an unauthenticated HTTPS `GET` to
@@ -107,10 +119,12 @@ snapshot is available* — not that the plugin is uninstalled, and not that
 access was denied. A "denied" status appears only as an explicit exported
 status from the companion plugin.
 
-Observations carry a 600 s TTL while the collector runs every 900 s, so the
-UI expires them independently while the panel is open. The ordinary Refresh
-button rereads local files only and never initiates network requests or
-credential access.
+Observations carry a 600 s TTL. Local `FSEvents` watching on `~/.hermes/usage-export/`
+triggers a fast `--limits-only` quota sync (~0.5 s debounce, skipping SQLite store
+scans) whenever a companion exporter updates snapshot files, and crossing an
+`expiresAt` or `resetAt` boundary automatically triggers both UI invalidation and
+a local `--limits-only` re-read (subject to cooldown). The ordinary Refresh button
+rereads local files only and never initiates network requests or credential access.
 
 Notable quota-display behaviours:
 
@@ -224,9 +238,13 @@ rm ~/Library/LaunchAgents/ca.andrehugo.hermes-usage.plist
   [r0b0tlab/omarchy-hermes-usage](https://github.com/r0b0tlab/omarchy-hermes-usage)
   and maintained in-repo with local accuracy and hardening fixes (unified
   canonical provider keys, bounded read-only transactions, lifetime-scoped daily
-  attribution, consistent accounting date, and aggregate overflow protection).
-  The Linux-only pidfd supervision (`launch.py`/`bootstrap.py`) is not needed —
-  the app runs the collector directly via `/usr/bin/python3 -I -B ... --force`.
+  attribution, consistent accounting date, aggregate overflow protection, and
+  optional `--checkpoint-db` local delta-checkpointing). The Linux-only pidfd
+  supervision (`launch.py`/`bootstrap.py`) is not needed — the app runs the
+  collector directly via `/usr/bin/python3 -I -B ... --force --checkpoint-db <path>`
+  on full refreshes (and `--limits-only` without `--checkpoint-db` for fast
+  quota-only syncs), driven by real-time local `FSEvents` watching with a
+  15-minute fallback timer.
 - Quota export (`hermes-usage-export`) is a separate, optional Hermes plugin
   (`hermes plugins install <repo>#hermes-usage-export`); the collector includes
   any exported `accounts` observations in its JSON. The app now renders
@@ -243,7 +261,11 @@ rm ~/Library/LaunchAgents/ca.andrehugo.hermes-usage.plist
   timestamped observation rather than a value to compare against — the totals grow
   as work happens. The app itself launches from LaunchAgent context with no
   override, so the figures it shows are device-wide.
-- Daily attribution is estimated from assistant-message activity (same as upstream).
+- Daily attribution uses exact local delta checkpoints recorded in
+  `~/Library/Application Support/ca.andrehugo.hermes-usage/delta-checkpoints.sqlite3`
+  while the app is running, falling back to assistant-message activity or span
+  estimates for offline or pre-checkpoint gaps (and surfaced transparently in the
+  popover Today/7d section).
 
 MIT — see LICENSE (upstream) and HermesUsage.swift.
 

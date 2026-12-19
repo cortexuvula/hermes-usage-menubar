@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CoreServices
 import Darwin
 
 // MARK: - Models (mirrors collector/hermes-usage.py JSON record)
@@ -835,8 +836,10 @@ func snapshotFreshness(_ snap: AccountSnapshot, now: Date = Date()) -> String {
 }
 
 /// B6: Format a reset time as a relative label.
-/// Returns "in Nm", "in Nh", "reset passed" if past resetAt, or
-/// "Reset time unavailable" if resetAt is nil.
+/// Returns "<1m", "in Nm", "in Nh" / "in Nh Mm", "in Nd" / "in Nd Hh",
+/// "reset passed" if past resetAt, or "Reset time unavailable" if resetAt is nil.
+/// Preserves compound hours+minutes and days+hours so durations are never
+/// integer-truncated by up to 2x (e.g. 7199s → "in 1h 59m", 172799s → "in 1d 23h").
 ///
 /// Nil meaning (per quota_io.py): `if reset is None or reset > now: clean.append(...)`
 /// retains windows with `reset is None` as valid observations. Nil therefore means
@@ -848,18 +851,21 @@ func formatResetTime(_ resetAt: Double?, now: Date = Date()) -> String {
     let remaining = resetAt - nowEpoch
     guard remaining.isFinite else { return "Reset time unavailable" }
     if remaining <= 0 { return "reset passed" }
-    if remaining < 3600 {
-        let mins = Int(remaining / 60)
-        return mins == 0 ? "<1m" : "in \(mins)m"
+    if remaining < 60 { return "<1m" }
+    let totalMinutesDouble = floor(remaining / 60)
+    guard totalMinutesDouble < Double(Int.max / 2) else { return "Reset time unavailable" }
+    let totalMinutes = Int(totalMinutesDouble)
+    if totalMinutes < 60 {
+        return "in \(totalMinutes)m"
     }
-    if remaining < 86400 {
-        let hours = Int(remaining / 3600)
-        return "in \(hours)h"
+    let totalHours = totalMinutes / 60
+    let remMinutes = totalMinutes % 60
+    if totalHours < 24 {
+        return remMinutes == 0 ? "in \(totalHours)h" : "in \(totalHours)h \(remMinutes)m"
     }
-    let daysDouble = remaining / 86400
-    guard daysDouble < Double(Int.max / 2) else { return "Reset time unavailable" }
-    let days = Int(daysDouble)
-    return "in \(days)d"
+    let days = totalHours / 24
+    let remHours = totalHours % 24
+    return remHours == 0 ? "in \(days)d" : "in \(days)d \(remHours)h"
 }
 
 /// B6: True when a window's resetAt has passed (reset is non-nil and <= now).
@@ -1098,9 +1104,12 @@ func hasNilProviderCost(_ rec: UsageRecord) -> Bool {
 }
 
 /// Shared predicate for showing the "— Cost unavailable; not zero" legend in
-/// `totalsSection` and contract tests (#6).
+/// `totalsSection` and contract tests (#6). Does not trigger falsely when
+/// `estimatedUsd == nil` but `actualUsd != nil` is surfaced on the headline chip.
 func shouldShowCostUnavailableLegend(_ rec: UsageRecord) -> Bool {
-    rec.details?.totals?.estimatedUsd == nil
+    let hasTotalsCost = (rec.details?.totals?.estimatedUsd != nil)
+        || (rec.details?.totals?.actualUsd != nil)
+    return !hasTotalsCost
         || hasNilProviderCost(rec)
         || hasNilWorkloadCost(rec)
 }
@@ -1146,27 +1155,48 @@ func unknownCostContributorPhrase(_ rec: UsageRecord) -> String {
     return "\(count) \(count == 1 ? "provider" : "providers") with unknown cost"
 }
 
-/// t_d59ed1ce: Chip text for the Collected-history Est. USD total.
-/// Gate false → compactCost unchanged (a genuine $0.00 stays "$0.00" — the
-/// gate is about unknown contributors, not about zero). Gate true with a
-/// non-nil totals value → qualified "≥ $X" floored toward negative infinity so
-/// the displayed figure is always a true lower bound. Totals nil → "—" unchanged.
-func totalsCostChipText(_ rec: UsageRecord) -> String {
-    guard let n = rec.details?.totals?.estimatedUsd else { return compactCost(nil) }
-    return hasUnknownCostContributor(rec) ? "≥ \(compactCostFloor(n))" : compactCost(n)
+/// Chip label for the Collected-history USD total: switches to "Actual USD"
+/// when only provider-reported `actualUsd` is observed (`estimatedUsd == nil`).
+func totalsCostChipLabel(_ rec: UsageRecord) -> String {
+    if rec.details?.totals?.estimatedUsd == nil && rec.details?.totals?.actualUsd != nil {
+        return "Actual USD"
+    }
+    return "Est. USD"
 }
 
-/// t_d59ed1ce: Help text for the Collected-history Est. USD chip. When
+/// t_d59ed1ce: Chip text for the Collected-history USD total.
+/// Prefers `estimatedUsd` when present and surfaces `actualUsd` when
+/// `estimatedUsd == nil && actualUsd != nil` (avoiding "—" for actual-cost-only
+/// records). Gate false → compactCost unchanged (a genuine $0.00 stays "$0.00").
+/// Gate true with a non-nil totals value → qualified "≥ $X" floored toward
+/// negative infinity so the displayed figure is always a true lower bound.
+func totalsCostChipText(_ rec: UsageRecord) -> String {
+    if let n = rec.details?.totals?.estimatedUsd {
+        return hasUnknownCostContributor(rec) ? "≥ \(compactCostFloor(n))" : compactCost(n)
+    }
+    if let actual = rec.details?.totals?.actualUsd {
+        return hasUnknownCostContributor(rec) ? "≥ \(compactCostFloor(actual))" : compactCost(actual)
+    }
+    return compactCost(nil)
+}
+
+/// t_d59ed1ce: Help text for the Collected-history USD chip. When
 /// qualifying, never claim a bare "Recorded estimate" — state that the shown
 /// value is the sum of known providers only.
 func totalsCostChipHelp(_ rec: UsageRecord) -> String {
-    guard rec.details?.totals?.estimatedUsd != nil else {
-        return "Cost unavailable; not zero — no estimate reported"
+    if let est = rec.details?.totals?.estimatedUsd {
+        if hasUnknownCostContributor(rec) {
+            return "Sum of known providers; \(unknownCostContributorPhrase(rec)) — total may be higher"
+        }
+        return "Recorded estimate: \(compactCost(est)); costs may be unreported by some providers"
     }
-    if hasUnknownCostContributor(rec) {
-        return "Sum of known providers; \(unknownCostContributorPhrase(rec)) — total may be higher"
+    if let actual = rec.details?.totals?.actualUsd {
+        if hasUnknownCostContributor(rec) {
+            return "Recorded actual sum of known providers; \(unknownCostContributorPhrase(rec)) — total may be higher"
+        }
+        return "Recorded actual: \(compactCost(actual)) (database observation; not invoice reconciliation)"
     }
-    return "Recorded estimate: \(compactCost(rec.details?.totals?.estimatedUsd)); costs may be unreported by some providers"
+    return "Cost unavailable; not zero — no estimate reported"
 }
 
 // MARK: - B2: Workload helpers (free functions for testability)
@@ -1543,7 +1573,10 @@ func formatUsageReceipt(_ rec: UsageRecord, loadState: UsageModel.LoadState,
     // Recorded history totals
     if let totals = rec.details?.totals {
         if let tokens = totals.tokens {
-            if totals.partialTokens == true || (rec.modelUsage?.values.contains(where: { $0.hasPartialComponent }) == true) {
+            let recordedPartial = (totals.partialTokens == true)
+                || (totals.partialTokens == nil
+                    && rec.modelUsage?.values.contains(where: { $0.hasPartialCoreComponent }) == true)
+            if recordedPartial {
                 lines.append("Recorded history: at least \(exactTokens(tokens)) (some token counts unavailable)")
             } else {
                 lines.append("Recorded history: \(exactTokens(tokens))")
@@ -1730,7 +1763,8 @@ struct AppVersion: Equatable {
 
 func appVersionDescription() -> String { AppVersion.current.description }
 
-/// Structured workload/task row carrying partial-token and unknown-call metadata.
+/// Structured workload/task row carrying partial-token, unknown-call, actual-cost,
+/// and row-status metadata.
 struct WorkloadEntry: Equatable {
     let name: String
     let tokens: Int?
@@ -1738,6 +1772,30 @@ struct WorkloadEntry: Equatable {
     let calls: Int?
     let unknownCallRows: Int
     let estimatedUsd: Double?
+    let actualUsd: Double?
+    let latestStatusRows: [String: Int]?
+
+    var unknownCostRows: Int {
+        latestStatusRows?["unknown"] ?? 0
+    }
+
+    init(name: String,
+         tokens: Int?,
+         partialTokens: Bool,
+         calls: Int?,
+         unknownCallRows: Int,
+         estimatedUsd: Double?,
+         actualUsd: Double? = nil,
+         latestStatusRows: [String: Int]? = nil) {
+        self.name = name
+        self.tokens = tokens
+        self.partialTokens = partialTokens
+        self.calls = calls
+        self.unknownCallRows = unknownCallRows
+        self.estimatedUsd = estimatedUsd
+        self.actualUsd = actualUsd
+        self.latestStatusRows = latestStatusRows
+    }
 }
 
 /// Sort tasks by priority (explicit before ordinary/unknown/other), then
@@ -1769,9 +1827,21 @@ func sortedTaskEntries(_ rec: UsageRecord) -> [WorkloadEntry] {
             partialTokens: $0.value.partialTokens == true,
             calls: $0.value.calls,
             unknownCallRows: $0.value.unknownCallRows ?? 0,
-            estimatedUsd: $0.value.estimatedUsd
+            estimatedUsd: $0.value.estimatedUsd,
+            actualUsd: $0.value.actualUsd,
+            latestStatusRows: $0.value.latestStatusRows
         )
     }
+}
+
+/// Display helper for a workload row's USD column, consistent with `providerCostDisplay`
+/// (surfaces `actualUsd` when present and qualifies with `≥` when `latestStatusRows["unknown"] > 0`).
+func workloadCostDisplay(_ task: WorkloadEntry) -> (value: String, sublabel: String?, help: String) {
+    providerCostDisplay(
+        estimatedUsd: task.estimatedUsd,
+        actualUsd: task.actualUsd,
+        unknownCostRows: task.unknownCostRows
+    )
 }
 
 /// Display helper for a workload row's token column (honors partialTokens with floor + ≥,
@@ -1837,7 +1907,22 @@ func formatWorkloadAccessibilitySummary(_ task: WorkloadEntry, saturated: Bool =
         parts.append("Tokens not recorded")
     }
 
-    if let usd = task.estimatedUsd {
+    if task.unknownCostRows > 0 {
+        let suffix = " (\(unknownCostRowsDescription(task.unknownCostRows)))"
+        if let actual = task.actualUsd, let estimated = task.estimatedUsd {
+            parts.append("Actual cost at least \(compactCostFloor(actual)), Estimated cost at least \(compactCostFloor(estimated))\(suffix)")
+        } else if let actual = task.actualUsd {
+            parts.append("Actual cost at least \(compactCostFloor(actual))\(suffix)")
+        } else if let usd = task.estimatedUsd {
+            parts.append("Cost at least \(compactCostFloor(usd))\(suffix)")
+        } else {
+            parts.append("Cost unavailable; not zero")
+        }
+    } else if let actual = task.actualUsd, let estimated = task.estimatedUsd {
+        parts.append("Actual cost \(compactCost(actual)), Estimated cost \(compactCost(estimated))")
+    } else if let actual = task.actualUsd {
+        parts.append("Actual cost \(compactCost(actual))")
+    } else if let usd = task.estimatedUsd {
         parts.append("Cost \(compactCost(usd))")
     } else {
         parts.append("Cost unavailable; not zero")
@@ -1874,17 +1959,37 @@ func providerDisplayLabel(_ p: String) -> String {
     }
 }
 
-/// Per-provider cost breakdown preserving estimated and actual USD as separate facts (#6.12 / #5.8).
+/// Per-provider cost breakdown preserving estimated USD, actual USD, and
+/// unknown-cost row counts as separate facts (#6.12 / #5.8).
 struct ProviderCostBreakdown: Equatable {
     let estimatedUsd: Double?
     let actualUsd: Double?
+    let unknownCostRows: Int
+
+    init(estimatedUsd: Double?, actualUsd: Double?, unknownCostRows: Int = 0) {
+        self.estimatedUsd = estimatedUsd
+        self.actualUsd = actualUsd
+        self.unknownCostRows = unknownCostRows
+    }
 }
 
-/// Display helper for a provider row's USD column (#6.12 / #5.8).
-/// Prefers `actualUsd` when present (with `"actual"` sublabel) and keeps
-/// estimated & actual as separate facts (never summed) in `.help`.
-func providerCostDisplay(estimatedUsd: Double?, actualUsd: Double?) -> (value: String, sublabel: String?, help: String) {
+/// Display helper for a provider or workload row's USD column (#6.12 / #5.8).
+/// Prefers `actualUsd` when present (with `"actual"` sublabel), keeps estimated
+/// & actual as separate facts (never summed) in `.help`, and qualifies sums with
+/// downward-floored `"≥ $X"` when `unknownCostRows > 0`.
+func providerCostDisplay(estimatedUsd: Double?,
+                         actualUsd: Double?,
+                         unknownCostRows: Int = 0) -> (value: String, sublabel: String?, help: String) {
+    let hasUnknown = unknownCostRows > 0
     if let actual = actualUsd, let estimated = estimatedUsd {
+        if hasUnknown {
+            let unknownDesc = unknownCostRowsDescription(unknownCostRows)
+            return (
+                "≥ \(compactCostFloor(actual))",
+                "actual",
+                "Recorded actual: at least \(compactCostFloor(actual)); recorded estimate: at least \(compactCostFloor(estimated)) (\(unknownDesc) — total may be higher; separate facts — do not sum; not invoice reconciliation)"
+            )
+        }
         return (
             compactCost(actual),
             "actual",
@@ -1892,6 +1997,14 @@ func providerCostDisplay(estimatedUsd: Double?, actualUsd: Double?) -> (value: S
         )
     }
     if let actual = actualUsd {
+        if hasUnknown {
+            let unknownDesc = unknownCostRowsDescription(unknownCostRows)
+            return (
+                "≥ \(compactCostFloor(actual))",
+                "actual",
+                "Recorded actual: at least \(compactCostFloor(actual)) (\(unknownDesc) — total may be higher; database observation; not invoice reconciliation)"
+            )
+        }
         return (
             compactCost(actual),
             "actual",
@@ -1899,6 +2012,14 @@ func providerCostDisplay(estimatedUsd: Double?, actualUsd: Double?) -> (value: S
         )
     }
     if let estimated = estimatedUsd {
+        if hasUnknown {
+            let unknownDesc = unknownCostRowsDescription(unknownCostRows)
+            return (
+                "≥ \(compactCostFloor(estimated))",
+                nil,
+                "Recorded estimate: at least \(compactCostFloor(estimated)) (\(unknownDesc) — total may be higher)"
+            )
+        }
         return (
             compactCost(estimated),
             nil,
@@ -1913,6 +2034,7 @@ func formatProviderAccessibilitySummary(providerName: String,
                                         usage: ProviderUsage,
                                         costUsd: Double?,
                                         actualUsd: Double? = nil,
+                                        unknownCostRows: Int = 0,
                                         saturated: Bool = false) -> String {
     var parts: [String] = [providerDisplayLabel(providerName)]
     if let t = usage.tokens {
@@ -1924,7 +2046,18 @@ func formatProviderAccessibilitySummary(providerName: String,
     } else {
         parts.append(nilTokenHelpText(saturated: saturated))
     }
-    if let actual = actualUsd, let estimated = costUsd {
+    if unknownCostRows > 0 {
+        let suffix = " (\(unknownCostRowsDescription(unknownCostRows)))"
+        if let actual = actualUsd, let estimated = costUsd {
+            parts.append("Actual cost at least \(compactCostFloor(actual)), Estimated cost at least \(compactCostFloor(estimated))\(suffix)")
+        } else if let actual = actualUsd {
+            parts.append("Actual cost at least \(compactCostFloor(actual))\(suffix)")
+        } else if let usd = costUsd {
+            parts.append("Cost at least \(compactCostFloor(usd))\(suffix)")
+        } else {
+            parts.append("Cost unavailable; not zero")
+        }
+    } else if let actual = actualUsd, let estimated = costUsd {
         parts.append("Actual cost \(compactCost(actual)), Estimated cost \(compactCost(estimated))")
     } else if let actual = actualUsd {
         parts.append("Actual cost \(compactCost(actual))")
@@ -2078,10 +2211,21 @@ func todayModelTokensDisplay(tokens: Int, isPartial: Bool) -> (value: String, he
     return (compactTokens(Double(tokens)), exactTokens(tokens))
 }
 
-/// F5: Check if any workload row has a nil estimated cost.
+/// F5: Check if any workload row has a genuinely unavailable cost (neither
+/// estimated nor actual USD observed, and not exclusively subscription-included).
 func hasNilWorkloadCost(_ rec: UsageRecord) -> Bool {
     guard let tasks = rec.details?.tasks else { return false }
-    return tasks.values.contains { $0.estimatedUsd == nil }
+    return tasks.values.contains { task in
+        if task.estimatedUsd != nil || task.actualUsd != nil {
+            return false
+        }
+        let included = task.latestStatusRows?["included"] ?? 0
+        let unknown = task.latestStatusRows?["unknown"] ?? 0
+        if included > 0 && unknown == 0 {
+            return false
+        }
+        return true
+    }
 }
 
 /// F6: Format call-coverage warning for the summary.
@@ -2149,6 +2293,99 @@ func emptySectionStorePaths(launchScope: CollectionLaunchScope) -> [String] {
 func emptySectionScopeCaveat(launchScope: CollectionLaunchScope) -> String {
     "Scope: \(scopeDescription(launchScope: launchScope)) · reads local databases read-only; "
         + "never creates missing store files"
+}
+
+/// Resolve effective HERMES_HOME directory matching collector semantics:
+/// `os.environ.get("HERMES_HOME") or "~/.hermes"`.
+func effectiveHermesHome(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+    if let raw = environment["HERMES_HOME"], !raw.isEmpty {
+        let expanded = (raw as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded, isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes", isDirectory: true)
+}
+
+/// Strictly local SQLite checkpoint database path used by the collector to track
+/// per-day counter deltas for multi-day sessions without network or credentials.
+func defaultCheckpointDBURL(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+    homeDirectory
+        .appendingPathComponent("Library/Application Support/ca.andrehugo.hermes-usage", isDirectory: true)
+        .appendingPathComponent("delta-checkpoints.sqlite3", isDirectory: false)
+}
+
+/// Concise human-readable presentation of `details.dailyAttribution` surfaced in
+/// the popover Today/7d section to distinguish exact local delta checkpoints
+/// from message-weighted or wall-clock span estimates.
+struct DailyAttributionPresentation: Equatable {
+    let subtitle: String
+    let help: String
+    let isExactCheckpoints: Bool
+}
+
+func dailyAttributionPresentation(_ raw: String?) -> DailyAttributionPresentation? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let lower = trimmed.lowercased()
+    if lower.hasPrefix("skipped") {
+        return nil
+    }
+    if lower == "local_delta_checkpoints"
+        || (lower.contains("local_delta_checkpoints") && !lower.contains("fallback")) {
+        return DailyAttributionPresentation(
+            subtitle: "Daily split: exact local delta checkpoints",
+            help: "Multi-day sessions are attributed using exact local delta checkpoints recorded on this Mac.",
+            isExactCheckpoints: true
+        )
+    }
+    if lower == "local_delta_checkpoints_with_fallback"
+        || ((lower.contains("delta") || lower.contains("checkpoint"))
+            && (lower.contains("fallback") || lower.contains("estimate") || lower.contains("mixed"))) {
+        return DailyAttributionPresentation(
+            subtitle: "Daily split: local checkpoints + estimates",
+            help: "Observed intervals use exact local delta checkpoints; offline or pre-checkpoint gaps fall back to message-activity or span estimates.",
+            isExactCheckpoints: false
+        )
+    }
+    if lower == "message_weights" || lower.contains("assistant-message") || lower.contains("message_weight") {
+        return DailyAttributionPresentation(
+            subtitle: "Daily split: estimated from message activity",
+            help: "Multi-day sessions are attributed from local assistant-message activity or row timestamps.",
+            isExactCheckpoints: false
+        )
+    }
+    if lower == "uniform_span" || lower.contains("uniform") || lower.contains("span") {
+        return DailyAttributionPresentation(
+            subtitle: "Daily split: estimated across session span",
+            help: "Multi-day sessions are apportioned across their active local wall-clock span.",
+            isExactCheckpoints: false
+        )
+    }
+    return DailyAttributionPresentation(
+        subtitle: "Daily split: \(trimmed)",
+        help: "Daily attribution: \(trimmed)",
+        isExactCheckpoints: false
+    )
+}
+
+/// Header title for the Today section, reflecting exact local delta checkpoints
+/// when available instead of unconditionally calling today's count estimated.
+func todaySectionHeader(dayLabel: String, attribution: DailyAttributionPresentation?) -> String {
+    if attribution?.isExactCheckpoints == true {
+        return "\(dayLabel.capitalized) — local tokens"
+    }
+    return "\(dayLabel.capitalized) — estimated tokens"
+}
+
+/// Concise stale-day suffix for the narrow menu bar item when displaying a
+/// prior day's token total (e.g. "yest", "3d ago", "stale").
+func staleDayMenuBarCue(snapshotDay: Date?, now: Date = Date()) -> String {
+    guard let snapshotDay else { return "stale" }
+    let cal = Calendar.current
+    let days = cal.dateComponents([.day], from: cal.startOfDay(for: snapshotDay), to: cal.startOfDay(for: now)).day ?? 1
+    if days == 1 { return "yest" }
+    if days > 1 { return "\(days)d ago" }
+    return "stale"
 }
 
 /// A1 + #15: Capture the launch scope BEFORE any refresh. Matches the
@@ -2223,11 +2460,25 @@ func resolveProviderActualCost(rec: UsageRecord, providerName: String, legacyAct
     resolveProviderDetailUsd(rec: rec, providerName: providerName, legacyValue: legacyActualCost, extract: { $0.actualUsd })
 }
 
-/// Resolve both estimated and actual USD for a provider row without summing them (#6.12 / #5.8).
+/// Resolve per-provider unknown-cost row counts from `details.providers`,
+/// matching `resolveProviderCost`'s canonical exact lookup and legacy fold.
+func resolveProviderUnknownCostRows(rec: UsageRecord, providerName: String) -> Int {
+    guard let providers = rec.details?.providers else { return 0 }
+    if rec.details?.providerKeySpace == "canonical" {
+        return providers[providerName]?.latestStatusRows?["unknown"] ?? 0
+    }
+    return providers.keys.sorted().reduce(0) { acc, key in
+        guard cleanProvider(key) == providerName else { return acc }
+        return acc + (providers[key]?.latestStatusRows?["unknown"] ?? 0)
+    }
+}
+
+/// Resolve estimated USD, actual USD, and unknown-cost row counts for a provider row without summing them (#6.12 / #5.8).
 func resolveProviderCostBreakdown(rec: UsageRecord, providerName: String, usage: ProviderUsage) -> ProviderCostBreakdown {
     ProviderCostBreakdown(
         estimatedUsd: resolveProviderCost(rec: rec, providerName: providerName, legacyCost: usage.estimatedCostUsd),
-        actualUsd: resolveProviderActualCost(rec: rec, providerName: providerName, legacyActualCost: usage.actualCostUsd)
+        actualUsd: resolveProviderActualCost(rec: rec, providerName: providerName, legacyActualCost: usage.actualCostUsd),
+        unknownCostRows: resolveProviderUnknownCostRows(rec: rec, providerName: providerName)
     )
 }
 
@@ -2264,12 +2515,29 @@ struct SystemDeadlineClock: DeadlineClock {
     func now() -> Date { Date() }
 }
 
+/// Execution mode for a collector invocation.
+enum CollectorRunMode: Equatable, Sendable {
+    /// Full local scan of SQLite stores + quota snapshots (`--force` + optional `--checkpoint-db`).
+    case full
+    /// Lightweight quota-only refresh (`--limits-only`, skips SQLite scan and `--checkpoint-db`).
+    case limitsOnly
+}
+
 /// How the collector subprocess is spawned. Production uses /usr/bin/python3;
 /// tests substitute synthetic scripts (R1/I2).
 protocol CollectorExecuting: Sendable {
-    /// Run the collector with the given timeout and output byte caps.
+    /// Run the collector with the given timeout and output byte caps (full mode).
     /// Returns a completed outcome — never blocks past `timeout`.
     func run(timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome
+
+    /// Run the collector in the requested mode (`full` vs `limitsOnly`).
+    func run(mode: CollectorRunMode, timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome
+}
+
+extension CollectorExecuting {
+    func run(mode: CollectorRunMode, timeout: TimeInterval, maxOutputBytes: Int, maxErrorBytes: Int) -> CollectorOutcome {
+        run(timeout: timeout, maxOutputBytes: maxOutputBytes, maxErrorBytes: maxErrorBytes)
+    }
 }
 
 private struct MissingCollectorExecutor: CollectorExecuting {
@@ -2280,16 +2548,24 @@ private struct MissingCollectorExecutor: CollectorExecuting {
     }
 }
 
-/// Resolve the default collector executor safely without force-unwrapping `Bundle.main.resourceURL` (#8.11).
-func defaultCollectorExecutor(resourceURL: URL? = Bundle.main.resourceURL) -> CollectorExecuting {
+private func makeDefaultCollectorExecutor(resourceURL: URL?,
+                                          checkpointDBURL: URL?) -> CollectorExecuting {
     guard let resourceURL else {
         return MissingCollectorExecutor(
             reason: "Bundled collector script unavailable (missing app bundle resources)"
         )
     }
     return PythonCollectorExecutor(
-        scriptPath: resourceURL.appendingPathComponent("collector/hermes-usage.py").path
+        scriptPath: resourceURL.appendingPathComponent("collector/hermes-usage.py").path,
+        checkpointDBURL: checkpointDBURL
     )
+}
+
+/// Resolve the default collector executor safely without force-unwrapping `Bundle.main.resourceURL` (#8.11),
+/// wiring local delta-checkpointing to `~/Library/Application Support/ca.andrehugo.hermes-usage/delta-checkpoints.sqlite3`.
+func defaultCollectorExecutor(resourceURL: URL? = Bundle.main.resourceURL,
+                              checkpointDBURL: URL? = defaultCheckpointDBURL()) -> CollectorExecuting {
+    makeDefaultCollectorExecutor(resourceURL: resourceURL, checkpointDBURL: checkpointDBURL)
 }
 
 enum CollectorRunner {
@@ -2373,15 +2649,45 @@ func sanitizedCollectorEnvironment(_ base: [String: String] = ProcessInfo.proces
 /// an overdue child before reaping it (R1, #11, #48).
 struct PythonCollectorExecutor: CollectorExecuting {
     let scriptPath: String
+    let checkpointDBURL: URL?
+
+    init(scriptPath: String, checkpointDBURL: URL? = nil) {
+        self.scriptPath = scriptPath
+        self.checkpointDBURL = checkpointDBURL
+    }
+
+    /// Build `/usr/bin/python3` arguments for the requested run mode.
+    /// Passes `["--checkpoint-db", url.path]` on `.full` runs when configured,
+    /// and NEVER passes `--checkpoint-db` on `.limitsOnly` runs.
+    func buildArguments(mode: CollectorRunMode) -> [String] {
+        // -I: isolated mode (ignores PYTHON* env vars, user site, script dir on sys.path)
+        // -B: don't write .pyc bytecode inside the signed app bundle
+        var args = ["-I", "-B", scriptPath]
+        switch mode {
+        case .full:
+            args.append("--force")
+            if let dbURL = checkpointDBURL {
+                args.append(contentsOf: ["--checkpoint-db", dbURL.path])
+            }
+        case .limitsOnly:
+            args.append("--limits-only")
+        }
+        return args
+    }
 
     func run(timeout: TimeInterval,
              maxOutputBytes: Int,
              maxErrorBytes: Int) -> CollectorOutcome {
+        run(mode: .full, timeout: timeout, maxOutputBytes: maxOutputBytes, maxErrorBytes: maxErrorBytes)
+    }
+
+    func run(mode: CollectorRunMode,
+             timeout: TimeInterval,
+             maxOutputBytes: Int,
+             maxErrorBytes: Int) -> CollectorOutcome {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        // -I: isolated mode (ignores PYTHON* env vars, user site, script dir on sys.path)
-        // -B: don't write .pyc bytecode inside the signed app bundle
-        task.arguments = ["-I", "-B", scriptPath, "--force"]
+        task.arguments = buildArguments(mode: mode)
         task.environment = sanitizedCollectorEnvironment()
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -2609,14 +2915,298 @@ private final class PipeReader: @unchecked Sendable {
 }
 
 
+// MARK: - Event-driven local file watching (FSEvents)
+
+/// Classified local filesystem change under `effectiveHermesHome()`.
+enum HermesFileEventKind: Equatable, Sendable {
+    /// Changes solely under `usage-export/` → fast `--limits-only` quota sync.
+    case usageExportOnly
+    /// Changes touching `state.db*`, `profiles/`, or root store structure → full refresh.
+    case localStore
+}
+
+/// Normalize a filesystem path by stripping trailing slashes (preserving "/").
+private func stripTrailingSlashes(_ path: String) -> String {
+    guard path.count > 1 else { return path }
+    var result = path
+    while result.count > 1 && result.hasSuffix("/") {
+        result.removeLast()
+    }
+    return result
+}
+
+/// Resolve the true POSIX real path (preserving `/private` prefixes that
+/// `URL.resolvingSymlinksInPath()` strips on macOS, matching CoreServices FSEvents).
+/// If the target path does not exist yet, resolves its deepest existing ancestor
+/// and re-appends the remaining path components.
+private func posixRealPath(_ url: URL) -> String {
+    let standardized = stripTrailingSlashes(url.standardizedFileURL.path)
+    var probe = standardized
+    var trailing: [String] = []
+    while true {
+        if let cPath = Darwin.realpath(probe, nil) {
+            defer { Darwin.free(cPath) }
+            let resolvedBase = stripTrailingSlashes(String(cString: cPath))
+            if trailing.isEmpty {
+                return resolvedBase
+            }
+            if resolvedBase == "/" {
+                return "/" + trailing.reversed().joined(separator: "/")
+            }
+            return ([resolvedBase] + trailing.reversed()).joined(separator: "/")
+        }
+        let parent = (probe as NSString).deletingLastPathComponent
+        let base = (probe as NSString).lastPathComponent
+        if parent.isEmpty || parent == probe {
+            return standardized
+        }
+        trailing.append(base)
+        probe = parent
+    }
+}
+
+/// Compute the relative path of `eventPath` beneath `hermesHome` (matching either
+/// the standardized path or POSIX real path, since macOS FSEvents delivers
+/// real paths such as `/private/var/...` for `/var/...`).
+private func relativePathUnderHermesHome(_ eventPath: String,
+                                         rawRoot: String,
+                                         realRoot: String) -> String? {
+    let cleaned = stripTrailingSlashes(eventPath)
+    for root in (rawRoot == realRoot ? [rawRoot] : [realRoot, rawRoot]) {
+        if cleaned == root {
+            return ""
+        }
+        let prefix = root == "/" ? "/" : root + "/"
+        if cleaned.hasPrefix(prefix) {
+            return String(cleaned.dropFirst(prefix.count))
+        }
+    }
+    return nil
+}
+
+/// Classify a batch of filesystem event paths under `hermesHome`.
+/// - `.localStore` dominates if any path touches `state.db`, `state.db-wal`,
+///   `state.db-shm`, `state.db-journal`, `profiles/` (directory or profile store files),
+///   or the root `hermesHome` directory itself.
+/// - `.usageExportOnly` if all relevant paths lie under `usage-export/`.
+/// - `nil` if all paths are unrelated files (e.g. logs, config, `.DS_Store`).
+func classifyHermesFileEventPaths(_ paths: [String], hermesHome: URL) -> HermesFileEventKind? {
+    let rawRoot = stripTrailingSlashes(hermesHome.standardizedFileURL.path)
+    let realRoot = posixRealPath(hermesHome)
+    var sawUsageExport = false
+
+    for rawPath in paths {
+        guard let rel = relativePathUnderHermesHome(rawPath, rawRoot: rawRoot, realRoot: realRoot) else {
+            continue
+        }
+        // Root directory created/changed/coalesced
+        if rel.isEmpty {
+            return .localStore
+        }
+        // Exported quota snapshots under usage-export/
+        if rel == "usage-export" || rel.hasPrefix("usage-export/") {
+            sawUsageExport = true
+            continue
+        }
+        // Root SQLite store and WAL/SHM/journal sidecars
+        if rel == "state.db" || rel == "state.db-wal" || rel == "state.db-shm" || rel == "state.db-journal" {
+            return .localStore
+        }
+        // Profiles directory or per-profile SQLite stores
+        if rel == "profiles" || rel.hasPrefix("profiles/") {
+            if rel == "profiles" {
+                return .localStore
+            }
+            let components = rel.split(separator: "/")
+            // Directory-level profile change (`profiles/<name>`) or store/WAL/SHM/journal write
+            if components.count == 2 {
+                return .localStore
+            }
+            if let last = components.last {
+                let name = String(last)
+                if name == "state.db" || name == "state.db-wal" || name == "state.db-shm" || name == "state.db-journal" {
+                    return .localStore
+                }
+            }
+        }
+    }
+
+    return sawUsageExport ? .usageExportOnly : nil
+}
+
+/// Testable abstraction for watching local Hermes usage files.
+protocol HermesFileWatcher: AnyObject, Sendable {
+    func start(handler: @escaping @Sendable (HermesFileEventKind) -> Void)
+    func stop()
+}
+
+/// Thread-safe callback context retained by `FSEventStreamContext` and released
+/// automatically by CoreServices when `FSEventStreamRelease` runs.
+private final class FSEventsCallbackBox: @unchecked Sendable {
+    let hermesHome: URL
+    private let lock = NSLock()
+    private var cancelled = false
+    private var handler: (@Sendable (HermesFileEventKind) -> Void)?
+
+    init(hermesHome: URL, handler: @escaping @Sendable (HermesFileEventKind) -> Void) {
+        self.hermesHome = hermesHome
+        self.handler = handler
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        handler = nil
+        lock.unlock()
+    }
+
+    func emit(_ kind: HermesFileEventKind) {
+        lock.lock()
+        let activeHandler = cancelled ? nil : handler
+        lock.unlock()
+        activeHandler?(kind)
+    }
+}
+
+private let hermesFSEventsCallback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPaths, eventFlags, _ in
+    guard let info = clientCallBackInfo else { return }
+    let box = Unmanaged<FSEventsCallbackBox>.fromOpaque(info).takeUnretainedValue()
+
+    var mustRescan = false
+    for i in 0..<numEvents {
+        let flags = eventFlags[i]
+        if (flags & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)) != 0
+            || (flags & FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged)) != 0 {
+            mustRescan = true
+            break
+        }
+    }
+    if mustRescan {
+        box.emit(.localStore)
+        return
+    }
+
+    let cfArray = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
+    let count = min(numEvents, CFArrayGetCount(cfArray))
+    var paths: [String] = []
+    paths.reserveCapacity(count)
+    for i in 0..<count {
+        if let rawPtr = CFArrayGetValueAtIndex(cfArray, i) {
+            let cfStr = Unmanaged<CFString>.fromOpaque(rawPtr).takeUnretainedValue()
+            paths.append(cfStr as String)
+        }
+    }
+
+    if let kind = classifyHermesFileEventPaths(paths, hermesHome: box.hermesHome) {
+        box.emit(kind)
+    }
+}
+
+private let hermesFSEventsReleaseBox: CFAllocatorReleaseCallBack = { ptr in
+    guard let ptr else { return }
+    Unmanaged<FSEventsCallbackBox>.fromOpaque(ptr).release()
+}
+
+/// CoreServices `FSEventStream`-based local directory watcher running on a
+/// dedicated serial `DispatchQueue`. Handles SQLite WAL commits (`state.db-wal`/
+/// `-shm`), dynamically created profiles (`profiles/*`), and atomic quota file
+/// replacements (`usage-export/*.json`), with clean leak-free teardown.
+final class FSEventsHermesWatcher: HermesFileWatcher, @unchecked Sendable {
+    let hermesHome: URL
+    private let queue: DispatchQueue
+    private let latency: CFTimeInterval
+    private let lock = NSLock()
+    private var stream: FSEventStreamRef?
+    private var callbackBox: FSEventsCallbackBox?
+
+    init(hermesHome: URL,
+         latency: CFTimeInterval = 0.1,
+         queue: DispatchQueue = DispatchQueue(label: "com.hermes.usage.fsevents", qos: .utility)) {
+        self.hermesHome = hermesHome
+        self.latency = latency
+        self.queue = queue
+    }
+
+    func start(handler: @escaping @Sendable (HermesFileEventKind) -> Void) {
+        stop()
+
+        let box = FSEventsCallbackBox(hermesHome: hermesHome, handler: handler)
+        let retainedPtr = Unmanaged.passRetained(box).toOpaque()
+        var context = FSEventStreamContext(
+            version: 0,
+            info: retainedPtr,
+            retain: nil,
+            release: hermesFSEventsReleaseBox,
+            copyDescription: nil
+        )
+
+        let watchPath = posixRealPath(hermesHome)
+        let pathsToWatch = [watchPath] as CFArray
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagFileEvents
+                | kFSEventStreamCreateFlagNoDefer
+                | kFSEventStreamCreateFlagUseCFTypes
+        )
+
+        guard let createdStream = FSEventStreamCreate(
+            kCFAllocatorDefault,
+            hermesFSEventsCallback,
+            &context,
+            pathsToWatch,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            latency,
+            flags
+        ) else {
+            // Stream creation failed — balance the manual passRetained above.
+            Unmanaged<FSEventsCallbackBox>.fromOpaque(retainedPtr).release()
+            return
+        }
+
+        FSEventStreamSetDispatchQueue(createdStream, queue)
+        let started = FSEventStreamStart(createdStream)
+        guard started else {
+            FSEventStreamInvalidate(createdStream)
+            FSEventStreamRelease(createdStream)
+            return
+        }
+
+        lock.lock()
+        self.stream = createdStream
+        self.callbackBox = box
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        let activeStream = stream
+        let activeBox = callbackBox
+        stream = nil
+        callbackBox = nil
+        lock.unlock()
+
+        activeBox?.cancel()
+        if let activeStream {
+            FSEventStreamStop(activeStream)
+            FSEventStreamInvalidate(activeStream)
+            FSEventStreamRelease(activeStream)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+}
+
 /// Thread-safe container for `UsageModel`'s RunLoop timers, notification observers,
-/// and active refresh task so `nonisolated deinit` can tear them down cleanly with
-/// zero Swift 6 `-warn-concurrency` warnings.
+/// FSEvents file watcher, debounce work item, and active refresh task so
+/// `nonisolated deinit` can tear them down cleanly with zero Swift 6 `-warn-concurrency` warnings.
 private final class UsageModelLifecycleHandles: @unchecked Sendable {
     private let lock = NSLock()
     private var displayTimer: Timer?
     private var refreshTimer: Timer?
     private var quotaBoundaryTimer: Timer?
+    private var debounceWorkItem: DispatchWorkItem?
+    private var fileWatcher: HermesFileWatcher?
     private var wakeObserver: NSObjectProtocol?
     private var dayChangeObserver: NSObjectProtocol?
     private var timeZoneObserver: NSObjectProtocol?
@@ -2646,6 +3236,22 @@ private final class UsageModelLifecycleHandles: @unchecked Sendable {
         old?.invalidate()
     }
 
+    func setDebounceWorkItem(_ item: DispatchWorkItem?) {
+        lock.lock()
+        let old = debounceWorkItem
+        debounceWorkItem = item
+        lock.unlock()
+        old?.cancel()
+    }
+
+    func setFileWatcher(_ watcher: HermesFileWatcher?) {
+        lock.lock()
+        let old = fileWatcher
+        fileWatcher = watcher
+        lock.unlock()
+        old?.stop()
+    }
+
     func setObservers(wake: NSObjectProtocol?, dayChange: NSObjectProtocol?, timeZone: NSObjectProtocol?) {
         lock.lock()
         wakeObserver = wake
@@ -2670,6 +3276,8 @@ private final class UsageModelLifecycleHandles: @unchecked Sendable {
         let dTimer = displayTimer
         let rTimer = refreshTimer
         let qTimer = quotaBoundaryTimer
+        let dWork = debounceWorkItem
+        let watcher = fileWatcher
         let wObs = wakeObserver
         let dObs = dayChangeObserver
         let tzObs = timeZoneObserver
@@ -2677,11 +3285,15 @@ private final class UsageModelLifecycleHandles: @unchecked Sendable {
         displayTimer = nil
         refreshTimer = nil
         quotaBoundaryTimer = nil
+        debounceWorkItem = nil
+        fileWatcher = nil
         wakeObserver = nil
         dayChangeObserver = nil
         timeZoneObserver = nil
         lock.unlock()
 
+        dWork?.cancel()
+        watcher?.stop()
         task?.cancel()
         dTimer?.invalidate()
         rTimer?.invalidate()
@@ -2716,6 +3328,15 @@ final class UsageModel: ObservableObject {
         case unrecognized(String)  // A6: valid JSON but not a valid usage record
         case failed(String)  // error with no prior record
         case stale(String)   // error but prior record retained
+    }
+
+    /// Default collector executor wired to local delta checkpoints at
+    /// `~/Library/Application Support/ca.andrehugo.hermes-usage/delta-checkpoints.sqlite3`.
+    nonisolated static func defaultCollectorExecutor(
+        resourceURL: URL? = Bundle.main.resourceURL,
+        checkpointDBURL: URL? = defaultCheckpointDBURL()
+    ) -> CollectorExecuting {
+        makeDefaultCollectorExecutor(resourceURL: resourceURL, checkpointDBURL: checkpointDBURL)
     }
 
     @Published var record: UsageRecord?
@@ -2758,9 +3379,21 @@ final class UsageModel: ObservableObject {
     private var startedOnce = false
     /// Scope under which `accounts` were most recently observed (Blind Spot #1).
     private var accountsLaunchScope: CollectionLaunchScope?
-    /// Timestamp when the most recent refresh completed, used to rate-limit
-    /// expired-account refreshes on repeated popover opens (#8.2).
+    /// Timestamp when the most recent full refresh completed.
     private var lastRefreshCompletedAt: Date?
+    /// Timestamp when the most recent account/quota refresh (full or `--limits-only`)
+    /// completed, used to rate-limit expired-account refreshes (#8.2).
+    private var lastAccountRefreshCompletedAt: Date?
+    /// Coalesced dirty flag for triggers that arrive while a refresh is in flight
+    /// (`.full` dominates `.limitsOnly`). Drained immediately once the active run completes.
+    private(set) var pendingRefresh: CollectorRunMode?
+    /// Mode of the currently running collector refresh, if any.
+    private var activeRefreshMode: CollectorRunMode?
+    /// Pending mode accumulated during the trailing file-watcher debounce window
+    /// (`.full` dominates `.limitsOnly`).
+    private var pendingDebouncedMode: CollectorRunMode?
+    /// Diagnostic count of fallback refresh-timer resets (incremented after each full refresh).
+    private(set) var fallbackTimerResetCount: Int = 0
     /// Dedicated non-cooperative GCD queue for blocking subprocess execution (#8.3).
     private let collectorQueue = DispatchQueue(label: "com.hermes.usage.collector", qos: .utility)
     private let lifecycleHandles = UsageModelLifecycleHandles()
@@ -2768,6 +3401,10 @@ final class UsageModel: ObservableObject {
     /// (R1/I2 — lifecycle tests drive synthetic collectors through this).
     private let executor: CollectorExecuting
     private let collectorTimeout: TimeInterval
+    private let limitsDebounceInterval: TimeInterval
+    private let fullDebounceInterval: TimeInterval
+    private let popoverRefreshInterval: TimeInterval
+    private let refreshInterval: TimeInterval
 
     var effectiveAccounts: [AccountSnapshot] {
         accounts ?? record?.accounts ?? []
@@ -2775,17 +3412,38 @@ final class UsageModel: ObservableObject {
 
     init(executor: CollectorExecuting? = nil,
          collectorTimeout: TimeInterval = CollectorRunner.defaultTimeout,
-         launchScope: CollectionLaunchScope = captureLaunchScope()) {
-        self.executor = executor ?? defaultCollectorExecutor()
+         launchScope: CollectionLaunchScope = captureLaunchScope(),
+         fileWatcher: HermesFileWatcher? = nil,
+         startFileWatcher: Bool? = nil,
+         limitsDebounceInterval: TimeInterval = 0.5,
+         fullDebounceInterval: TimeInterval = 1.5,
+         popoverRefreshInterval: TimeInterval = 30,
+         fallbackRefreshInterval: TimeInterval = 900) {
+        self.executor = executor ?? Self.defaultCollectorExecutor()
         self.collectorTimeout = collectorTimeout
+        self.limitsDebounceInterval = limitsDebounceInterval
+        self.fullDebounceInterval = fullDebounceInterval
+        self.popoverRefreshInterval = popoverRefreshInterval
+        self.refreshInterval = fallbackRefreshInterval
         // A1: capture the effective environment once, before the first
         // collector run, so the scope label describes what the child will
         // actually inherit.
         self.launchScope = launchScope
         // Kick off collection immediately at launch, not on first popover open.
         startIfNeeded()
-        // R7: start lightweight display clock (60s interval, no collection) on .common mode.
-        lifecycleHandles.setDisplayTimer(scheduleCommonTimer(interval: 60, repeats: true) { [weak self] in
+        // Real-time local FSEvents watcher (enabled automatically in production or when injected).
+        let shouldWatch = startFileWatcher ?? (fileWatcher != nil || executor == nil)
+        if shouldWatch {
+            let watcher = fileWatcher ?? FSEventsHermesWatcher(hermesHome: effectiveHermesHome())
+            lifecycleHandles.setFileWatcher(watcher)
+            watcher.start { [weak self] kind in
+                Task { @MainActor [weak self] in
+                    self?.handleFileEvent(kind)
+                }
+            }
+        }
+        // R7: start lightweight display clock (60s interval, 5s App Nap tolerance) on .common mode.
+        lifecycleHandles.setDisplayTimer(scheduleCommonTimer(interval: 60, repeats: true, tolerance: 5) { [weak self] in
             Task { @MainActor in self?.displayTick += 1 }
         })
         // #9 + #8.10 + #8.14: wake, calendar-day, and timezone observers call
@@ -2828,12 +3486,27 @@ final class UsageModel: ObservableObject {
     /// ticks continue firing while menus or popovers are tracked.
     private func scheduleCommonTimer(interval: TimeInterval,
                                      repeats: Bool,
+                                     tolerance: TimeInterval = 0,
                                      action: @escaping @Sendable () -> Void) -> Timer {
         let timer = Timer(timeInterval: interval, repeats: repeats) { _ in
             action()
         }
+        if tolerance > 0 {
+            timer.tolerance = tolerance
+        }
         RunLoop.main.add(timer, forMode: .common)
         return timer
+    }
+
+    /// Reset the 900s fallback polling timer (with 60s App Nap tolerance) after
+    /// each completed full refresh so it never double-fires right after a manual
+    /// or FSEvents-driven refresh.
+    private func resetFallbackRefreshTimer() {
+        let tolerance = min(60, refreshInterval * 0.1)
+        lifecycleHandles.setRefreshTimer(scheduleCommonTimer(interval: refreshInterval, repeats: true, tolerance: tolerance) { [weak self] in
+            Task { @MainActor in self?.refresh() }
+        })
+        fallbackTimerResetCount += 1
     }
 
     deinit {
@@ -2846,15 +3519,46 @@ final class UsageModel: ObservableObject {
         start()
     }
 
-    private let refreshInterval: TimeInterval = 900 // 15 min, matches Omarchy default
-
     func start() {
         startedOnce = true
         lifecycleHandles.setRefreshTimer(nil)
         refresh()
-        lifecycleHandles.setRefreshTimer(scheduleCommonTimer(interval: refreshInterval, repeats: true) { [weak self] in
+        let tolerance = min(60, refreshInterval * 0.1)
+        lifecycleHandles.setRefreshTimer(scheduleCommonTimer(interval: refreshInterval, repeats: true, tolerance: tolerance) { [weak self] in
             Task { @MainActor in self?.refresh() }
         })
+    }
+
+    /// Merge two refresh modes where `.full` always dominates `.limitsOnly`.
+    private func mergeRefreshMode(_ existing: CollectorRunMode?, _ incoming: CollectorRunMode) -> CollectorRunMode {
+        if existing == .full || incoming == .full { return .full }
+        return .limitsOnly
+    }
+
+    /// Handle a classified local filesystem event from `HermesFileWatcher` with
+    /// trailing debouncing (~0.5s for `usage-export/`, ~1.5s for SQLite stores).
+    func handleFileEvent(_ kind: HermesFileEventKind) {
+        let incomingMode: CollectorRunMode = (kind == .usageExportOnly) ? .limitsOnly : .full
+        let effectiveMode = mergeRefreshMode(pendingDebouncedMode, incomingMode)
+        pendingDebouncedMode = effectiveMode
+
+        let delay = (effectiveMode == .full) ? fullDebounceInterval : limitsDebounceInterval
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let modeToRun = self.pendingDebouncedMode ?? effectiveMode
+                self.pendingDebouncedMode = nil
+                self.lifecycleHandles.setDebounceWorkItem(nil)
+                switch modeToRun {
+                case .full:
+                    self.refresh()
+                case .limitsOnly:
+                    self.refreshLimitsOnly()
+                }
+            }
+        }
+        lifecycleHandles.setDebounceWorkItem(work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay), execute: work)
     }
 
     /// Recompute time-dependent state on popover show or system wake (#9).
@@ -2863,8 +3567,24 @@ final class UsageModel: ObservableObject {
         rescheduleQuotaBoundaryTimer(now: now)
     }
 
+    /// Called when an `expiresAt` or `resetAt` quota boundary fires: immediately
+    /// refreshes UI display state AND triggers a lightweight `--limits-only`
+    /// local re-read (respecting cooldown) to eliminate the 5-min expired-quota blind spot.
+    func handleQuotaBoundaryReached(now: Date = Date()) {
+        handleClockOrVisibilityEvent(now: now)
+        let lastAcctRefresh = lastAccountRefreshCompletedAt ?? lastRefreshCompletedAt ?? updatedAt
+        if shouldRefreshForStaleAccounts(
+            accounts: effectiveAccounts,
+            lastRefreshAt: lastAcctRefresh,
+            now: now
+        ) {
+            refreshLimitsOnly()
+        }
+    }
+
     /// Schedule a one-shot timer for the earliest upcoming quota window reset or
-    /// snapshot expiry so stale allowances disappear right at the boundary (#9).
+    /// snapshot expiry so stale allowances disappear and local exports re-sync
+    /// right at the boundary (#9).
     func rescheduleQuotaBoundaryTimer(now: Date = Date()) {
         lifecycleHandles.setQuotaBoundaryTimer(nil)
         guard let boundary = nextQuotaBoundary(accounts: effectiveAccounts, now: now) else {
@@ -2873,17 +3593,21 @@ final class UsageModel: ObservableObject {
         let delay = max(0.05, boundary.timeIntervalSince(now) + 0.05)
         lifecycleHandles.setQuotaBoundaryTimer(scheduleCommonTimer(interval: delay, repeats: false) { [weak self] in
             Task { @MainActor in
-                self?.handleClockOrVisibilityEvent()
+                self?.handleQuotaBoundaryReached()
             }
         })
     }
 
-    /// Refresh on popover open/wake/midnight only when the data is stale (failed
-    /// last time, older than the auto interval, from a previous day, or holding
-    /// newly expired/reset-crossed or cooldown-elapsed account snapshots) (R6, #8.2).
+    /// Refresh on popover open/wake/midnight when data is stale:
+    /// - Retry error/uninitialized states or day rollover immediately.
+    /// - Refresh when data is older than `popoverRefreshInterval` (30s default),
+    ///   while preserving the 60s `accountStaleRefreshCooldown` for persistently
+    ///   expired accounts so repeated popover opens never cause an expired-quota storm (#8.2).
+    /// - Use lightweight `--limits-only` when a quota boundary was just crossed
+    ///   while local SQLite stats are still fresh (`< popoverRefreshInterval`).
     func refreshIfStale(now: Date = Date()) {
         handleClockOrVisibilityEvent(now: now)
-        guard !isLoading else { return }
+        if isLoading && activeRefreshMode == .full { return }
         // Retry initial failures and error states
         if case .initial = loadState { refresh(); return }
         if case .failed = loadState { refresh(); return }
@@ -2892,15 +3616,38 @@ final class UsageModel: ObservableObject {
         if case .unreadable = loadState { refresh(); return }
         if case .unrecognized = loadState { refresh(); return }
         if isStale || isDayStale(now: now) { refresh(); return }
-        if shouldRefreshForStaleAccounts(
-            accounts: effectiveAccounts,
-            lastRefreshAt: lastRefreshCompletedAt ?? updatedAt,
-            now: now
-        ) {
-            refresh()
+
+        let lastAcctRefresh = lastAccountRefreshCompletedAt ?? lastRefreshCompletedAt ?? updatedAt
+        let hasExpiredOrResetAcct = hasStaleOrResetAccount(accounts: effectiveAccounts, now: now)
+        let localIsOlderThanPopoverThreshold: Bool = {
+            guard let t = updatedAt else { return false }
+            return now.timeIntervalSince(t) >= popoverRefreshInterval
+        }()
+
+        if hasExpiredOrResetAcct {
+            if shouldRefreshForStaleAccounts(
+                accounts: effectiveAccounts,
+                lastRefreshAt: lastAcctRefresh,
+                now: now
+            ) {
+                if localIsOlderThanPopoverThreshold {
+                    refresh()
+                } else {
+                    refreshLimitsOnly()
+                }
+                return
+            }
+            // Persistently expired account still within 60s cooldown (#8.2):
+            // suppress popover-open storm unless the full fallback interval elapsed.
+            if let t = updatedAt, now.timeIntervalSince(t) >= refreshInterval {
+                refresh()
+            }
             return
         }
-        if let t = updatedAt, now.timeIntervalSince(t) >= refreshInterval { refresh() }
+
+        if localIsOlderThanPopoverThreshold {
+            refresh()
+        }
     }
 
     /// True when the retained record's accounting day is not today (#7, #8.10),
@@ -2921,8 +3668,13 @@ final class UsageModel: ObservableObject {
         // R6: warn on failure regardless of prior record
         if isStale { return true }
         if isDayStale { return true }
+        let warningSummary = classifyCollectionWarnings(record)
         // #5.3: warn when any integer aggregate saturated past Int64 bounds
-        if isRecordSaturated(record) { return true }
+        if warningSummary.isSaturated { return true }
+        // Warn when local collection is genuinely partial (unreadable stores, row/budget caps)
+        if warningSummary.isPartialCollection { return true }
+        // Warn when malformed account quota snapshots were skipped
+        if skippedAccountCount > 0 { return true }
         if case .failed = loadState { return true }
         // A3/A6: warn on error states
         if case .noStores = loadState { return true }
@@ -2950,8 +3702,12 @@ final class UsageModel: ObservableObject {
     }
 
     func refresh() {
-        guard !isLoading else { return }
+        if isLoading {
+            pendingRefresh = mergeRefreshMode(pendingRefresh, .full)
+            return
+        }
         isLoading = true
+        activeRefreshMode = .full
         errorText = nil
         loadState = .loading
         let executor = executor
@@ -2963,6 +3719,7 @@ final class UsageModel: ObservableObject {
             let outcome: CollectorOutcome = await withCheckedContinuation { continuation in
                 queue.async {
                     let result = executor.run(
+                        mode: .full,
                         timeout: timeout,
                         maxOutputBytes: CollectorRunner.maxOutputBytes,
                         maxErrorBytes: CollectorRunner.maxErrorBytes
@@ -2976,11 +3733,91 @@ final class UsageModel: ObservableObject {
         lifecycleHandles.setRefreshTask(task, cancelPrevious: true)
     }
 
+    /// Lightweight quota-only refresh (`--limits-only`) that updates `accounts`
+    /// and quota boundary timers without rescanning local SQLite stores or
+    /// disturbing retained local usage statistics.
+    func refreshLimitsOnly() {
+        if isLoading {
+            pendingRefresh = mergeRefreshMode(pendingRefresh, .limitsOnly)
+            return
+        }
+        isLoading = true
+        activeRefreshMode = .limitsOnly
+        let executor = executor
+        let timeout = collectorTimeout
+        let queue = collectorQueue
+        let task = Task { [weak self] in
+            let outcome: CollectorOutcome = await withCheckedContinuation { continuation in
+                queue.async {
+                    let result = executor.run(
+                        mode: .limitsOnly,
+                        timeout: timeout,
+                        maxOutputBytes: CollectorRunner.maxOutputBytes,
+                        maxErrorBytes: CollectorRunner.maxErrorBytes
+                    )
+                    continuation.resume(returning: result)
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.applyLimitsOnlyOutcome(outcome)
+        }
+        lifecycleHandles.setRefreshTask(task, cancelPrevious: true)
+    }
+
+    private func drainPendingRefreshIfNeeded() {
+        guard let nextMode = pendingRefresh else { return }
+        pendingRefresh = nil
+        switch nextMode {
+        case .full:
+            refresh()
+        case .limitsOnly:
+            refreshLimitsOnly()
+        }
+    }
+
+    private func applyLimitsOnlyOutcome(_ outcome: CollectorOutcome) {
+        lifecycleHandles.setRefreshTask(nil)
+        self.isLoading = false
+        self.activeRefreshMode = nil
+        let receivedAt = Date()
+        self.lastAccountRefreshCompletedAt = receivedAt
+
+        defer {
+            drainPendingRefreshIfNeeded()
+        }
+
+        guard case .success(let data) = outcome.kind else {
+            return
+        }
+        let decoder = JSONDecoder()
+        if let quotaEnv = try? decoder.decode(QuotaFallbackEnvelope.self, from: data),
+           quotaEnv.id == "hermes",
+           quotaEnv.name == "Hermes Agent",
+           quotaEnv.schemaVersion == 1,
+           let incomingAccounts = quotaEnv.accounts {
+            self.applyAccountSnapshotUpdate(
+                incomingAccounts,
+                skippedCount: quotaEnv.skippedAccountCount,
+                scope: self.launchScope,
+                now: receivedAt
+            )
+            self.displayTick += 1
+        }
+    }
+
     private func applyRefreshOutcome(_ outcome: CollectorOutcome) {
         lifecycleHandles.setRefreshTask(nil)
         self.isLoading = false
+        self.activeRefreshMode = nil
         let receivedAt = Date()
         self.lastRefreshCompletedAt = receivedAt
+        self.lastAccountRefreshCompletedAt = receivedAt
+
+        defer {
+            resetFallbackRefreshTimer()
+            drainPendingRefreshIfNeeded()
+        }
+
         switch outcome.kind {
         case .success(let data):
             let decoder = JSONDecoder()
@@ -3166,7 +4003,9 @@ func menuBarPresentation(record: UsageRecord?,
     let isSaturated = warningSummary.isSaturated
 
     let hasWarning: Bool = {
-        if isStale || isDayStale || isSaturated { return true }
+        if isStale || isDayStale || isSaturated || warningSummary.isPartialCollection || skippedAccountCount > 0 {
+            return true
+        }
         switch loadState {
         case .failed, .noStores, .unreadable, .unrecognized, .stale:
             return true
@@ -3190,9 +4029,17 @@ func menuBarPresentation(record: UsageRecord?,
 
     // Single warning icon lives in symbolName — never duplicate "⚠︎ " inside statusText.
     // Reserve "…" strictly for initial loading; use "—" for no-data / error / unobserved tokens.
+    // Append a concise stale-day cue when showing a prior day's tokens so yesterday's
+    // total is never mistaken for today's.
     let statusText: String
     if let rec = record, let t = rec.todayTotalTokens {
-        statusText = rec.todayTokensPartial == true ? "≥ \(compactTokensFloor(t))" : compactTokens(Double(t))
+        let base = rec.todayTokensPartial == true ? "≥ \(compactTokensFloor(t))" : compactTokens(Double(t))
+        if isDayStale {
+            let cue = staleDayMenuBarCue(snapshotDay: accountingDate ?? updatedAt, now: now)
+            statusText = "\(base) (\(cue))"
+        } else {
+            statusText = base
+        }
     } else if isInitialLoading {
         statusText = "…"
     } else {
@@ -3311,7 +4158,7 @@ func menuBarPresentation(model: UsageModel,
         record: model.record,
         loadState: model.loadState,
         isStale: model.isStale,
-        isDayStale: model.isDayStale,
+        isDayStale: model.isDayStale(now: now),
         accountingDate: model.accountingDate,
         updatedAt: model.updatedAt,
         launchScope: model.launchScope,
@@ -3794,7 +4641,8 @@ func totalsTokensDisplay(_ rec: UsageRecord) -> (value: String, help: String, is
     let saturated = isRecordSaturated(rec)
     if let recorded = rec.details?.totals?.tokens {
         let recordedPartial = (rec.details?.totals?.partialTokens == true)
-            || (rec.modelUsage?.values.contains(where: { $0.hasPartialComponent }) == true)
+            || (rec.details?.totals?.partialTokens == nil
+                && rec.modelUsage?.values.contains(where: { $0.hasPartialCoreComponent }) == true)
         if recordedPartial {
             return ("≥ \(compactTokensFloor(recorded))",
                     "At least \(exactTokens(recorded)) (some token counts unavailable)",
@@ -4799,11 +5647,21 @@ struct ContentView: View {
         let sessionsLabel = rec.todaySessions == 1 ? "Session" : "Sessions"
         let promptsHelp = rec.todayPrompts.map { "\(tokenCountString($0)) \($0 == 1 ? "prompt" : "prompts")" } ?? "Prompts not observed"
         let sessionsHelp = rec.todaySessions.map { "\(tokenCountString($0)) \($0 == 1 ? "session" : "sessions")" } ?? "Sessions not observed"
+        let attribution = dailyAttributionPresentation(rec.details?.dailyAttribution)
         return sectionCard(spacing: 8) {
-            Label("\(dayLabel.capitalized) — estimated tokens", systemImage: "sun.max")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(palettePrimary)
-                .help("Collection timestamp: \(model.updatedAt?.formatted(date: .complete, time: .shortened) ?? "unknown")")
+            VStack(alignment: .leading, spacing: 2) {
+                Label(todaySectionHeader(dayLabel: dayLabel, attribution: attribution), systemImage: "sun.max")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palettePrimary)
+                    .help("Collection timestamp: \(model.updatedAt?.formatted(date: .complete, time: .shortened) ?? "unknown")")
+                if let attribution {
+                    Text(attribution.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(paletteTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(attribution.help)
+                }
+            }
             HStack(spacing: 8) {
                 statCell(label: tokensLabel,
                          value: tokensCell.value,
@@ -4892,10 +5750,12 @@ struct ContentView: View {
             accountingDate: model.accountingDate,
             updatedAt: model.updatedAt
         )
+        let attribution = dailyAttributionPresentation(rec.details?.dailyAttribution)
         return sectionCard(spacing: 8) {
             Label(headerTitle, systemImage: "calendar")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(palettePrimary)
+                .help(attribution?.help ?? "Daily token totals for the recent 7-day window.")
             if let days = rec.recentDays, !days.isEmpty {
                 WeekBars(
                     days: days,
@@ -4962,10 +5822,12 @@ struct ContentView: View {
                           accessibilityLabel: "Reported calls: \(callsDisplay.help)")
                 // t_d59ed1ce + #1: qualified (floored) when a contributing provider's cost is
                 // unknown — the chip never presents a partial sum as exact or overstates a floor.
+                // Surfaces actualUsd as "Actual USD" when estimatedUsd == nil && actualUsd != nil.
+                let costChipLabel = totalsCostChipLabel(rec)
                 let costChipValue = totalsCostChipText(rec)
                 let costChipHelp = totalsCostChipHelp(rec)
-                totalChip("Est. USD", costChipValue, help: costChipHelp,
-                          accessibilityLabel: "Est. USD: \(costChipValue), \(costChipHelp)")
+                totalChip(costChipLabel, costChipValue, help: costChipHelp,
+                          accessibilityLabel: "\(costChipLabel): \(costChipValue), \(costChipHelp)")
             }
             // Grouped breakdown inset sub-card (Total reasoning, Cache, Subscription)
             if hasBreakdownRows {
@@ -5404,7 +6266,11 @@ struct ContentView: View {
                                     .frame(height: 0.75)
                             }
                             let (providerName, providerUsage, breakdown) = row
-                            let costDisp = providerCostDisplay(estimatedUsd: breakdown.estimatedUsd, actualUsd: breakdown.actualUsd)
+                            let costDisp = providerCostDisplay(
+                                estimatedUsd: breakdown.estimatedUsd,
+                                actualUsd: breakdown.actualUsd,
+                                unknownCostRows: breakdown.unknownCostRows
+                            )
                             let tokDisplay = providerTokensDisplay(providerUsage, saturated: isSaturated)
                             let subDisplay = providerSubscriptionDisplay(providerUsage)
                             let tokHelp = subDisplay.map { "\(tokDisplay.help) · \($0.helpSuffix)" } ?? tokDisplay.help
@@ -5454,6 +6320,7 @@ struct ContentView: View {
                                 usage: providerUsage,
                                 costUsd: breakdown.estimatedUsd,
                                 actualUsd: breakdown.actualUsd,
+                                unknownCostRows: breakdown.unknownCostRows,
                                 saturated: isSaturated
                             ))
                         }
@@ -5627,7 +6494,7 @@ struct ContentView: View {
                                         Text(formatResetTime(window.resetAt, now: now))
                                             .font(.caption2)
                                             .foregroundStyle(paletteTertiary)
-                                            .frame(width: 44, alignment: .trailing)
+                                            .frame(minWidth: 48, alignment: .trailing)
                                             .lineLimit(1)
                                             .minimumScaleFactor(0.75)
                                     }
@@ -5713,7 +6580,7 @@ struct ContentView: View {
                                 .frame(width: 44, alignment: .trailing)
                             Text("Tokens")
                                 .frame(width: 54, alignment: .trailing)
-                            Text("Est. USD")
+                            Text("USD")
                                 .frame(width: 56, alignment: .trailing)
                         }
                         .font(.caption2.weight(.semibold))
@@ -5730,7 +6597,8 @@ struct ContentView: View {
                             }
                             let callsDisplay = workloadCallsDisplay(calls: task.calls, unknownCallRows: task.unknownCallRows)
                             let tokensDisplay = workloadTokensDisplay(tokens: task.tokens, partialTokens: task.partialTokens, saturated: isSaturated)
-                            HStack(spacing: 4) {
+                            let costDisplay = workloadCostDisplay(task)
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
                                 // A8: every compact figure on this row keeps the
                                 // exact value reachable via row help text and AX.
                                 Text(taskLabel(task.name))
@@ -5754,13 +6622,21 @@ struct ContentView: View {
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.75)
                                     .help(tokensDisplay.help)
-                                Text(compactCost(task.estimatedUsd))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(paletteSecondary)
-                                    .frame(width: 56, alignment: .trailing)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.75)
-                                    .help(costHelp(task.estimatedUsd))
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(costDisplay.value)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(paletteSecondary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                    if let sublabel = costDisplay.sublabel {
+                                        Text(sublabel)
+                                            .font(.caption2)
+                                            .foregroundStyle(paletteTertiary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .frame(width: 56, alignment: .trailing)
+                                .help(costDisplay.help)
                             }
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(formatWorkloadAccessibilitySummary(task, saturated: isSaturated))
@@ -5829,7 +6705,7 @@ struct ContentView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                             .truncationMode(.tail)
-                            .help("Last successful update \(t.formatted(date: .complete, time: .standard)) · auto-refresh every 15 min")
+                            .help("Last successful update \(t.formatted(date: .complete, time: .standard)) · live local watch (15 min fallback)")
                     } else {
                         Text("Not updated")
                             .font(.caption2)
@@ -5932,7 +6808,7 @@ struct ContentView: View {
             let dayLabel = dayStaleFooterLabel(snapshotDay: model.accountingDate ?? t)
             return "\(dayLabel) data · \(relativeAgeFormatter.localizedString(for: t, relativeTo: Date()))"
         }
-        return "Updated \(relativeAgeFormatter.localizedString(for: t, relativeTo: Date())) · auto 15 min"
+        return "Updated \(relativeAgeFormatter.localizedString(for: t, relativeTo: Date())) · live"
     }
 }
 
@@ -5996,6 +6872,14 @@ extension ModelUsage {
         inputTokens != nil && outputTokens != nil && cacheReadInputTokens != nil && cacheCreationInputTokens != nil
     }
 
+    /// True when both core token components (`inputTokens` and `outputTokens`) were observed.
+    /// Optional cache components (`cacheReadInputTokens`, `cacheCreationInputTokens`) are
+    /// omitted by providers that do not report prompt caching and do not make a fully
+    /// observed input+output total partial.
+    var hasCoreComponents: Bool {
+        inputTokens != nil && outputTokens != nil
+    }
+
     /// R2 #8: true when a specific component had missing observations in some rows.
     func isComponentPartial(_ key: String) -> Bool {
         partialComponents?.contains(key) == true
@@ -6006,10 +6890,19 @@ extension ModelUsage {
         !(partialComponents?.isEmpty ?? true)
     }
 
-    /// #46 + R2 #8: true when at least one component was observed, and either
-    /// another component is absent or any component subtotal is partial.
+    /// True when either core token component (`inputTokens` or `outputTokens`) had
+    /// missing observations in some rows, excluding optional cache/reasoning components
+    /// (aligning with `classifyCollectionWarnings` ignoring `missing_optional_tokens`).
+    var hasPartialCoreComponent: Bool {
+        isComponentPartial("inputTokens") || isComponentPartial("outputTokens")
+    }
+
+    /// #46 + R2 #8: true when at least one component was observed, and either a core
+    /// component (`inputTokens` / `outputTokens`) is absent or had partial row coverage.
+    /// Missing optional cache/reasoning components alone do NOT taint fully-observed
+    /// input+output totals with `≥`.
     var isPartiallyObserved: Bool {
-        hasAnyComponent && (!hasAllComponents || hasPartialComponent)
+        hasAnyComponent && (!hasCoreComponents || hasPartialCoreComponent)
     }
 }
 

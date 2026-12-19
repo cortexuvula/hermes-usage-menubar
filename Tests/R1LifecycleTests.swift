@@ -551,6 +551,131 @@ struct R1Tests {
             }
         }
 
+        print("R1/Realtime: PythonCollectorExecutor passes --checkpoint-db on full runs and omits it on --limits-only")
+        do {
+            let argStub = writeScript("""
+            import json, sys
+            print(json.dumps({"argv": sys.argv[1:]}))
+            """)
+            let dbURL = URL(fileURLWithPath: "/tmp/test-hermes-checkpoints.sqlite3")
+
+            // 1. Full run without checkpointDBURL
+            let fullNoDB = PythonCollectorExecutor(scriptPath: argStub)
+                .run(mode: .full, timeout: 5,
+                     maxOutputBytes: CollectorRunner.maxOutputBytes,
+                     maxErrorBytes: CollectorRunner.maxErrorBytes)
+            if case .success(let data) = fullNoDB.kind,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let argv = obj["argv"] as? [String] {
+                expect(argv == ["--force"], "full without checkpointDB passes ['--force'], got \(argv)")
+            } else {
+                expect(false, "full without checkpointDB failed: \(fullNoDB.kind)")
+            }
+
+            // 2. Full run WITH checkpointDBURL
+            let fullWithDB = PythonCollectorExecutor(scriptPath: argStub, checkpointDBURL: dbURL)
+                .run(mode: .full, timeout: 5,
+                     maxOutputBytes: CollectorRunner.maxOutputBytes,
+                     maxErrorBytes: CollectorRunner.maxErrorBytes)
+            if case .success(let data) = fullWithDB.kind,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let argv = obj["argv"] as? [String] {
+                expect(argv == ["--force", "--checkpoint-db", dbURL.path],
+                       "full with checkpointDB passes ['--force', '--checkpoint-db', path], got \(argv)")
+            } else {
+                expect(false, "full with checkpointDB failed: \(fullWithDB.kind)")
+            }
+
+            // 3. Limits-only run WITH checkpointDBURL must NEVER pass --checkpoint-db or --force
+            let limitsWithDB = PythonCollectorExecutor(scriptPath: argStub, checkpointDBURL: dbURL)
+                .run(mode: .limitsOnly, timeout: 5,
+                     maxOutputBytes: CollectorRunner.maxOutputBytes,
+                     maxErrorBytes: CollectorRunner.maxErrorBytes)
+            if case .success(let data) = limitsWithDB.kind,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let argv = obj["argv"] as? [String] {
+                expect(argv == ["--limits-only"],
+                       "limitsOnly omits --checkpoint-db and --force, got \(argv)")
+            } else {
+                expect(false, "limitsOnly with checkpointDB failed: \(limitsWithDB.kind)")
+            }
+
+            // 4. UsageModel.defaultCollectorExecutor() wires strictly local Application Support checkpoint path
+            let fakeResources = URL(fileURLWithPath: "/tmp/fake-resources", isDirectory: true)
+            let defaultExec = UsageModel.defaultCollectorExecutor(resourceURL: fakeResources)
+            if let pyExec = defaultExec as? PythonCollectorExecutor {
+                expect(pyExec.checkpointDBURL?.path.hasSuffix("/Library/Application Support/ca.andrehugo.hermes-usage/delta-checkpoints.sqlite3") == true,
+                       "UsageModel.defaultCollectorExecutor() wires delta-checkpoints.sqlite3 path, got '\(pyExec.checkpointDBURL?.path ?? "nil")'")
+            } else {
+                expect(false, "UsageModel.defaultCollectorExecutor() should return PythonCollectorExecutor")
+            }
+        }
+
+        print("R1/Realtime: FSEventsHermesWatcher detects usage-export and WAL writes and stops cleanly")
+        do {
+            let watchRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("hermes-fsevents-\(UUID().uuidString)", isDirectory: true)
+            let exportDir = watchRoot.appendingPathComponent("usage-export", isDirectory: true)
+            let profileDir = watchRoot.appendingPathComponent("profiles/work", isDirectory: true)
+            try? FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: profileDir, withIntermediateDirectories: true)
+            tempDirs.append(watchRoot.path)
+
+            final class EventRecorder: @unchecked Sendable {
+                private let lock = NSLock()
+                private var events: [HermesFileEventKind] = []
+                let exportSem = DispatchSemaphore(value: 0)
+                let storeSem = DispatchSemaphore(value: 0)
+
+                func record(_ kind: HermesFileEventKind) {
+                    lock.lock()
+                    events.append(kind)
+                    lock.unlock()
+                    switch kind {
+                    case .usageExportOnly: exportSem.signal()
+                    case .localStore: storeSem.signal()
+                    }
+                }
+
+                func snapshot() -> [HermesFileEventKind] {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return events
+                }
+            }
+
+            let recorder = EventRecorder()
+            let watcher = FSEventsHermesWatcher(hermesHome: watchRoot, latency: 0.05)
+            watcher.start { kind in
+                recorder.record(kind)
+            }
+            // Give FSEventStream a moment to register with the kernel
+            Thread.sleep(forTimeInterval: 0.15)
+
+            // Write quota export file atomically → .usageExportOnly
+            let tmpQuota = exportDir.appendingPathComponent("anthropic.json.tmp")
+            let dstQuota = exportDir.appendingPathComponent("anthropic.json")
+            try? Data("{\"ok\":true}".utf8).write(to: tmpQuota)
+            try? FileManager.default.moveItem(at: tmpQuota, to: dstQuota)
+            let gotExport = recorder.exportSem.wait(timeout: .now() + 3.0) == .success
+            expect(gotExport, "FSEventsHermesWatcher detected usage-export/ write as .usageExportOnly")
+
+            // Write WAL file → .localStore
+            let walURL = watchRoot.appendingPathComponent("state.db-wal")
+            try? Data("wal-frame".utf8).write(to: walURL)
+            let gotStore = recorder.storeSem.wait(timeout: .now() + 3.0) == .success
+            expect(gotStore, "FSEventsHermesWatcher detected state.db-wal write as .localStore")
+
+            // Stop cleanly — subsequent writes must NOT deliver events
+            watcher.stop()
+            let countAfterStop = recorder.snapshot().count
+            let profileWal = profileDir.appendingPathComponent("state.db-wal")
+            try? Data("post-stop".utf8).write(to: profileWal)
+            Thread.sleep(forTimeInterval: 0.25)
+            expect(recorder.snapshot().count == countAfterStop,
+                   "FSEventsHermesWatcher delivers no events after stop() (before=\(countAfterStop), after=\(recorder.snapshot().count))")
+        }
+
         print("")
         print("\(passes) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
